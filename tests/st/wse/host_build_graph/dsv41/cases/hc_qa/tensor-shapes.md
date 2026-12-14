@@ -2,7 +2,7 @@
 
 The source device compute entry is in `hc_qa/kernel.cpp`; Host sharding is bound by `mla_prolog/deploy.py`. The case directory's `application.py` declares build, run and acceptance entries; `golden.py` generates logical inputs and computes the CPU reference. [Device entry](../../operators/hc_qa/kernels/incore/kernel.cpp) · [Host deployment](../../operators/mla_prolog/kernels/orchestration/deploy.py) · [Case entry](application.py) · [Numerical reference](golden.py)
 
-The standalone case launches one 80-Core × 4-PE task as ID 1 `hc_qa_sharded`. The complete layer's ID 16 `hc_qa` reuses the same two compute functions, delivering every pair of HC shards to one KV Core when `norm` is ready.
+In wse-kernel-lib, the standalone case launches one 80-Core × 4-PE task as ID 1 `hc_qa_sharded`. The complete layer's ID 16 `hc_qa` reuses the same two compute functions, delivering every pair of HC shards to one KV Core when `norm` is ready.
 
 ## Core partitioning
 
@@ -25,9 +25,15 @@ In the 120-Core Runtime, logical blocks 0–79 execute D80–D84, with 4 PEs per
 - **Cube staging**. The first 1024 bytes of `cube_a` are shared activations `[8,128]`, followed by 4 weight panels ordered by PE, each `[128,32]`. `cube_as` stores only 32 B of activation scales `[8,4]`. The effective K of activation and weight panels is the first 64 elements; the remaining 64 elements use zero codes, and the last two scales use E8M0 unit-scale byte `127`.
 - **D84 and finalization**. After column-wise writes to `packed`, the four PEs synchronize within the Core, then invoke platform AllReduce for two rows per PE, summing 80 FP32 partial sums `packed [8,1280]` in place. `finalize` rounds reduced QA to BF16 for two rows per PE and writes coefficients per row as `[AttnPre(4),Post(4),Comb(16)]`, with `Comb` in row-major order. Each PE's two 4×4 FP32 matrices total 128 B and occupy the upper and lower 16 rows of an M32 tile; the four terms within each row and column are added in original order. 20 normalization rounds execute in registers.
 
-## SRAM writes and handoff
+## Simpler deployment
 
-The table below lists offsets for the default standalone case; composed or prebound inputs follow bindings exported by deployment. Offsets start at each Core's SRAM base. Fields have the same intra-Core offsets on the physical Cores corresponding to logical blocks 0–79, with valid data in row-major order.
+Logical rank `r` uses child `r % 4` and its local Core `r // 4`. The six grouped launches prepare and publish local statistics, reduce statistics, gather statistics and normalize, project and publish local QA partials, reduce QA, and gather QA and finalize. Each PE publishes its own 320 QA columns. In MLA prolog, `launch_prepare_norm()` makes the normalized shards ready. MLA gathers the normalized shards before calling `launch_finish()` for the QA projection, reduction and finalization. Statistics and QA route observations occupy separate spans after the per-Core application arena.
+
+[Native arena layout](../../operators/hc_qa/kernels/orchestration/layout.py) · [Native deployment](../../operators/hc_qa/kernels/orchestration/deploy.py)
+
+## Source SRAM writes and handoff
+
+The table below lists wse-kernel-lib offsets for the default standalone case; composed or prebound inputs follow bindings exported by deployment. Offsets start at each Core's SRAM base. Fields have the same intra-Core offsets on the physical Cores corresponding to logical blocks 0–79, with valid data in row-major order.
 
 | Field | Per-Core shape and type | Starting byte offset | Bytes | Subsequent reads |
 | ----- | ----------------------- | -------------------: | ----: | ---------------- |

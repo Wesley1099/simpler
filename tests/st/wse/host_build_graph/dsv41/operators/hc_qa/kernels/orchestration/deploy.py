@@ -48,6 +48,7 @@ class Binding:
     device_ids: tuple
     arenas: dict
     observations: dict
+    statistics_observations: dict
     peers: object
     inputs: dict
     outputs: dict
@@ -75,6 +76,7 @@ class Binding:
 
     def _launch(self, orch, handle, config, phase, dependencies):
         arguments = []
+        observations = self.statistics_observations if phase in (1, 2) else self.observations
         for child in range(4):
             args = TaskArgs()
             for local in range(20):
@@ -82,7 +84,7 @@ class Binding:
                 args.add_tensor(
                     self.arenas[rank].tensor(shapes=(ARENA_BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT
                 )
-                args.add_tensor(self.observations[rank].tensor(), TensorArgType.INOUT)
+                args.add_tensor(observations[rank].tensor(), TensorArgType.INOUT)
             args.add_tensor(self.peers.endpoints[child], TensorArgType.INPUT)
             args.add_tensor(self.peers.transport[child], TensorArgType.INOUT)
             args.add_scalar(child)
@@ -157,7 +159,8 @@ def deploy_hc_qa(
     memories = require_die(worker, device_ids)
     if workspace_offset < 0 or workspace_offset % 64:
         raise ValueError("HC workspace must be aligned")
-    arenas, observations = {}, {}
+    arenas, observations, statistics_observations = {}, {}, {}
+    allocation_bytes = ARENA_BYTES + 2 * OBSERVATION_BYTES
     exposed = {name: {} for name in FIELDS}
     writes = []
     for rank in range(80):
@@ -168,7 +171,7 @@ def deploy_hc_qa(
                 f"HC arena and observations rank {rank}",
                 Endpoint(
                     arena,
-                    ARENA_BYTES + OBSERVATION_BYTES,
+                    allocation_bytes,
                     child,
                     core,
                     device_ids[child],
@@ -188,12 +191,12 @@ def deploy_hc_qa(
     for rank in range(80):
         child, core = rank % 4, rank // 4
         arena = memories[child].get_base_addr(coreid=core) + workspace_offset
-        if ARENA_BYTES + OBSERVATION_BYTES > arena.nbytes:
+        if allocation_bytes > arena.nbytes:
             raise ValueError("HC arena exceeds application SRAM")
         arenas[rank] = arena
-        host = worker.create_buffer(ARENA_BYTES)
+        host = worker.create_buffer(allocation_bytes)
         try:
-            host.shm.buf[:] = bytes(ARENA_BYTES)
+            host.shm.buf[:] = bytes(allocation_bytes)
             parts = {
                 "x": None
                 if "x" in sources or inputs.get("x") is None
@@ -221,6 +224,9 @@ def deploy_hc_qa(
         finally:
             worker.release_buffer(host)
         observations[rank] = Endpoint(arena + ARENA_BYTES, OBSERVATION_BYTES, child, core, device_ids[child])
+        statistics_observations[rank] = Endpoint(
+            arena + ARENA_BYTES + OBSERVATION_BYTES, OBSERVATION_BYTES, child, core, device_ids[child]
+        )
         for name, (offset, size) in FIELDS.items():
             exposed[name][rank] = Endpoint(arena + offset, size, child, core, device_ids[child])
     peer_sources = tuple(
@@ -232,7 +238,6 @@ def deploy_hc_qa(
         memories,
         consumer_devices=device_ids,
         global_offset=global_offset,
-        observations=observations,
         device_ids=device_ids,
     )
     resident_transfer = None
@@ -254,6 +259,7 @@ def deploy_hc_qa(
         tuple(device_ids),
         arenas,
         observations,
+        statistics_observations,
         peers,
         {name: exposed[name] for name in OPERANDS},
         {

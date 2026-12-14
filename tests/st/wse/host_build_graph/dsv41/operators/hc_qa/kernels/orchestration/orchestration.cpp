@@ -11,7 +11,6 @@
 #include "orchestration_api.h"
 #include <vector>
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
-    const unsigned mode = 1;
     const unsigned count = 20;
     return {.expected_arg_count = 2 * count + 5};
 }
