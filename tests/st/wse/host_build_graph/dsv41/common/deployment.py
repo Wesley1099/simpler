@@ -14,7 +14,7 @@ from contextlib import ExitStack
 
 from . import fixed_global_regions as storage
 from .host_binding import core_words, pack_cores
-from .topology import COLUMNS, CORES, FA_GROUPS, LI_GROUPS, RETICLES, ROWS, coordinate, core_id
+from .topology import COLUMNS, CORES, FA_GROUPS, LI_GROUPS, RETICLES, ROWS, coordinate, core_id, physical_core_id
 
 __all__ = [
     "COLUMNS",
@@ -150,6 +150,16 @@ def balanced_expert_placement(device_ids=(0, 1, 2, 3), *, remapped=False, placem
         result.append((actual_child, core, physical[child]))
     slots = place_blocks(((child, core) for child, core, _ in result), placement)
     return tuple((child, core, devices[child]) for child, core in slots)
+
+
+def expert_owners(device_ids, *, placement=None, remapped=False):
+    if len(device_ids) == 1:
+        sites = balanced_expert_placement(remapped=remapped)
+        return tuple(physical_core_id(30 * child + local, placement) for child, local, _ in sites)
+    return tuple(
+        30 * child + local
+        for child, local, _ in balanced_expert_placement(device_ids, placement=placement, remapped=remapped)
+    )
 
 
 class FrameInputs:

@@ -28,7 +28,6 @@ from .graph_dependencies import assert_front_branch_independence, assert_layer_g
 from .measurement import Segment, grouped_arguments, reconcile
 from .native_validation import read, verify_scan_sources
 from .resource_audit import check_lifetimes
-from .task_barrier import _layer_orders
 
 ABSENT = (1 << 32) - 1
 CAPACITY = {128: 31232, 1024: 40448, 8192: 112128, 16384: 194048}
@@ -731,6 +730,43 @@ def audit(binding, arguments, inputs, *, placement=None):
         allocation_ids=sorted(map(repr, ledger.allocations)),
         reserved=ledger.reserved,
     )
+
+
+def _layer_orders(binding, child):
+    stages = binding.stages
+    front = stages["front"]
+    dense = tuple(front["hc"]["cores"][child])
+    kv = tuple(front["qkv"]["kv_cores"][child])
+    query = tuple(front["qkv"]["query_cores"][child])
+    full = tuple(range(30))
+    post = binding.scan_producer.index.scan_inputs["scan_q"]
+    orders = {
+        **({104: dense} if "engram" in binding.bindings.records else {}),
+        201: dense,
+        229: dense + kv,
+        18: kv,
+        20: kv[:8],
+        61: dense,
+        131: dense,
+        1: dense,
+        14: dense,
+        226: front["qr_cores"][child],
+        17: query,
+        "qb": query,
+        216: full,
+        221: full,
+        "post": [post[key].core for key in sorted(post) if post[key].child == child],
+        138: binding.scan_audit["scan_rows"][child],
+        134: binding.scan_audit["attention_rows"][child],
+        26: stages["wo_input"]["cores"][child][:16],
+        101: stages["wo_projection"]["cores"][child],
+        234: stages["hc_ffn"]["cores"][child],
+    }
+    for k, name in ((238, "gate"), (244, "ffn")):
+        orders[k] = [r % 30 for r in stages[name]["owners"] if r // 30 == child]
+    if child == 0:
+        orders[132] = stages["key"].cores
+    return orders
 
 
 def invocation(binding, path, events):

@@ -15,10 +15,10 @@ from pathlib import Path
 import numpy as np
 from simpler.task_interface import CallConfig
 
-from ...common.deployment import require_die
 from ...common.host_binding import preparation, validate
 from ...common.orchestration.native_arguments import NativeBindings
 from ...common.tensor_transfer import Endpoint
+from ...common.topology import CORES, direct_device_ids, physical_core_id
 from ...operators.engram import program as engram_program
 from ...operators.ffn import program as ffn_program
 from ...operators.gate import program as gate_program
@@ -46,9 +46,9 @@ __all__ = [
     "prepare",
     "compile",
     "launch",
-    "deploy",
     "input_window",
     "output_ffn",
+    "deploy",
 ]
 
 
@@ -103,16 +103,20 @@ def create_binding(
     *,
     built,
     build_dir,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
     global_offset=None,
     config=None,
     pto_isa_root=None,
     stage_offsets=None,
     stage_placements=None,
+    extra_placements=(),
 ):
-    devices = tuple(device_ids)
     config = config or CallConfig()
-    placements = validate_stage_placements(stage_placements)
+    devices = direct_device_ids(worker, device_ids)
+    placements = validate_stage_placements(stage_placements, direct=True)
+    default_cores = tuple(physical_core_id(o) for o in range(CORES))
+    overrides = (core for row in (*placements.values(), *extra_placements) if row is not None for core in row)
+    bindings = NativeBindings(worker, devices, core_ids=tuple(dict.fromkeys((*default_cores, *overrides))))
     fields = dict(
         worker=worker,
         device_ids=devices,
@@ -120,7 +124,7 @@ def create_binding(
         built=built,
         build_dir=Path(build_dir),
         pto_isa_root=pto_isa_root,
-        bindings=NativeBindings(worker, devices),
+        bindings=bindings,
         capture_prefix=config.output_prefix,
         stage_placements=placements,
     )
@@ -173,6 +177,13 @@ def _descriptor(built):
     return built["_layer"]
 
 
+def _layer_entry(built):
+    descriptor = _descriptor(built) if built is not None else None
+    options = descriptor.options if descriptor is not None else {}
+    features = ("recipes_dispatch", "recipes_bf16", "compensated_projection")
+    return (__name__, *(options.get(name, False) for name in features))
+
+
 def wo_weights(root):
     root = Path(root)
     return dict(
@@ -205,12 +216,16 @@ def prepare_input_window(
     if has_engram:
         x = (inputs.get("resident") or {}).get("x", inputs["front"][0][0])
         stage = engram_program.prepare_layer(
-            binding.batch, dict(inputs["engram"], x=x), front["hc"], group_id=group_ids[0]
+            binding.batch,
+            dict(inputs["engram"], x=x),
+            front["hc"],
+            group_id=group_ids[0],
+            abi=(binding.bindings),
         )
         binding.stages["engram"] = stage
         binding.outputs["engram_y"] = stage.outputs["y"]
         if active:
-            binding.bindings.add("engram", stage.arguments)
+            binding_api.add_panels(binding.bindings, "engram", stage.arguments)
     binding.stages["front"] = front
     return front
 
@@ -284,7 +299,7 @@ def prepare_output_ffn(binding, inputs, front, attention, *, wo_input_placement=
             group_id=front["hc"]["group_id"],
         )
         combined.validate()
-        binding.bindings.add("combine", combined.arguments)
+        binding_api.add_panels(binding.bindings, "combine", combined.arguments)
         binding.outputs.update(combined.outputs)
     return outputs
 
@@ -293,7 +308,7 @@ def prepare(
     worker,
     inputs,
     *,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
     built=None,
     build_dir=".",
     config=None,
@@ -355,7 +370,7 @@ def compile_children(built, *, include_front):
             },
         ),
     ):
-        children.extend(module.build(build_dir=root / name, **options, **flags).children)
+        children.extend(module.build(build_dir=root / name, standalone=False, **options, **flags).children)
     return children
 
 
@@ -390,8 +405,8 @@ def checked_children(children):
 
 def layer_children(built, bindings, header, children):
     """Specialize the root for the actual Engram and Combine branches."""
-    active = "engram" in bindings.records
-    publish = "combine" in bindings.records
+    active = "engram" in bindings.records or "engram0" in bindings.records
+    publish = "combine" in bindings.records or "combine0" in bindings.records
     (header.parent / "layer_features.h").write_text(
         f"#pragma once\n#define DSV41_ENGRAM {int(active)}\n#define DSV41_COMBINE {int(publish)}\n"
     )
@@ -408,27 +423,33 @@ def layer_children(built, bindings, header, children):
     return checked_children(children)
 
 
-def _compile(built, bindings, *, front_headers=()):
-    from simpler.task_interface import ChipCallable  # noqa: PLC0415
-
+def _compile(built, bindings, *, front_headers=(), front_only=False):
     from simpler_setup.kernel_compiler import KernelCompiler  # noqa: PLC0415
 
     root = built.build_dir
     root.mkdir(parents=True, exist_ok=True)
     header = bindings.generate(root, namespace="l0_bindings")
-    children = layer_children(built, bindings, header, compile_children(built, include_front=bool(front_headers)))
-    includes = [str(header.parent)]
-    if front_headers:
-        includes.extend(str(path.parent) for path in front_headers)
-        source = HERE / "kernels/orchestration/orchestration.cpp"
+    if front_only:
+        children = mla_program.children(built.platform, build_dir=root / "front", pto_isa_root=built.pto_isa_root)
     else:
-        source = root / "output_ffn.cpp"
+        children = compile_children(built, include_front=bool(front_headers))
+    children = layer_children(built, bindings, header, children)
+    includes = [str(header.parent), *(str(path.parent) for path in front_headers)]
+    kernels = HERE / "kernels/orchestration"
+    if front_headers and not front_only:
+        source = kernels / "orchestration.cpp"
+    else:
+        stage = "input_window" if front_only else "output_ffn"
+        header_name = "deploy.h" if front_only else "output.h"
+        deploy_stage = "deploy_input_window" if front_only else "deploy_output_ffn_direct"
+        args = "graph, args" if front_only else "graph, args, {}"
+        source = header.parent / (stage + ".cpp")
         source.write_text(
-            f'#include "{HERE / "kernels/orchestration/output.h"}"\n'
+            ("#define DSV41_L0_FRONT_ONLY 1\n" if front_only else "") + f'#include "{kernels / header_name}"\n'
             'extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) '
             "{ return {.expected_arg_count=args.tensor_count()}; }\n"
             'extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) '
-            "{ dsv41::orchestration::Composition graph; dsv41::l0_swa::deploy_output_ffn(graph,args); }\n"
+            f"{{ dsv41::orchestration::Composition graph; dsv41::l0_swa::{deploy_stage}({args}); }}\n"
         )
     layer_dir = root / "layer"
     layer_dir.mkdir(parents=True, exist_ok=True)
@@ -438,13 +459,8 @@ def _compile(built, bindings, *, front_headers=()):
         build_dir=layer_dir,
         extra_include_dirs=includes,
     )
-    return ChipCallable.build(
-        signature=bindings.signature(),
-        func_name="aicpu_orchestration_entry",
-        config_name="aicpu_orchestration_config",
-        binary=binary,
-        children=children,
-    )
+    reusable_for = _layer_entry(built) if front_headers and not front_only else None
+    return bindings.build_callable(binary, children, reusable_for=reusable_for)
 
 
 def compile(built, bindings, stages):
@@ -461,29 +477,23 @@ def compile_output_ffn(built, bindings):
 
 
 def launch(worker, handle, binding, config=None):
-    arguments = binding.bindings.arguments()
-    config = binding.config if config is None else config
-    if "swa" in binding.stages:
-        for dependency in binding.stages["front"]["dependencies"]:
-            for args in arguments:
-                args.add_dep(dependency)
     if worker is not binding.batch.worker:
         raise ValueError("L0 submission requires the binding Worker")
-    return binding.batch.launch(
-        lambda orch, _args, _config: orch.submit_next_level_group(
-            handle, arguments, config, workers=list(range(len(binding.device_ids)))
-        ),
-    )
+    arguments = binding.bindings.arguments()
+    config = binding.config if config is None else config
+    binding.bindings.require_live(binding.batch, arguments)
+    binding.bindings.require_callable(handle, reusable_for=_layer_entry(binding.built))
+    return binding.batch.launch(handle, arguments[0], config)
 
 
 def complete(binding, run, *, registrations=(), retry_timeout=False):
     binding.runs.append(run)
     try:
-        run.wait(timeout=1200)
+        binding.batch.wait(run, timeout=1200)
     except TimeoutError:
         if not retry_timeout or run.finalized:
             raise
-        run.wait()
+        binding.batch.wait(run)
     binding.calls.completed = (*binding.calls.completed, run)
     binding.calls.retire(*registrations)
     return run
@@ -507,7 +517,7 @@ def _submit(binding, callable_, name=None):
 def _validate_attention_residual(binding, inputs, outputs, attention_frames):
     if attention_frames is None:
         return
-    memories = require_die(binding.worker, binding.device_ids)
+    memories = binding.bindings.memories
     residual = outputs["x"]
     writes = []
     for endpoint in residual.values():
@@ -526,31 +536,56 @@ def _validate_attention_residual(binding, inputs, outputs, attention_frames):
 
 
 def input_window(binding, inputs, *, attention_frames=None, window_rms_epsilon=1e-20):
-    inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
+    values = vars(inputs) if not isinstance(inputs, dict) else inputs
     descriptor = _descriptor(binding.built)
-    front = prepare_input_window(binding, inputs, window_rms_epsilon=window_rms_epsilon)
-    binding.batch = front["batch"]
-    _validate_attention_residual(binding, inputs, front.outputs, attention_frames)
-    callable_ = mla_program.build(
-        front, descriptor.platform, build_dir=binding.build_dir / "front", pto_isa_root=binding.pto_isa_root
-    )
-    handle = mla_program.register(binding.worker, callable_)
-    binding.calls.keep(handle)
-    run = mla_program.launch(binding.worker, handle, front, stage_config(binding, "front"))
-    complete(binding, run, registrations=(handle,))
-    return front
+    with deployment(binding):
+        with preparation(binding.worker) as batch:
+            binding.batch = batch
+            front = prepare_input_window(binding, values, window_rms_epsilon=window_rms_epsilon)
+            _validate_attention_residual(binding, values, front.outputs, attention_frames)
+            active_engram = "engram0" in binding.bindings.records
+            if active_engram:
+                binding.bindings.add("front", front["bindings"])
+                binding.bindings.seal(batch, dependencies=front["dependencies"])
+        for replica in front["outputs"]["rotation"]["endpoints"]:
+            replica.retain_initialized(front["cleanup"])
+        directory = descriptor.build_dir / "front_bindings"
+        if active_engram:
+            header = mla_program.binding_header(front, directory)
+            chip = _compile(descriptor, binding.bindings, front_headers=(header,), front_only=True)
+            _submit(binding, chip, "front")
+        else:
+            chip = mla_program.build(
+                front, descriptor.platform, build_dir=directory, pto_isa_root=descriptor.pto_isa_root
+            )
+            handle = mla_program.register(binding.worker, chip)
+            binding.calls.keep(handle)
+            run = mla_program.launch(binding.worker, handle, front, stage_config(binding, "front"))
+            complete(binding, run, registrations=(handle,))
+        return front
 
 
 def output_ffn(binding, inputs, *, observe_dispatch=False):
-    inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
-    front = inputs["front"]
-    with preparation(binding.worker, None, front) as batch:
-        binding.batch = batch
-        prepare_output_ffn(binding, inputs, front, inputs["attention"])
-        binding_api.bind_output_ffn(binding)
-    _submit(binding, compile_output_ffn(binding.built, binding.bindings), "output_ffn")
-    output_bindings(binding, observe_dispatch=observe_dispatch)
-    return binding.outputs
+    values = vars(inputs) if not isinstance(inputs, dict) else inputs
+    front = values["front"]
+    with deployment(binding):
+        with preparation(binding.worker, None, front) as batch:
+            binding.batch = batch
+            # A staged caller can reuse its layer object after the front is complete.
+            binding.bindings = NativeBindings(
+                binding.worker,
+                binding.device_ids,
+                core_ids=tuple(
+                    dict.fromkeys(
+                        (*front["physical_cores"], *(core for row in binding.stage_placements.values() for core in row))
+                    )
+                ),
+            )
+            prepare_output_ffn(binding, values, front, values["attention"])
+            binding_api.bind_output_ffn(binding)
+            binding.bindings.seal(batch)
+        _submit(binding, compile_output_ffn(binding.built, binding.bindings), "output_ffn")
+        return output_bindings(binding, observe_dispatch=observe_dispatch)
 
 
 def deploy(
@@ -559,7 +594,7 @@ def deploy(
     *,
     built,
     build_dir=None,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
     global_offset=160 * 1024 * 1024,
     config=None,
     pto_isa_root=None,

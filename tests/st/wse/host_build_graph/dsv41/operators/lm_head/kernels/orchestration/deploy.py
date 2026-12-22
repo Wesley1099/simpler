@@ -14,9 +14,11 @@ from dataclasses import dataclass, field
 from simpler.task_interface import TaskArgs, TensorArgType
 
 from .....common import fixed_global_regions as storage
-from .....common.deployment import allocate_frames, pack_core_list, place_blocks, require_die
+from .....common.deployment import allocate_frames
+from .....common.host_binding import physical_core_words
 from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
+from .....common.topology import physical_core_id
 
 VOCAB = 129280
 HIDDEN = 5120
@@ -35,8 +37,8 @@ class Weight(Endpoint):
 
 def positions(worker, device_ids, placement):
     devices = tuple(device_ids)
-    memories = require_die(worker, devices)
-    sites = place_blocks(((r % 4, r // 4) for r in range(CORES)), placement)
+    memories = (worker.device_memory(),)
+    sites = tuple((0, physical_core_id(30 * (r % 4) + r // 4, placement)) for r in range(CORES))
     return memories, tuple((child, core, devices[child]) for child, core in sites)
 
 
@@ -61,9 +63,8 @@ def weight_source(worker, inputs, sites):
 
 
 def _frames(batch, memories, sites, sizes):
-    rows = tuple(tuple(core for _, core, _ in sites[c::4]) for c in range(4))
-    frames, cleanup = allocate_frames(batch, memories, rows, tuple(sizes[c::4] for c in range(4)))
-    return tuple(frames[r % 4][r // 4] for r in range(CORES)), cleanup
+    frames, cleanup = allocate_frames(batch, memories, (tuple(core for _, core, _ in sites),), (sizes,))
+    return frames[0], cleanup
 
 
 def _region(name, endpoint):
@@ -123,7 +124,10 @@ def prepare(batch, memories, sites, x, data, source):
                 args.add_tensor(fields[rank, name].tensor(), tag)
         args.add_scalar(30)
         args.add_scalar(child)
-        for word in pack_core_list(sites[rank][1] for rank in ranks):
+        cores = tuple(sites[rank][1] for rank in ranks)
+        default = tuple(physical_core_id(30 * child + i) for i in range(30))
+        words = () if cores == default else physical_core_words(cores)
+        for word in words:
             args.add_scalar(word)
         calls.append(args)
     return fields, tuple(calls), (weights["generation"], image)

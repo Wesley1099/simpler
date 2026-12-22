@@ -9,17 +9,47 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "deploy.h"
-#include "mla_bindings.h"
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = dsv41::mla_prolog::bindings::SignatureSize};
+#include "../../../../common/orchestration/native_arguments.h"
+#include "bindings.h"
+
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    dsv41::orchestration::Composition graph;
-    auto hc = dsv41::mla_prolog::bindings::hc(args), qa = dsv41::mla_prolog::bindings::qa(args);
-    auto qkv = dsv41::mla_prolog::bindings::qkv(args), cache = dsv41::mla_prolog::bindings::cache(args);
-    auto hidden = dsv41::mla_prolog::bindings::hidden(args), qr = dsv41::mla_prolog::bindings::qr(args);
-    auto query = dsv41::mla_prolog::bindings::query(args);
-    dsv41::mla_prolog::deploy(
-        graph, {hc->value, qa->value, qkv->value, cache->value, hidden->value, qr->value, query->value}
+
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
+    using namespace dsv41;
+    const auto hc =
+                   orchestration::Panels{
+                       {native_bindings::hc0(root), native_bindings::hc1(root), native_bindings::hc2(root),
+                        native_bindings::hc3(root)}
+                   },
+               qkv =
+                   orchestration::Panels{
+                       {native_bindings::qkv0(root), native_bindings::qkv1(root), native_bindings::qkv2(root),
+                        native_bindings::qkv3(root)}
+                   },
+               cache =
+                   orchestration::Panels{
+                       {native_bindings::cache0(root), native_bindings::cache1(root), native_bindings::cache2(root),
+                        native_bindings::cache3(root)}
+                   },
+               hidden =
+                   orchestration::Panels{
+                       {native_bindings::hidden0(root), native_bindings::hidden1(root), native_bindings::hidden2(root),
+                        native_bindings::hidden3(root)}
+                   },
+               qr =
+                   orchestration::Panels{
+                       {native_bindings::qr0(root), native_bindings::qr1(root), native_bindings::qr2(root),
+                        native_bindings::qr3(root)}
+                   },
+               query = orchestration::Panels{
+                   {native_bindings::query0(root), native_bindings::query1(root), native_bindings::query2(root),
+                    native_bindings::query3(root)}
+               };
+    const auto qa = native_bindings::qa(root);
+    orchestration::Composition graph;
+    mla_prolog::deploy_direct(
+        graph, hc.args(), qa->value, qkv.args(), cache.args(), hidden.args(), qr.args(), query.args()
     );
 }

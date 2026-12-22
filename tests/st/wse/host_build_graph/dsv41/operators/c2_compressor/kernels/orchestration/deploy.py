@@ -22,14 +22,12 @@ from simpler.wse import SramBinding
 from .....common import compressor_binding, peer_binding
 from .....common import fixed_global_regions as storage
 from .....common.c1_cache import cache_slots, main_updates
-from .....common.deployment import pack_core_list, require_die
+from .....common.deployment import pack_core_list
 from .....common.host_binding import encode_bf16
 from .....common.tensor_transfer import Endpoint
 from . import layout as L
 
 BLOCKS = 20
-SCALARS = 23
-DIRECT_SCALARS = SCALARS + 1 + BLOCKS
 
 
 def _plan_role(role, site, rank, activations, *, odd, main, targets):
@@ -210,16 +208,9 @@ class Binding:
         )
 
     def validate(self):
-        for c, (args, ranks) in enumerate(zip(self.arguments, self.ranks, strict=True)):
-            mask = _writer_mask(self.roles, ranks, self.options["main"])
-            last = args.scalar(SCALARS - 1)
-            if (
-                (last >> 16) != mask
-                or mask != self.writer_masks[c]
-                or last & 0xC000
-                or (args.scalar(SCALARS - 2) | args.scalar(SCALARS - 3)) >> 63
-            ):
-                raise ValueError("invalid C2 writer mask or reserved rank bits")
+        for args, ranks in zip(self.arguments, self.ranks, strict=True):
+            if args.scalar(5) != _writer_mask(self.roles, ranks, self.options["main"]):
+                raise ValueError("invalid C2 writer mask")
         if self._signature() != self.original:
             raise ValueError("compressor changed its prepared operands")
         self.image.require(self.worker, 0)
@@ -262,6 +253,19 @@ def _bind_prefixes(task, binding, operands, child, targets):
         task.add_tensor(binding.cache["pool"]["home_tensors"][0], TensorArgType.INOUT)
 
 
+def _workspace(binding, r):
+    frame = binding.frames[r]
+    end = min(
+        (
+            binding.fields[r, name].address.base - frame.address.base
+            for name in ("x0", "x1", "source0", "source1")
+            if (r, name) in binding.fields
+        ),
+        default=frame.nbytes,
+    )
+    return frame.slice(0, end).tensor()
+
+
 def _arguments(binding, operands, targets, group):
     tasks = []
     indirect = []
@@ -272,16 +276,7 @@ def _arguments(binding, operands, targets, group):
         held = TaskArgs()
         masks.append(_writer_mask(binding.roles, ranks, binding.options["main"]))
         for r in ranks:
-            frame = binding.frames[r]
-            end = min(
-                (
-                    binding.fields[r, name].address.base - frame.address.base
-                    for name in ("x0", "x1", "source0", "source1")
-                    if (r, name) in binding.fields
-                ),
-                default=frame.nbytes,
-            )
-            task.add_tensor(frame.slice(0, end).tensor(), TensorArgType.INOUT)
+            task.add_tensor(_workspace(binding, r), TensorArgType.INOUT)
             task.add_tensor(operands[0, r], TensorArgType.INPUT)
         if targets:
             _bind_prefixes(task, binding, operands, child, targets)
@@ -314,6 +309,23 @@ def _arguments(binding, operands, targets, group):
     binding.arguments = tuple(tasks)
     binding.indirect = tuple(indirect)
     binding.writer_masks = tuple(masks)
+
+
+def _direct_arguments(binding, operands, targets, group):
+    prefixes = {r: role.latent for r, role in enumerate(binding.roles) if targets and role.latent != L.MISSING}
+    writers = {r for r, role in enumerate(binding.roles) if binding.options["main"] and role.pool != L.MISSING}
+    arguments = compressor_binding.direct_arguments(
+        binding,
+        tuple(_workspace(binding, r) for r in range(80)),
+        operands,
+        targets,
+        group,
+        binding.options["start"],
+        binding.options["batches"],
+        prefixes,
+        writers,
+    )
+    binding.arguments = arguments
 
 
 def _bind_rank(fields, inputs, rotation, slots, r, plan, gathers, write, *, paired):
@@ -427,7 +439,7 @@ def _validate_projection(inputs, sources, devices, batch, targets):
         raise ValueError("invalid C2 cache range")
     if targets:
         sites = compressor_binding.prefixes(batch, targets, devices, 4, len(sources))
-        if sites != tuple((0, r) for r in range(8)):
+        if batch.worker.level == 3 and sites != tuple((0, r) for r in range(8)):
             raise ValueError("C2 K64 prefixes must use child zero Cores 0 through 7")
         if inputs.get("main_cache") is None or any(isinstance(source, dict) for source in sources):
             raise ValueError("C2 requires a main cache and Host or same-graph HC activations")
@@ -450,7 +462,7 @@ def prepare(
     batch,
     inputs,
     *,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
     placement=None,
     members=None,
     arena_offset=None,
@@ -462,9 +474,10 @@ def prepare(
     if (arena_offset is None) != bool(targets):
         raise ValueError("composed C2 requires the actual eight K input receivers per batch")
     worker = batch.worker
-    devices = tuple(device_ids)
     members = tuple(range(80)) if members is None else tuple(members)
-    sites, ranks = compressor_binding.positions(members, placement)
+    devices, memories, sites, ranks, physical = compressor_binding.deployment_sites(
+        worker, device_ids, placement, members
+    )
     sources = activations(inputs)
     bindings = tuple(compressor_binding.activation(source, worker, batch) for source in sources)
     publications = tuple(src["publication"] for src in sources if isinstance(src, dict))
@@ -475,7 +488,6 @@ def prepare(
             if not publication.completion.finalized:
                 raise ValueError("HC norm completion not finalized")
             publication.generation.retain(worker, held)
-    memories = require_die(worker, devices)
     start = _validate_projection(inputs, sources, devices, batch, targets)
     cache = inputs.get("main_cache")
     rotation = None
@@ -528,7 +540,9 @@ def prepare(
         norm_publications=publications,
     )
     operands = _populate(binding, plans, inputs, sources, targets, rotation, slots)
-    _arguments(binding, operands, targets, group_id)
+    _direct_arguments(binding, operands, targets, group_id)
+    abi = compressor_binding.direct_bindings(binding, physical, targets)
+    compressor_binding.seal_direct(abi, binding)
     binding.original = binding._signature()
     binding.validate()
     return binding

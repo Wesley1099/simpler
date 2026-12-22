@@ -12,6 +12,19 @@
 #include "orchestration_api.h"
 
 namespace dsv41 {
+inline constexpr unsigned LogicalCoresPerRegion = 30;
+inline constexpr unsigned PhysicalCoresPerRegion = 36;
+
+constexpr unsigned physical_core_id(unsigned owner) {
+    return owner / LogicalCoresPerRegion * PhysicalCoresPerRegion + owner % LogicalCoresPerRegion;
+}
+
+inline unsigned physical_core_id(const ChipTaskArgs &args, unsigned first_word, unsigned index, unsigned owner) {
+    constexpr unsigned EntriesPerWord = sizeof(uint64_t);
+    if (unsigned(args.scalar_count()) <= first_word) return physical_core_id(owner);
+    return (args.scalar<uint64_t>(first_word + index / EntriesPerWord) >> (8 * (index % EntriesPerWord))) & 0xffu;
+}
+
 inline constexpr unsigned CoreBits = 5;
 inline constexpr unsigned CoreCapacity = 1u << CoreBits;
 inline constexpr unsigned CoresPerWord = 64 / CoreBits;

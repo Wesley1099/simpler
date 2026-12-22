@@ -13,13 +13,14 @@ from pathlib import Path
 
 import numpy as np
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable, TaskArgs, TensorArgType
+from simpler.task_interface import CoreCallable, TaskArgs, TensorArgType
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common.deployment import CORE_LIST_WORDS, pack_core_list
-from ...common.host_binding import preparation
+from ...common.host_binding import physical_core_words, preparation
+from ...common.orchestration.native_arguments import NativeBindings
 from ...common.tensor_transfer import Endpoint
+from ...common.topology import CORES, direct_device_ids, physical_core_id, placement_override
 from ..wo_input import program as input_program
 from .kernels.orchestration import deploy as N
 
@@ -40,12 +41,10 @@ def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     )
 
 
-def signature():
-    return [D.INOUT] * 20 + [D.IN] * (20 + 16 * 6) + [D.SCALAR] * (9 + 4 * CORE_LIST_WORDS)
-
-
-def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, pending=None, batch=None):
+def prepare(worker, inputs, *, device_ids=None, placement=None, pending=None, batch=None, group_id=0):
     """Pack NZ weights by projection rank and join the producer's SRAM plan."""
+    device_ids = direct_device_ids(worker, device_ids)
+    placement = placement_override(placement)
     raw = {name: np.asarray(inputs[name], dtype="u1") for name in ("wa", "sa", "wb", "sb")}
     weights = dict(
         wa=raw["wa"].reshape(64, 4, 4096, 32).transpose(0, 2, 1, 3),
@@ -74,7 +73,31 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, pending=
             for name, width in (("codes", 4096), ("scales", 128))
         )
     with preparation(worker, batch, pending) as active:
-        return N.prepare(active, weights, activations, device_ids=device_ids, placement=placement, sources=sources)
+        binding = N.prepare(active, weights, activations, device_ids=device_ids, placement=placement, sources=sources)
+        if batch is None:
+            physical = tuple(physical_core_id(owner, placement) for owner in range(CORES))
+            source_cores = (
+                ()
+                if sources is None
+                else (endpoint.core for name in ("codes", "scales") for endpoint in sources[name]["endpoints"])
+            )
+            abi = NativeBindings(worker, device_ids, core_ids=tuple(dict.fromkeys((*physical, *source_cores))))
+            for shard, args in enumerate(arguments(binding, group_id=group_id)):
+                abi.add(f"panel{shard}", (args,))
+            binding["bindings"], binding["root_args"] = abi, abi.seal(active)
+        return binding
+
+
+def _panel_scalars(args, binding, child, ranks, mask, group_id, *, direct):
+    args.add_scalar(group_id)
+    args.add_scalar((mask << 1) | int(binding["exchange"]))
+    for word in physical_core_words(ranks):
+        args.add_scalar(word)
+    cores = binding["cores"][child]
+    baseline = tuple(physical_core_id(30 * child + i) for i in range(20))
+    if cores != baseline:
+        for word in physical_core_words(cores):
+            args.add_scalar(word)
 
 
 def arguments(binding, *, group_id):
@@ -85,6 +108,7 @@ def arguments(binding, *, group_id):
     ):
         raise ValueError("WO requires each ordered projection shard exactly once")
     result = []
+    direct = binding["worker"].level == 2
     for child in range(4):
         args = TaskArgs()
         for tensor in binding["arenas"][child::4]:
@@ -103,37 +127,27 @@ def arguments(binding, *, group_id):
             ranks.append(rank)
             for tensor in fields:
                 args.add_tensor(tensor, TensorArgType.INPUT)
-        if len(ranks) != 16 or mask >> 20:
+        if mask >> 20:
             raise ValueError("WO requires sixteen projection Blocks per Device")
-        for value in (child, *binding["device_ids"], group_id):
-            args.add_scalar(value)
-        for start in (0, 8):
-            args.add_scalar(sum(rank << (6 * i) for i, rank in enumerate(ranks[start : start + 8])))
-        args.add_scalar((mask << 1) | int(binding["exchange"]))
-        for row in binding["cores"]:
-            for word in pack_core_list(row):
-                args.add_scalar(word)
+        _panel_scalars(args, binding, child, ranks, mask, group_id, direct=direct)
         result.append(args)
     return result
 
 
-def build(platform="wsesim", *, build_dir, pto_isa_root=None):
-    """Compile the public callable deployment with the existing source computation."""
-
-    root = Path(build_dir)
-    compiler = KernelCompiler(platform)
-    core = build_core(platform, build_dir=root / "compute", pto_isa_root=pto_isa_root)
-    return ChipCallable.build(
-        signature=signature(),
-        func_name="aicpu_orchestration_entry",
-        config_name="aicpu_orchestration_config",
-        binary=compiler.compile_orchestration(
-            "host_build_graph",
-            str(Path(__file__).parent / "kernels/orchestration/orchestration.cpp"),
-            build_dir=root,
-        ),
-        children=[(101, core)],
+def build(binding, *, build_dir, pto_isa_root=None):
+    source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
+    return binding["bindings"].compile_callable(
+        "wsesim", source, build_dir, [(101, build_core(build_dir=build_dir, pto_isa_root=pto_isa_root))]
     )
+
+
+def launch(worker, handle, binding, config=None):
+    if worker is not binding["batch"].worker:
+        raise ValueError("SRAM binding belongs to another Worker")
+    abi, batch, args = binding["bindings"], binding["batch"], binding["root_args"]
+    abi.require_live(batch, args)
+    abi.require_callable(handle)
+    return batch.launch(handle, args[0], config)
 
 
 def output_bindings(worker, binding):
@@ -149,10 +163,3 @@ def resident_outputs(binding, completion=None):
         name: dict(endpoints=values, operands=tuple(binding["outputs"]), completion=completion)
         for name, values in output_bindings(binding["worker"], binding).items()
     }
-
-
-def launch(worker, program, binding, config=None, *, group_id):
-    from ...common.host_binding import launch_grouped  # noqa: PLC0415
-
-    calls = arguments(binding, group_id=group_id)
-    return launch_grouped(worker, binding["batch"], lambda: worker.register(program), calls, config)

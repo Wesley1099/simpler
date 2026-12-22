@@ -9,11 +9,13 @@
 
 """Host-only native Tensor collection; no source math."""
 
+import json
 import struct
 from unittest.mock import patch
 
 import numpy as np
 from simpler.task_interface import ArgDirection as D
+from simpler.task_interface import CallConfig
 
 from ...common.exchange.native import upload
 from ...common.fixed_global_regions import native_span
@@ -151,11 +153,13 @@ def scan_roles(worker, scan):
     """Count actual producers separately from launched and communicating Blocks."""
     roles = []
     ordered = {}
-    for child, device in enumerate(scan.device_ids):
-        args = scan.task_args[child]
+    direct = len(scan.device_ids) == 1
+    for panel, args in enumerate(scan.task_args):
+        child = 0 if direct else panel
+        device = scan.device_ids[child]
         block = 0
         for key, arena in scan.arenas.items():
-            if arena.child != child:
+            if (key[0] // 2 if direct else arena.child) != panel:
                 continue
             token, stripe, flags, visible = map(int, read(worker, arena.slice(0, 16), "<u4", (4,)))
             assert (token, stripe) == key and args.tensor(5 * block) == arena.tensor()
@@ -284,3 +288,53 @@ def check_groups(case, final_checks, groups, views, **kwargs):
         results.append(dict(outputs=list(tensors), check=tag, elements=count, errors=errors))
         assert not errors, "\n".join(errors)
     return results
+
+
+def run_indexer_binding(worker, implementation, binding, tmp_path):
+    registration = implementation.build(build_dir=tmp_path / "build").register(binding)
+    config = CallConfig()
+    config.enable_dep_gen = True
+    config.output_prefix = str(tmp_path / "capture")
+    run = registration.launch(binding, config)
+    registration.wait(run, timeout=180)
+    registration.retire(run)
+    return json.loads((tmp_path / "capture/calendar.json").read_text())
+
+
+def bound_scan_inputs(worker, inputs, devices):
+    """Publish independent read-only cache images before the scan prepares."""
+    from ...common.c1_cache import bind_index_cache, bind_main_cache  # noqa: PLC0415
+
+    initial = inputs["read_only_cache"]
+    cache = bind_main_cache(
+        worker, initial["pool"], inputs["table"], owners=range(8), offset=0, page_offset=0x3000000, device_ids=devices
+    )
+    pages = bind_index_cache(
+        worker,
+        *inputs["history"][:2],
+        owners=range(8),
+        device_ids=devices,
+        initial=initial,
+        offsets=dict(
+            split_k=0x1000000,
+            split_s=0x2000000,
+            combined_k=0x2100000,
+            split_pages=0x3001000,
+            combined_pages=0x3002000,
+        ),
+    )
+    return dict(inputs, main_cache=cache, index_cache=pages)
+
+
+def check_retrieval(worker, scan, golden, inputs):
+    views = {}
+    weight_ref = golden.reference(inputs)["scan_weights"]
+    for name, endpoints in scan.output_addresses.items():
+        if endpoints:
+            dtype = "bf16" if name in ("scan_scores", "scan_weights") else "<i4"
+            views[name] = {owner: read(worker, endpoint, dtype, (1, -1)) for owner, endpoint in endpoints.items()}
+    for owner, weight in views.get("scan_weights", {}).items():
+        np.testing.assert_array_equal(weight, weight_ref[owner])
+    errors, count = golden.selection_reference(inputs, views)
+    assert count > 0 and not errors, "\n".join(errors)
+    return views

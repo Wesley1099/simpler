@@ -12,11 +12,12 @@
 import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from .....common.deployment import FrameInputs, allocate_frames, core_lists, pack_core_list, require_die
-from .....common.host_binding import resident_dependencies
+from .....common.deployment import FrameInputs, allocate_frames
+from .....common.host_binding import physical_core_words, resident_dependencies
 from .....common.host_binding import tensor_endpoint as endpoint
 from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
+from .....common.topology import physical_core_id
 from .layout import ARENA_BYTES, FIELDS
 
 OPERANDS = ("x", "pre_mix", "fn", "gamma", "scales", "base", "wqa", "wscale")
@@ -56,14 +57,14 @@ def _sources(batch, inputs, devices):
     return sources
 
 
-def _group(cores, rms_epsilon, group_id, inputs, pending_x):
+def _group(cores, rms_epsilon, group_id, inputs, pending_x, *, direct=False):
     if pending_x and inputs["x"] is not None:
         raise ValueError("pending HC residual cannot also name a source")
     if not np.isfinite(rms_epsilon) or rms_epsilon <= 0:
         raise ValueError("HC RMS epsilon must be finite and positive")
     if type(group_id) is not int or group_id not in range(8):
         raise ValueError("invalid HC Group")
-    return core_lists(cores, 20)
+    return tuple(tuple(physical_core_id(30 * shard + i, cores) for i in range(20)) for shard in range(4))
 
 
 def _register_results(batch, view):
@@ -74,19 +75,22 @@ def _register_results(batch, view):
 
 def prepare(batch, inputs, *, device_ids, cores, rms_epsilon, group_id, pending_x=False):
     devices = tuple(device_ids)
-    rows = _group(cores, rms_epsilon, group_id, inputs, pending_x)
-    memories = require_die(batch.worker, devices)
+    direct = batch.worker.level == 2
+    rows = _group(cores, rms_epsilon, group_id, inputs, pending_x, direct=direct)
     sources = _sources(batch, inputs, devices)
-    frames, cleanup = allocate_frames(batch, memories, rows, ARENA_BYTES + 3200)
+    memories = (batch.worker.device_memory(),)
+    flat, cleanup = allocate_frames(batch, memories, (tuple(core for row in rows for core in row),), ARENA_BYTES + 3200)
+    frames = tuple(flat[0][i : i + 20] for i in range(0, len(flat[0]), 20))
     initial = FrameInputs(batch)
     allocations = [dict(zip(row, frame, strict=True)) for row, frame in zip(rows, frames, strict=True)]
     arenas, tables = [], []
     mask = int("x" in sources) + 2 * int("pre_mix" in sources)
     operands = []
     for rank in range(80):
-        child = rank % 4
-        core = rows[child][rank // 4]
-        address = allocations[child][core]
+        shard = rank % 4
+        child = 0
+        core = rows[shard][rank // 4]
+        address = allocations[shard][core]
 
         def view(offset, length, base=address, c=child, k=core):
             start = base + offset
@@ -218,10 +222,10 @@ class Binding(dict):
             name: {
                 rank: endpoint(
                     (self.arenas[rank] + FIELDS[name][0]).tensor((FIELDS[name][1],), DataType.UINT8),
-                    memory=self["worker"].device_memory(worker_id=rank % 4),
-                    child=rank % 4,
+                    memory=self["worker"].device_memory(worker_id=(0)),
+                    child=(0),
                     core=self["cores"][rank % 4][rank // 4],
-                    device_id=self["device_ids"][rank % 4],
+                    device_id=self["device_ids"][(0)],
                 )
                 for rank in range(80)
             }
@@ -234,10 +238,10 @@ class Binding(dict):
             name: {
                 rank: endpoint(
                     descriptor["windows"][rank % 4][descriptor["cores"][rank % 4][rank // 4]],
-                    memory=self["worker"].device_memory(worker_id=rank % 4),
-                    child=rank % 4,
+                    memory=self["worker"].device_memory(worker_id=(0)),
+                    child=(0),
                     core=descriptor["cores"][rank % 4][rank // 4],
-                    device_id=self["device_ids"][rank % 4],
+                    device_id=self["device_ids"][(0)],
                 )
                 for rank in range(80)
             }
@@ -262,15 +266,10 @@ def arguments(binding, child):
     for fields in binding["operands"][child::4]:
         for value in fields:
             args.add_tensor(value, TensorArgType.INPUT)
-    args.add_scalar(child)
-    args.add_scalar(np.asarray(binding["rms_epsilon"], dtype="<f4").view("<u4").item())
-    args.add_scalar(binding["mask"])
-    for device in binding["device_ids"]:
-        args.add_scalar(device)
-    for row in binding["cores"]:
-        for word in pack_core_list(row):
-            args.add_scalar(word)
-    args.add_scalar(binding["group_id"])
-    for dependency in binding.get("dependencies", ()):
-        args.add_dep(dependency)
+    epsilon = np.asarray(binding["rms_epsilon"], dtype="<f4").view("<u4").item()
+    cores = binding["cores"][child]
+    baseline = tuple(physical_core_id(30 * child + i) for i in range(20))
+    words = () if cores == baseline else physical_core_words(cores)
+    for word in (binding["group_id"], epsilon, binding["mask"], *words):
+        args.add_scalar(word)
     return args

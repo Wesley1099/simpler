@@ -16,10 +16,11 @@ import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from .....common import fixed_global_regions as storage
-from .....common.deployment import EXPERT_UP, allocate_frames, balanced_expert_placement, require_die
+from .....common.deployment import EXPERT_UP, allocate_frames, expert_owners
 from .....common.peer_binding import ENDPOINT_BYTES, prepare_sram_peers
 from .....common.role_frames import Frame, reserve
 from .....common.tensor_transfer import Endpoint
+from .....common.topology import physical_core_id
 
 DOWN_GROUPS = tuple((root,) + tuple(block for block in range(80) if block != root) for root in (0, 30, 60)) + (
     (90,) + tuple(block for block in range(80, 120) if block != 90),
@@ -105,12 +106,7 @@ def prepare(batch, inputs, payload, capacity, device_ids, placement, pending):
         raise ValueError("FFN requires positive multiple-of-eight capacity")
     if inputs.get("gate") is not None and tuple(device_ids) != inputs["gate"]["device_ids"]:
         raise ValueError("Gate belongs to another Device mapping")
-    owners = tuple(
-        30 * c + k
-        for c, k, _ in balanced_expert_placement(
-            device_ids, placement=placement, remapped=inputs.get("options", {}).get("remapped", False)
-        )
-    )
+    owners = expert_owners(device_ids, placement=placement, remapped=inputs.get("options", {}).get("remapped", False))
     keep = bool(inputs.get("keep_down_shards", False))
     matrices = _weights(payload)
     plans = tuple(Frame(FIELDS) for _ in owners)
@@ -211,7 +207,7 @@ class CombineBinding:
         storage.preflight(self.batch.worker, self.writes)
 
 
-def _combine_sources(experts, routes, mixed, devices):
+def _combine_sources(experts, routes, mixed, devices, sites):
     def checked(name, endpoints, count, size):
         if len(endpoints) != count or any(
             not isinstance(ep, Endpoint) or ep.nbytes != size or ep.device_id != devices[ep.child] for ep in endpoints
@@ -235,8 +231,7 @@ def _combine_sources(experts, routes, mixed, devices):
         raise ValueError("duplicate Combine replica owner")
 
     sources = []
-    for rank in range(HIDDEN_OWNERS):
-        site = rank % 4, rank // 4
+    for rank, site in enumerate(sites):
         # Gate roots gather all eight tokens. HC FFN finalizes identical AllReduce coefficients on every HC site.
         records = tuple(
             ep if site == (ep.child, ep.core) or site not in selected else selected[site].slice(48 * t, 48)
@@ -285,23 +280,24 @@ def bind_combine(batch, experts, routes, mixed, remote, device_ids, group_id):
     if type(group_id) is not int or group_id not in range(8):
         raise ValueError("Combine requires the dense HC QA Group")
     devices = tuple(device_ids)
-    memories = require_die(batch.worker, devices)
-    sources = _combine_sources(experts, routes, mixed, devices)
+    memories = (batch.worker.device_memory(),)
+    sites = [(0, physical_core_id(30 * (r % 4) + r // 4)) for r in range(HIDDEN_OWNERS)]
+    sources = _combine_sources(experts, routes, mixed, devices, sites)
     ep_inputs = _ep_inputs(batch, remote, devices)
     lengths = [
-        X_BYTES + MIX_BYTES + (0 if (fields[-1].child, fields[-1].core) == (r % 4, r // 4) else COEFFICIENT_SCRATCH)
-        for r, fields in enumerate(sources)
+        X_BYTES + MIX_BYTES + (0 if (fields[-1].child, fields[-1].core) == site else COEFFICIENT_SCRATCH)
+        for fields, site in zip(sources, sites, strict=True)
     ]
     sizes = [n + TABLE_BYTES + (REMOTE_BYTES if ep_inputs is None else 0) for n in lengths]
-    windows, cleanup = allocate_frames(
-        batch, memories, [range(HIDDEN_OWNERS // 4)] * 4, [sizes[child::4] for child in range(4)]
-    )
-    calls = tuple(TaskArgs() for _ in devices)
+    windows, cleanup = allocate_frames(batch, memories, (tuple(core for _, core in sites),), (sizes,))
+    addresses = windows[0]
+    calls = tuple(TaskArgs() for _ in range(4))
     outputs = {"x": [], "pre_mix": []}
     stable, writes = [], []
     for rank, fields in enumerate(sources):
-        child, core = rank % 4, rank // 4
-        address = windows[child][core]
+        child, core = sites[rank]
+        panel = rank // 20
+        address = addresses[rank]
         arena = Endpoint(address, sizes[rank], child, core, devices[child])
         frame = _view(batch, arena.slice(0, lengths[rank]))
         batch.output(frame)
@@ -319,10 +315,11 @@ def bind_combine(batch, experts, routes, mixed, remote, device_ids, group_id):
             batch, name="Combine", sources=(*_source_views(batch, fields), expert), targets=(table,)
         )
         stable.append(storage.region("Combine static", address + frame.nbytes, arena.nbytes - frame.nbytes))
-        calls[child].add_tensor(frame.tensor, TensorArgType.INOUT)
-        calls[child].add_tensor(peers.endpoints[0], TensorArgType.INPUT)
+        calls[panel].add_tensor(frame.tensor, TensorArgType.INOUT)
+        calls[panel].add_tensor(peers.endpoints[0], TensorArgType.INPUT)
     for child, args in enumerate(calls):
-        for scalar in (child, *devices, group_id):
+        scalars = (group_id,)
+        for scalar in scalars:
             args.add_scalar(scalar)
     image = storage.Image(batch.worker, stable, batch=batch)
     storage.activate_batch(batch, (image,))

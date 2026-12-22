@@ -11,9 +11,9 @@
 
 import struct
 
-from simpler.task_interface import DataType
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from .deployment import FrameInputs, allocate_frames, require_die
+from .deployment import FrameInputs, allocate_frames
 from .peer_binding import prepare_sram_peers
 from .tensor_transfer import Endpoint
 
@@ -93,16 +93,14 @@ class Frame:
 
 
 def reserve(batch, device_ids, owners, plans):
-    memories = require_die(batch.worker, device_ids)
-    sizes = [0] * 120
-    for owner, plan in zip(owners, plans, strict=True):
-        sizes[owner] = plan.layout()
-    windows, cleanup = allocate_frames(batch, memories, [range(30)] * 4, [sizes[i : i + 30] for i in range(0, 120, 30)])
     inputs = FrameInputs(batch)
-    frames = [None] * 120
-    for owner, plan in zip(owners, plans, strict=True):
-        child, core = divmod(owner, 30)
-        frames[owner] = plan.initialize(inputs, windows[child][core], sizes[owner], child, core, device_ids[child])
+    sizes = tuple(plan.layout() for plan in plans)
+    memory = batch.worker.device_memory()
+    windows, cleanup = allocate_frames(batch, (memory,), (owners,), (sizes,))
+    frames = [
+        plan.initialize(inputs, address, size, 0, core, device_ids[0])
+        for plan, address, size, core in zip(plans, windows[0], sizes, owners, strict=True)
+    ]
     binding = dict(
         worker=batch.worker,
         batch=batch,
@@ -113,3 +111,30 @@ def reserve(batch, device_ids, owners, plans):
         frames=tuple(frames),
     )
     return binding, inputs
+
+
+def root_arguments(binding, header, sources):
+    """Pack Frame views and retain the SRAM windows used by the indirect sources."""
+    root = TaskArgs()
+    windows = {source.core: source.window for source in sources}
+    for core, frame, plan in zip(binding["owners"], binding["frames"], binding["plans"], strict=True):
+        window = windows.pop(core, None)
+        if window is not None:
+            offset = plan.arena.address.base - window.base
+            frame = (window + offset).tensor(frame.shapes, DataType.UINT8)
+        root.add_tensor(frame, TensorArgType.INOUT)
+    for window in windows.values():
+        root.add_tensor(window.tensor((window.nbytes,), DataType.UINT8), TensorArgType.INPUT)
+    for scalar in header:
+        root.add_scalar(scalar)
+    words = binding["words"]
+    if sources:
+        for lo, hi in zip(words[::2], words[1::2], strict=True):
+            root.add_scalar((lo & 0xFFFFFFFF) | ((hi & 0xFFFFFFFF) << 32))
+        for rank, word in enumerate(words):
+            if word >> 32:
+                root.add_scalar(rank | ((word >> 32) << 8))
+    else:
+        for word in words:
+            root.add_scalar(word)
+    return root

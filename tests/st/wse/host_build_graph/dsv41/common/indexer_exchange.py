@@ -19,9 +19,11 @@ from simpler.task_interface import CoreCallable, TaskArgs, TensorArgType
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from . import fixed_global_regions as storage
-from .deployment import allocate_frames, core_lists, pack_core_list, require_die
+from .deployment import allocate_frames, core_lists
+from .host_binding import physical_core_words
 from .peer_binding import ENDPOINT_BYTES, prepare_sram_peers
 from .tensor_transfer import Endpoint, reject_source_destination_overlaps
+from .topology import DEVICE_CORES
 
 
 def build_core(platform="wsesim", *, build_dir, pto_isa_root=None):
@@ -84,10 +86,15 @@ def _layout(transfers, devices, members):
         raise ValueError("duplicate Indexer synchronization participant")
     if not locations <= active:
         raise ValueError("Indexer synchronization is missing a source or target")
-    rows = tuple(tuple(sorted(k for d, k in active if d == c)) for c in range(4))
+    rows = tuple(tuple(sorted(k for d, k in active if d == c)) for c in range(len(devices)))
     if sum(map(len, rows)) != len(active):
         raise ValueError("invalid Indexer synchronization child")
-    return core_lists(rows, tuple(map(len, rows))), receivers, tuple(targets)
+    if len(devices) == 1:
+        if any(type(core) is not int or not 0 <= core < DEVICE_CORES for core in rows[0]):
+            raise ValueError("Indexer exchange requires physical Core IDs within the Device")
+    else:
+        rows = core_lists(rows, tuple(map(len, rows)))
+    return rows, receivers, tuple(targets)
 
 
 def prepare(batch, moves, *, device_ids, kernel, group, members=None):
@@ -102,7 +109,7 @@ def prepare(batch, moves, *, device_ids, kernel, group, members=None):
     n = len(transfers[0])
     active = tuple(tuple(k for k in row if (c, k) in receivers) for c, row in enumerate(rows))
     sizes = tuple(tuple(ENDPOINT_BYTES * n * len(receivers[c, k]) for k in row) for c, row in enumerate(active))
-    memories = require_die(batch.worker, devices)
+    memories = (batch.worker.device_memory(),)
     allocations, _ = allocate_frames(batch, memories, active, sizes)
     writers = tuple(storage.region("exchange", dst.address, dst.nbytes) for dst in targets)
     storage.preflight(batch.worker, writers, disjoint=True)
@@ -128,10 +135,9 @@ def prepare(batch, moves, *, device_ids, kernel, group, members=None):
             tables.append(table)
             peers = prepare_sram_peers(batch, name="Indexer exchange", sources=sources, targets=[view(table)])
             task.add_tensor(peers.endpoints[0], TensorArgType.INPUT)
-        for word in (kernel, group, n, mask, *devices, *map(len, rows)):
+        receiver_words = tuple((mask >> bit) & ((1 << 64) - 1) for bit in range(0, DEVICE_CORES, 64))
+        words = (kernel, group, n, len(row), *receiver_words, *physical_core_words(row))
+        for word in words:
             task.add_scalar(word)
-        for ordered in rows:
-            for word in pack_core_list(ordered):
-                task.add_scalar(word)
         args.append(task)
     return Exchange(rows, kernel, group, transfers, tuple(tables), writers, tuple(args))

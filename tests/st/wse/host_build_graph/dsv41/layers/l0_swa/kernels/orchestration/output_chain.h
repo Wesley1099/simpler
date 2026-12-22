@@ -9,27 +9,25 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-
-#include "../../../../common/orchestration/composition.h"
-#include "../../../../common/orchestration/native_arguments.h"
 #include "../../../../operators/wo_input/kernels/orchestration/deploy.h"
 #include "../../../../operators/wo_projection/kernels/orchestration/deploy.h"
 #include "../../../../operators/hc_ffn/kernels/orchestration/deploy.h"
 #include "../../../../operators/gate/kernels/orchestration/deploy.h"
 #include "../../../../operators/ffn/kernels/orchestration/deploy.h"
+#include "../../../../common/orchestration/native_arguments.h"
 
 namespace dsv41::l0_swa {
-struct OutputArguments {
-    const ChipTaskArgs &input, &projection, &hc, &gate, &ffn;
-};
 
-inline orchestration::Tasks deploy_output_ffn(
-    orchestration::Composition &graph, const OutputArguments &args, const orchestration::Tasks &attention
+inline orchestration::Tasks deploy_output_chain(
+    orchestration::Composition &graph, const orchestration::Panels &wo_input_args, const orchestration::Panels &wo,
+    const orchestration::Panels &hc, const orchestration::Panels &gate_args, const orchestration::Panels &ffn_args,
+    const orchestration::Tasks &attended
 ) {
-    const auto packed = graph.call(args.input, wo_input::deploy, attention);
-    const auto projected = graph.call(args.projection, wo_projection::deploy, packed);
-    const auto mixed = graph.call(args.hc, hc_ffn::deploy, projected);
-    const auto routed = graph.call(args.gate, gate::deploy, mixed);
-    return graph.call(args.ffn, ffn::deploy, routed);
+    const auto packed = wo_input::deploy_direct(graph, wo_input_args.args(), attended);
+    const auto projected = wo_projection::deploy_direct(graph, wo.args(), packed);
+    const auto mixed = hc_ffn::deploy_direct(graph, hc.args(), projected);
+    const auto routed = gate::deploy_direct(graph, gate_args.args(), mixed);
+    return ffn::deploy_direct(graph, ffn_args.args(), routed);
 }
+
 }  // namespace dsv41::l0_swa

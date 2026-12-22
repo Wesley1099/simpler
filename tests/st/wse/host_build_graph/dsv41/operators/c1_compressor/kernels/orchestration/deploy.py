@@ -18,7 +18,7 @@ from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from .....common import compressor_binding, host_binding
 from .....common import fixed_global_regions as storage
 from .....common.c1_cache import cache_slots, main_updates
-from .....common.deployment import pack_core_list, require_die
+from .....common.deployment import pack_core_list
 from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
 from . import layout as L
@@ -241,7 +241,7 @@ def prepare(
     batch,
     inputs,
     *,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
     placement=None,
     targets=(),
     group_id=3,
@@ -249,14 +249,15 @@ def prepare(
     binding_type=Binding,
 ):
     """Plan every operand in the caller's batch before its first upload."""
-    worker, devices = batch.worker, tuple(device_ids)
-    memories = require_die(worker, devices)
+    worker = batch.worker
     mode, sources, queries = inputs_for_batches(inputs)
     count = len(sources)
     if type(group_id) is not int or not 0 <= group_id < 8 or (mode == L.CACHE) != bool(targets):
         raise ValueError("C1 cache writes require the actual local K prefixes and a valid Group")
     members = tuple(inputs.get("members", range(80)))
-    sites, ranks = compressor_binding.positions(members, placement)
+    devices, memories, sites, ranks, physical = compressor_binding.deployment_sites(
+        worker, device_ids, placement, members
+    )
     bindings = tuple(compressor_binding.activation(src, worker, batch) for src in sources)
     publications = tuple(src["publication"] for src in sources if isinstance(src, dict))
     if publications:
@@ -316,7 +317,13 @@ def prepare(
         publications,
     )
     operands, static = _bind(result, sources, queries, weight, gamma, rotation, slots, targets)
-    result.arguments = _arguments(result, operands, targets, group_id)
+    frames = tuple(frame.slice(0, layout.workspace).tensor() for frame, layout in zip(frames, layouts, strict=True))
+    prefixes = {rank: row for row, rank in enumerate(roots)} if targets else {}
+    result.arguments = compressor_binding.direct_arguments(
+        result, frames, operands, targets, group_id, mode, count, prefixes, prefixes
+    )
+    abi = compressor_binding.direct_bindings(result, physical, targets)
+    compressor_binding.seal_direct(abi, result)
     result.image = storage.Image(worker, static, batch=batch)
     storage.activate_batch(batch, (result.image,))
     result.original = result._signature()

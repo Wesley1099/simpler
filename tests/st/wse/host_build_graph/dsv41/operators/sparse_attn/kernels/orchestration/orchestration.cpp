@@ -9,18 +9,17 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "deploy.h"
-extern "C" OrchestrationConfig bound_attention_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = dsv41::sparse_attn::BoundArgs};
-}
-extern "C" void bound_attention(const ChipTaskArgs &args) {
-    dsv41::orchestration::Composition graph;
-    dsv41::sparse_attn::deploy(graph, args);
+#include "../../../../common/orchestration/native_arguments.h"
+#include "bindings.h"
+
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
 
-extern "C" OrchestrationConfig paged_attention_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = dsv41::sparse_attn::PagedTensors + dsv41::sparse_attn::PagedScalars};
-}
-extern "C" void paged_attention(const ChipTaskArgs &args) {
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
+    auto p0 = native_bindings::storage0(root), p1 = native_bindings::storage1(root),
+         p2 = native_bindings::storage2(root), p3 = native_bindings::storage3(root);
+    std::array<const ChipTaskArgs *, 4> parts = {&p0->value, &p1->value, &p2->value, &p3->value};
     dsv41::orchestration::Composition graph;
-    dsv41::sparse_attn::deploy_paged(graph, args, 0, 0);
+    dsv41::sparse_attn::deploy_direct(graph, parts);
 }

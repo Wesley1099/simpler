@@ -2,21 +2,22 @@
 
 The Simpler test in this directory checks the logical outputs against the CPU reference and verifies the resident Device and Core bindings.
 
-The same batch of eight tokens crosses three consecutive grouped Runs
-on one Worker. Each layer has one Host submission, one NEXT_LEVEL node,
-four Device dispatches and one terminal wait. The next layer borrows
-the completed storage. Report its confirmations of predecessor handles
-separately from new submissions and from the waits in rejection tests.
+The same batch of eight tokens crosses three consecutive Runs on one L2
+Worker. Each layer has one Host submission, one Device dispatch and one
+terminal wait. The next layer borrows the completed storage. Report its
+confirmations of predecessor handles separately from new submissions and
+from the waits in rejection tests.
 
 | Layer | Tasks | Blocks | Producer and consumer |
 | ----- | ----: | -----: | --------------------- |
-| L20 | 89 | 1808 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
-| L24 | 84 | 1720 | K138 rescores the L20 candidates, K134 reads the new selection |
-| L25 | 68 | 1440 | K134 uses the accepted L24 selection and L20 pool |
-| Full chain | 241 | 4968 | Three distinct root submissions and 12 Device dispatches |
+| L20 | 23 | 1808 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
+| L24 | 21 | 1720 | K138 rescores the L20 candidates, K134 reads the new selection |
+| L25 | 17 | 1440 | K134 uses the accepted L24 selection and L20 pool |
+| Full chain | 61 | 4968 | Three consecutive Host submissions and Device dispatches |
 
 ```bash
-python -m pytest tests/st/wse/host_build_graph/dsv41/cases/multilayers/l20_l24_l25 --platform wsesim --manual include --device 0-3
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/multilayers/l20_l24_l25 \
+  --platform wsesim --runtime host_build_graph --device 0 --max-parallel 1 --manual include
 ```
 
 ## 1K context and Top-512
@@ -54,8 +55,8 @@ the exact BF16 matrix digest before reading L20 split K and scales.
 | L20 `candidate_blocks` → `cand_pool` | Eight roots supply I32[2049] headers containing count, logical block IDs and -1 padding | L24 scan reads its local L20 header on all 120 Cores |
 | L24 `selected_positions` | One I32[513] record per token, containing count, logical positions, and -1 padding | Scan 138 publishes to 80 FA Cores. L24 and L25 attention kernels share each local replica |
 
-The physical roots in logical token order are 0, 3, 30, 33, 60, 63, 90
-and 93. The SRAM initialization batch sets the unused fields to -1.
+The default physical roots in logical token order are 0, 3, 36, 39, 72,
+75, 108 and 111. The SRAM initialization batch sets the unused fields to -1.
 K138 joins the root PEs and sends only the bounded count and ID prefix.
 The original full headers, including all padding, are checked exactly.
 
@@ -73,8 +74,8 @@ are compared exactly and separately from layer precision.
 ## MoE to the next layer frontend
 
 In every layer the graph orders Gate, FFN Down and K136 explicitly.
-K136 uses the same 80 dense HC positions and the same four Devices.
-Rank `r` writes both `x` and `pre_mix` on child `r % 4`, Core `r // 4`.
+K136 uses the 80 dense HC positions on the executing Device.
+Rank `r` writes both `x` and `pre_mix` on Core `36 * (r % 4) + r // 4`.
 The following HC stage consumes those same SRAM views. Its owner and
 the cache leases remain valid through the final reader.
 See [task completion](../../common/tensor-shapes.md#task-completion).

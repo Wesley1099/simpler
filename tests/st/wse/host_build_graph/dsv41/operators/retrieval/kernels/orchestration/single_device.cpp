@@ -8,7 +8,9 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "../../../../common/core_map.h"
 #include "orchestration_api.h"
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -23,15 +25,20 @@ static_assert(
 
 // The same ordered byte list supplies physical placement and every lane's logical rank.
 unsigned core_at(const ChipTaskArgs &args, unsigned index) {
-    return (args.scalar<uint64_t>(index / 8) >> (8 * (index % 8))) & 0xff;
+    const unsigned token = index / Stripes, stripe = index % Stripes;
+    const unsigned owner = token / 2 * 30 + stripe % 5 * 6 + token % 2 * 3 + stripe / 5;
+    return dsv41::physical_core_id(args, 0, index, owner);
 }
 }  // namespace
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
+    (void)args;
     return {.expected_arg_count = Tensors + PlacementWords};
 }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+    if (args.tensor_count() != Tensors || args.scalar_count() != PlacementWords)
+        throw std::invalid_argument("invalid Retrieval tensor or placement arity");
     std::vector<CoreTaskArgs> blocks(Blocks);
     WseLaunchSpec launch;
     launch.thread_num = Lanes;

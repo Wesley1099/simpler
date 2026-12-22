@@ -14,13 +14,14 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 
 import numpy as np
-from simpler.task_interface import DataType, TaskArgs
+from simpler.task_interface import DataType
 from simpler.worker import RunHandle, RunReclamationUnconfirmed
 
 from .....common import c1_cache, indexer_qw
 from .....common import fixed_global_regions as storage
 from .....common.exchange.native import upload
 from .....common.index_cache_binding import index_target_spans
+from .....common.topology import CORES, physical_core_id
 from .....operators.c1_compressor.kernels.orchestration import deploy as direct
 from .....operators.c2_compressor.kernels.orchestration import deploy as compression
 from .....operators.hc_qa.kernels.orchestration.layout import FIELDS
@@ -39,10 +40,11 @@ def _norm(batch, front, devices):
         raise ValueError("C2 needs the current front's normalized rows")
     result = []
     for i in range(80):
-        child = i % 4
-        core = hc["cores"][child][i // 4]
-        address = hc["allocations"][child][core] + FIELDS["norm"][0]
-        tensor = descriptor["windows"][child][core]
+        panel = i % 4
+        child = 0 if len(devices) == 1 else panel
+        core = hc["cores"][panel][i // 4]
+        address = hc["allocations"][panel][core] + FIELDS["norm"][0]
+        tensor = descriptor["windows"][panel][core]
         if tensor != address.tensor((8, 64), DataType.BFLOAT16):
             raise ValueError("C2 normalized input differs from its actual HC allocation")
         result.append(batch.view(tensor, child=child, core=core, address=address))
@@ -201,7 +203,7 @@ def prepare(batch, inputs, *, device_ids, front, projection, sources, cache_offs
         batch,
         dict(kin, index_cache=index.result, start=start, kernel_id=132, group_id=groups[1], prefix_rows=rows),
         device_ids=devices,
-        placement=(tuple(range(8)), (), (), ()),
+        placement=(tuple(physical_core_id(i) for i in range(CORES))),
     )
     params = dict(projection, norm=_norm(batch, front, devices), main_cache=main.result)
     angle = np.asarray(projection_k[2]).reshape(-1, 32, 2)
@@ -212,13 +214,21 @@ def prepare(batch, inputs, *, device_ids, front, projection, sources, cache_offs
         module = compression
         params.update(main_rotation=angle[:4])
     compressed = module.prepare(
-        batch, params, device_ids=devices, placement=front["hc"]["cores"], targets=k.prefix, group_id=groups[0]
+        batch,
+        params,
+        device_ids=devices,
+        placement=(None),
+        targets=k.prefix,
+        group_id=groups[0],
     )
     for i, v in enumerate(k.prefix):
         e = compressed.fields[i, "latent"]
         if e.address.identity != v.address.identity or e.address.base != v.base or e.nbytes != v.nbytes:
             raise ValueError("compressor latent differs from K input prefix")
-    tasks = {f"c{ratio}_compress": compressed.arguments, "k_project": (k.arguments, TaskArgs(), TaskArgs(), TaskArgs())}
+    tasks = {
+        f"c{ratio}_compress": compressed.arguments,
+        "k_project": ((k.arguments,)),
+    }
     payload = np.ascontiguousarray(sparse["pool"]).tobytes()
     planned = ExitStack()
     try:

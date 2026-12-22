@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#define DSV41_L0_DIRECT 1
 #include "deploy.h"
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
@@ -16,5 +17,5 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ar
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     dsv41::orchestration::Composition graph;
-    dsv41::l0_swa::deploy(graph, args);
+    dsv41::l0_swa::deploy_direct(graph, args);
 }

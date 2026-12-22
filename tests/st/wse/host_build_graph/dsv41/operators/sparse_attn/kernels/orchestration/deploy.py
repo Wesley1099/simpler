@@ -17,11 +17,15 @@ from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as s
 from tests.st.wse.host_build_graph.dsv41.common.deployment import (
     allocate_frames,
     core_lists,
-    pack_core_list,
-    require_die,
 )
+from tests.st.wse.host_build_graph.dsv41.common.host_binding import physical_core_words
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES_PER_DEVICE, FA_GROUPS, scope_placement
+from tests.st.wse.host_build_graph.dsv41.common.topology import (
+    CORES_PER_DEVICE,
+    FA_GROUPS,
+    physical_core_id,
+    scope_placement,
+)
 
 from .layout import (
     ALL_STATS,
@@ -57,6 +61,17 @@ class Deployment:
     device_ids: tuple
 
 
+def _panel_arguments(task, shard, group, device_ids, cores, paged):
+    child = 0
+    if paged is not None:
+        task.add_tensor(paged.pool[child], TensorArgType.INPUT)
+    first = 4 * shard
+    baseline = tuple(physical_core_id(o) for owners in FA_GROUPS[first : first + 4] for o in owners)
+    words = () if tuple(cores[shard]) == baseline else physical_core_words(cores[shard])
+    for word in (group, *((paged.roles[shard],) if paged is not None else ()), *words):
+        task.add_scalar(word)
+
+
 def _package(bindings, workspaces, device_ids, cores, group, *, paged=None):
     slots = PAGED_FIELDS if paged is not None else FIELDS
     unused = {
@@ -69,9 +84,10 @@ def _package(bindings, workspaces, device_ids, cores, group, *, paged=None):
     }
     tasks, outputs = [], {}
     endpoints = []
-    for child in range(4):
+    for shard in range(4):
+        child = 0
         task = TaskArgs()
-        for token in range(2 * child, 2 * child + 2):
+        for token in range(2 * shard, 2 * shard + 2):
             for half in range(2):
                 for lane in range(5):
                     key = token, half, lane
@@ -89,20 +105,10 @@ def _package(bindings, workspaces, device_ids, cores, group, *, paged=None):
                         task.add_tensor(native[name], direction)
                     if lane == fields.get("root", 0):
                         address = workspace + OUTPUT
-                        core = cores[child][(token % 2) * 10 + 5 * half + lane]
+                        core = cores[shard][(token % 2) * 10 + 5 * half + lane]
                         endpoints.append(Endpoint(address, 32768, child, core, device_ids[child]))
                         outputs[token, half] = address.tensor(shapes=(32, 512), dtype=DataType.BFLOAT16)
-        if paged is not None:
-            task.add_tensor(paged.pool[child], TensorArgType.INPUT)
-        task.add_scalar(child)
-        task.add_scalar(group)
-        for device in device_ids:
-            task.add_scalar(device)
-        for row in cores:
-            for word in pack_core_list(row):
-                task.add_scalar(word)
-        if paged is not None:
-            task.add_scalar(paged.roles[child])
+        _panel_arguments(task, shard, group, device_ids, cores, paged)
         tasks.append(task)
     return Deployment(tasks, outputs, tuple(endpoints), dict(workspaces), device_ids)
 
@@ -139,14 +145,18 @@ class Binding(dict):
             self["source"].validate(self)
 
 
-def _resident(batch, source, devices, child, owner, shape, dtype):
+def _resident(batch, source, devices, owner, shape, dtype):
     if not isinstance(source, dict):
         return None
+    shard, core = divmod(owner, 30)
+    if len(devices) == 1:
+        core = physical_core_id(owner, source.get("physical_cores"))
     if source["layout"] != "fa_source_owner_order" or tuple(source["device_ids"]) != devices:
         raise ValueError("attention requires actual FA producer owners")
-    view = source["operands"][child][owner]
+    view = source["operands"][shard][core]
+    child = 0 if len(devices) == 1 else shard
     if (
-        (view.child, view.core) != (child, owner)
+        (view.child, view.core) != (child, core)
         or not view.contiguous
         or tuple(view.tensor.shapes) != shape
         or view.tensor.dtype != dtype.value
@@ -207,11 +217,11 @@ def _plan(batch, inputs, device_ids, cores):
     for rank, group in enumerate(FA_GROUPS):
         token, half = divmod(rank, 2)
         for lane, owner in enumerate(group):
-            child, source = divmod(owner, 30)
-            core = cores[child][len(sizes[child])]
-            q = _resident(batch, query, device_ids, child, source, (32, 512), DataType.BFLOAT16)
+            shard = owner // 30
+            core = cores[shard][len(sizes[shard])]
+            q = _resident(batch, query, device_ids, owner, (32, 512), DataType.BFLOAT16)
             cached = bool(len(cache) and lane)
-            w = None if cached else _resident(batch, window, device_ids, child, source, (256, 544), DataType.UINT8)
+            w = None if cached else _resident(batch, window, device_ids, owner, (256, 544), DataType.UINT8)
             positions = _positions(inputs, visible, cache, token, lane)
             end = GATHERED_O if lane else WORKSPACE_BYTES
             pool = cache if cached else window
@@ -225,7 +235,7 @@ def _plan(batch, inputs, device_ids, cores):
             pool_bytes = pool.nbytes if pool is not None else 0
             prefix = end + SINK_BYTES + MASK_BYTES
             pool_offset = prefix + ((positions.nbytes + 63) // 64) * 64
-            sizes[child].append(pool_offset + pool_bytes if pool_bytes else prefix + positions.nbytes)
+            sizes[shard].append(pool_offset + pool_bytes if pool_bytes else prefix + positions.nbytes)
             plans[token, half, lane] = q, w, positions, end, pool, pool_offset, cached
 
     return plans, sizes, query, cache, sink
@@ -253,11 +263,46 @@ def _workspace(batch, field, valid, initialized, *, compact, root):
         batch.output(field(GATHERED_O, (WORKSPACE_BYTES - GATHERED_O,)))
 
 
+def _prepare_paged(batch, inputs, device_ids, cores, memories, group_id, placement, initialized):
+    from . import paged, reuse  # noqa: PLC0415
+
+    if group_id != 2:
+        raise ValueError("paged attention requires the complete die Group 2")
+    inputs = dict(inputs, core_ids=placement)
+    if "scan" in inputs:
+        plan = paged.fields(batch, inputs, device_ids, cores, memories, _workspace, initialized)
+    else:
+        fixed = placement is not None or inputs.get("scope_owners") is not None
+        plan = reuse.fields(batch, inputs, device_ids, cores, memories, _workspace, initialized, fixed=fixed)
+    prepared = _package(plan.bindings, plan.workspaces, device_ids, plan.cores, group_id, paged=plan)
+    binding = Binding(
+        worker=batch.worker,
+        batch=batch,
+        cleanup=plan.cleanup,
+        image=storage.hold_static(batch, "paged attention", initialized),
+        device_ids=device_ids,
+        cores=plan.cores,
+        allocations=plan.allocations,
+        tasks=prepared.task_args_by_device,
+        outputs={"attention": prepared.output_endpoints},
+        plans=plan,
+        pool_tensors=plan.pool,
+    )
+    if "scan" not in inputs:
+        plan.source.attach(binding)
+    return binding
+
+
 def prepare(batch, inputs, *, device_ids, group_id, placement):
     _validate_group(group_id)
     initialized = []
-    cores = placement_rows(inputs.get("scope_owners"), placement)
-    memories = require_die(batch.worker, device_ids)
+    if inputs.get("scope_owners") is not None:
+        raise ValueError("direct attention accepts a flat owner-to-Core placement")
+    cores = tuple(
+        tuple(physical_core_id(owner, placement) for group in FA_GROUPS[4 * shard : 4 * shard + 4] for owner in group)
+        for shard in range(4)
+    )
+    memories = (batch.worker.device_memory(),)
     for child, memory in enumerate(memories):
         if (
             memory.get_base_addr(coreid=0).identity
@@ -265,39 +310,19 @@ def prepare(batch, inputs, *, device_ids, group_id, placement):
         ):
             raise ValueError("attention Device order differs from Worker")
     if "scan" in inputs or any(k in inputs for k in ("selection_fa", "selection_sources", "ids")):
-        from . import paged, reuse  # noqa: PLC0415
-
-        if group_id != 2:
-            raise ValueError("paged attention requires the complete die Group 2")
-        if "scan" in inputs:
-            plan = paged.fields(batch, inputs, device_ids, cores, memories, _workspace, initialized)
-        else:
-            fixed = placement is not None or inputs.get("scope_owners") is not None
-            plan = reuse.fields(batch, inputs, device_ids, cores, memories, _workspace, initialized, fixed=fixed)
-        prepared = _package(plan.bindings, plan.workspaces, device_ids, plan.cores, group_id, paged=plan)
-        binding = Binding(
-            worker=batch.worker,
-            batch=batch,
-            cleanup=plan.cleanup,
-            image=storage.hold_static(batch, "paged attention", initialized),
-            device_ids=device_ids,
-            cores=plan.cores,
-            allocations=plan.allocations,
-            tasks=prepared.task_args_by_device,
-            outputs={"attention": prepared.output_endpoints},
-            plans=plan,
-        )
-        if "scan" not in inputs:
-            plan.source.attach(binding)
-        return binding
+        return _prepare_paged(batch, inputs, device_ids, cores, memories, group_id, placement, initialized)
     plans, sizes, query, cache, sink = _plan(batch, inputs, device_ids, cores)
-    allocations, cleanup = allocate_frames(batch, memories, cores, sizes)
+    flat, cleanup = allocate_frames(
+        batch, memories, (tuple(core for row in cores for core in row),), (tuple(n for row in sizes for n in row),)
+    )
+    allocations = tuple(flat[0][i : i + 20] for i in range(0, 80, 20))
     fields, workspaces = {}, {}
     for (token, half, lane), (q, w, positions, end, pool, pool_offset, cached) in plans.items():
-        child, local = token // 2, (token % 2) * 10 + half * 5 + lane
-        core = cores[child][local]
+        shard, local = token // 2, (token % 2) * 10 + half * 5 + lane
+        child = 0
+        core = cores[shard][local]
         key = token, half, lane
-        address = workspaces[key] = allocations[child][local]
+        address = workspaces[key] = allocations[shard][local]
 
         def field(offset, shape, dtype=DataType.UINT8):
             start = address + offset
@@ -341,7 +366,7 @@ def prepare(batch, inputs, *, device_ids, group_id, placement):
         else:
             pool_tensor = w.tensor
         fields[key] = dict(
-            size=sizes[child][local],
+            size=sizes[shard][local],
             query=q_tensor,
             sink=static(end, sink[32 * half : 32 * (half + 1)], DataType.FLOAT32),
             positions=static(end + SINK_BYTES + MASK_BYTES, positions, DataType.INT32),

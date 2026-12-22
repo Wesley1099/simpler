@@ -14,9 +14,10 @@ from math import prod
 from simpler.task_interface import DataType, get_element_size
 from simpler.wse import SramOperand
 
-from .....common.deployment import FrameInputs, allocate_frames, core_lists, require_die
+from .....common.deployment import FrameInputs, allocate_frames
 from .....common.fixed_global_regions import native_span
 from .....common.tensor_transfer import Endpoint
+from .....common.topology import CORES, physical_core_id
 from . import layout as L
 
 
@@ -42,11 +43,10 @@ def _source(batch, value, shape, dtype, devices, windows):
 
 
 def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficients):
-    rows = core_lists(placement, 30)
-    memories = require_die(batch.worker, device_ids)
-    physical = tuple(
-        (child, core, memory.get_base_addr(coreid=core)) for child, memory in enumerate(memories) for core in range(30)
-    )
+    cores = tuple(physical_core_id(owner, placement) for owner in range(CORES))
+    rows = tuple(cores[first : first + 30] for first in range(0, CORES, 30))
+    memories = (batch.worker.device_memory(),)
+    physical = tuple((0, core, memories[0].get_base_addr(coreid=core)) for core in cores)
     for child, core, window in physical:
         if memories[child].get_base_addr(coreid=core, deviceid=device_ids[child]).identity != window.identity:
             raise ValueError("physical Device list differs from Worker child order")
@@ -62,10 +62,13 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
             raise ValueError("conflicting rotation replicas on one Core")
     active = tuple(row[:16] for row in rows)
     sizes = tuple(
-        tuple(L.ARENA + (2048 if coefficients is not None and (child, core) not in local else 0) for core in row)
-        for child, row in enumerate(active)
+        tuple(L.ARENA + (2048 if coefficients is not None and ((0), core) not in local else 0) for core in row)
+        for shard, row in enumerate(active)
     )
-    windows, cleanup = allocate_frames(batch, memories, active, sizes)
+    flat, cleanup = allocate_frames(
+        batch, memories, (tuple(k for row in active for k in row),), (tuple(n for row in sizes for n in row),)
+    )
+    windows = tuple(flat[0][i : i + 16] for i in range(0, 64, 16))
     initial = FrameInputs(batch)
     placement = tuple(
         (child, row[block]) for start in (0, 8) for child, row in enumerate(rows) for block in range(start, start + 8)
@@ -74,9 +77,10 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
     remote = [0] * 4
     outputs = dict(codes=[], scales=[])
     operands = dict(codes=[], scales=[])
-    for rank, (child, core) in enumerate(placement[:64]):
-        block = len(tables[child])
-        address = windows[child][block]
+    for rank, (shard, core) in enumerate(placement[:64]):
+        child = 0
+        block = len(tables[shard])
+        address = windows[shard][block]
         owner = dict(child=child, core=core)
         if heads is not None:
             view = batch.view(address.tensor((8, 512), DataType.BFLOAT16), address=address, **owner)
@@ -91,8 +95,8 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
             initial.write(table, coefficients)
         if table is None:
             table = rotation[rank % len(rotation)]
-            remote[child] |= 1 << block
-        tables[child].append(table)
+            remote[shard] |= 1 << block
+        tables[shard].append(table)
         for name, offset, size in (("codes", L.CODES, 32768), ("scales", L.SCALES, 1024)):
             target = address + offset
             operands[name].append(batch.view(target.tensor((8, size // 8), DataType.UINT8), address=target, **owner))
@@ -104,7 +108,7 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
         cleanup=cleanup,
         device_ids=device_ids,
         cores=rows,
-        placement=placement,
+        placement=(tuple((0, core) for _, core in placement)),
         windows=windows,
         attention=attention,
         rotation=tables,

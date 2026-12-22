@@ -13,12 +13,14 @@ from pathlib import Path
 
 import numpy as np
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable, Tensor
+from simpler.task_interface import CoreCallable, Tensor
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.deployment import CORE_LIST_WORDS
 from ...common.host_binding import encode_bf16, preparation
+from ...common.orchestration.native_arguments import NativeBindings
+from ...common.topology import CORES, direct_device_ids, physical_core_id, placement_override
 from .kernels.orchestration import deploy as deployment
 from .kernels.orchestration.deploy import arguments, bind_resident_inputs, resident_endpoints
 from .kernels.orchestration.norm import launch as launch_norm
@@ -71,7 +73,9 @@ def encode_inputs(inputs, *, pending_x=False):
     return encoded
 
 
-def prepare(worker, inputs, *, batch=None, device_ids=(0, 1, 2, 3), cores=None, rms_epsilon=1e-6, group_id=0):
+def prepare(worker, inputs, *, batch=None, device_ids=None, cores=None, rms_epsilon=1e-6, group_id=0):
+    device_ids = direct_device_ids(worker, device_ids)
+    cores = placement_override(cores)
     encoded = encode_inputs(inputs)
     _, deps = bind_resident_inputs(encoded)
     with preparation(worker, batch) as active:
@@ -79,11 +83,12 @@ def prepare(worker, inputs, *, batch=None, device_ids=(0, 1, 2, 3), cores=None, 
             active, encoded, device_ids=device_ids, cores=cores, rms_epsilon=rms_epsilon, group_id=group_id
         )
         binding["dependencies"] = deps
+        core_ids = tuple(physical_core_id(owner, cores) for owner in range(CORES))
+        abi = NativeBindings(worker, device_ids, core_ids=core_ids)
+        for shard in range(4):
+            abi.add(f"panel{shard}", (arguments(binding, shard),))
+        binding["bindings"], binding["root_args"] = abi, abi.seal(active, dependencies=deps)
         return binding
-
-
-def signature():
-    return [D.INOUT] * 20 + [D.IN] * 60 + [D.SCALAR] * SCALARS
 
 
 def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
@@ -116,48 +121,27 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     return children
 
 
-def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
-    compiled_children = children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
+def build(binding, *, build_dir, pto_isa_root=None):
     source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
-    binary = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
-    return ChipCallable.build(
-        signature=signature(),
-        func_name="aicpu_orchestration_entry",
-        config_name="aicpu_orchestration_config",
-        binary=binary,
-        children=compiled_children,
+    return binding["bindings"].compile_callable(
+        "wsesim", source, build_dir, children(build_dir=build_dir, pto_isa_root=pto_isa_root), reusable_for=__name__
     )
 
 
-def invoke(orch, handle, binding, config, *, dependencies=()):
-    """Dispatch prepared native operands inside the caller's Host graph."""
-    calls = []
-    for child in range(4):
-        args = arguments(binding, child)
-        for dependency in dependencies:
-            args.add_dep(dependency)
-        calls.append(args)
-    return orch.submit_next_level_group(handle, calls, config, workers=list(range(4)))
-
-
 def launch(worker, handle, binding, config):
-    return launch_norm(worker, binding, lambda orch, _args, _config: invoke(orch, handle, binding, config))
-
-
-def register(worker, platform="wsesim", **kwargs):
-    return worker.register(build(platform, **kwargs))
+    abi, batch, tasks = binding["bindings"], binding["batch"], binding["root_args"]
+    abi.require_live(batch, tasks)
+    abi.require_callable(handle, reusable_for=__name__)
+    args = tasks[0]
+    return launch_norm(worker, binding, handle, args=args, config=config)
 
 
 __all__ = [
-    "invoke",
     "encode_inputs",
     "prepare",
     "arguments",
-    "signature",
     "children",
-    "build",
     "launch",
-    "register",
     "bind_resident_inputs",
     "resident_endpoints",
     "resident_norm",

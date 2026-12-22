@@ -21,94 +21,16 @@
 
 namespace dsv41::sparse_attn {
 inline constexpr unsigned Kernel = 134;
-inline constexpr unsigned BoundScalars = 6 + 4 * CoreListWords;
-inline constexpr unsigned BoundArgs = 20 * sparse_attn_layout::FIELDS + BoundScalars;
 inline constexpr unsigned PagedTensors = 20 * sparse_attn_layout::PAGED_FIELDS + 1;
-inline constexpr unsigned PagedScalars = BoundScalars + 1;
-using AttentionFields = std::array<std::array<Tensor, sparse_attn_layout::FIELDS>, 20>;
-inline void submit_attention(
-    AttentionFields &fields, const std::array<std::array<unsigned, 20>, 4> &cores,
-    const std::array<unsigned, 4> &devices, unsigned child, unsigned group, uint64_t roles
-) {
-    std::vector<wse::GroupEndpoint> members;
-    for (unsigned device = 0; device < 4; ++device)
-        for (unsigned local = 0; local < 20; ++local)
-            for (unsigned pe = 0; pe < 4; ++pe)
-                members.push_back({devices[device], cores[device][local], pe});
-    orchestration::define_group(group, members, true);
-    std::array<CoreTaskArgs, 20> tasks;
-    WseLaunchSpec launch;
-    launch.thread_num = 4;
-    launch.group_ids = {group};
-    for (unsigned token = 0; token < 2; ++token) {
-        members.clear();
-        for (unsigned local = 10 * token; local < 10 * (token + 1); ++local) {
-            if (!(roles & (1ull << local))) continue;
-            if (local % 5 == 0 || !(roles & (1ull << (local % 10 < 5 ? local + 5 : local - 5))))
-                throw std::invalid_argument("incomplete cache delivery pair");
-            for (unsigned pe = 0; pe < 4; ++pe)
-                members.push_back({devices[child], cores[child][local], pe});
-        }
-        if (!members.empty()) {
-            const auto id = sparse_attn_layout::PAIR_GROUP + token;
-            orchestration::define_group(id, members, true);
-            launch.group_ids.push_back(id);
-        }
-    }
-    for (unsigned local = 0; local < 20; ++local) {
-        for (auto &view : fields[local])
-            view.manual_dep = true;
-        tasks[local].add_inout(fields[local][0]);
-        for (unsigned field = 1; field < sparse_attn_layout::FIELDS; ++field)
-            tasks[local].add_input(fields[local][field]);
-        tasks[local].add_scalar(local % 5, group);
-        for (unsigned lane = 0; lane < 5; ++lane) {
-            const auto &peer = fields[5 * (local / 5) + lane][0];
-            tasks[local].add_scalar(peer.buffer.addr + peer.start_offset);
-        }
-        launch.placement.emplace_back(cores[child][local]);
-        launch.block_args.push_back(&tasks[local]);
-    }
-    CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(20);
-    invocation.launch_spec.set_require_sync_start(true);
-    orchestration::submit(Kernel, invocation, launch);
-}
-inline void deploy_bound(const ChipTaskArgs &args) {
-    if (args.tensor_count() != 20 * sparse_attn_layout::FIELDS ||
-        (args.scalar_count() != BoundScalars && args.scalar_count() != PagedScalars))
-        throw std::invalid_argument("invalid attention arguments");
-    const uint64_t roles = args.scalar_count() == PagedScalars ? args.scalar<uint64_t>(BoundScalars) : 0;
-    const unsigned child = args.scalar<unsigned>(0), group = args.scalar<unsigned>(1);
-    if (child >= 4 || group >= 8 || args.scalar<unsigned>(2 + child) != rt_wse_device_id()) __builtin_trap();
-    std::array<unsigned, 4> devices;
-    std::array<std::array<unsigned, 20>, 4> cores;
-    for (unsigned device = 0; device < 4; ++device) {
-        devices[device] = args.scalar<unsigned>(2 + device);
-        const CoreList row(args, 6 + CoreListWords * device);
-        for (unsigned local = 0; local < 20; ++local)
-            cores[device][local] = row.core_at(local);
-    }
-    AttentionFields fields;
-    for (unsigned local = 0; local < 20; ++local)
-        for (unsigned field = 0; field < sparse_attn_layout::FIELDS; ++field)
-            fields[local][field] = args.tensor(local * sparse_attn_layout::FIELDS + field).ref();
-    submit_attention(fields, cores, devices, child, group, roles);
-}
 // Expand the paged input fields to the same eleven typed views as every K134 launch.
 // The metadata word is initialized and local, so it also supplies all unused read-only slots.
-inline void bind_paged(
-    orchestration::NativeArguments &bound, const ChipTaskArgs &root, unsigned first_tensor, unsigned first_scalar
+inline void bind_paged_fields(
+    orchestration::NativeArguments &bound, const ChipTaskArgs &root, unsigned first_tensor, uint64_t roles
 ) {
     using namespace sparse_attn_layout;
     constexpr auto input = TensorArgType::INPUT;
-    if (first_tensor + PagedTensors != static_cast<unsigned>(root.tensor_count()) ||
-        first_scalar + PagedScalars != static_cast<unsigned>(root.scalar_count()))
-        throw std::invalid_argument("invalid paged attention argument count");
-    const uint64_t roles = root.scalar<uint64_t>(first_scalar + BoundScalars);
     const bool reuse = roles & REUSE, dynamic = roles & DYNAMIC_COUNTS;
-    if (roles >> 42 || (dynamic && !reuse) || root.scalar<uint64_t>(first_scalar + 1) != 2)
-        throw std::invalid_argument("invalid paged attention roles or Group");
+    if (roles >> 42 || (dynamic && !reuse)) throw std::invalid_argument("invalid paged attention roles");
     for (unsigned local = 0; local < 20; ++local) {
         const unsigned slot = local * FIELDS, work = first_tensor + local * PAGED_FIELDS;
         const unsigned lane = local % 5, half = (local / 5) % 2, token = local / 10;
@@ -144,22 +66,81 @@ inline void bind_paged(
         bound.tensor(slot + 9, root, work, count, DataType::UINT32, {1}, {1}, input);
         bound.tensor_ref(slot + 10, root, work + 3, input);
     }
-    for (unsigned i = 0; i < PagedScalars; ++i)
-        bound.value.add_scalar(root.scalar<uint64_t>(first_scalar + i));
-    if (bound.value.has_error()) throw std::invalid_argument("invalid paged attention arguments");
 }
 
-inline orchestration::Tasks
-deploy(orchestration::Composition &graph, const ChipTaskArgs &storage, const orchestration::Tasks &dependencies = {}) {
-    return graph.call(storage, deploy_bound, dependencies);
-}
-
-inline orchestration::Tasks deploy_paged(
-    orchestration::Composition &graph, const ChipTaskArgs &args, unsigned first_tensor, unsigned first_scalar,
-    const orchestration::Tasks &dependencies = {}
+inline orchestration::Tasks deploy_direct(
+    orchestration::Composition &graph, const std::array<const ChipTaskArgs *, 4> &parts,
+    const orchestration::Tasks &incoming = {}
 ) {
-    orchestration::NativeArguments storage(20 * sparse_attn_layout::FIELDS);
-    bind_paged(storage, args, first_tensor, first_scalar);
-    return deploy(graph, storage.value, dependencies);
+    constexpr unsigned Blocks = 80, Fields = sparse_attn_layout::FIELDS;
+    const auto device = rt_wse_device_id();
+    const unsigned group = parts[0]->scalar<unsigned>(0);
+    if (group >= WSE_GROUP_COUNT) throw std::invalid_argument("invalid Attention Group ID");
+
+    std::vector<CoreTaskArgs> blocks(Blocks);
+    std::vector<std::array<Tensor, Fields>> views(Blocks);
+    std::vector<wse::GroupEndpoint> members;
+    WseLaunchSpec launch;
+    launch.thread_num = 4;
+    launch.group_ids = {group};
+    std::array<std::vector<wse::GroupEndpoint>, 8> pairs;
+    constexpr unsigned FirstPair = 16;
+    for (unsigned shard = 0; shard < 4; ++shard) {
+        const auto &part = *parts[shard];
+        const bool paged = part.tensor_count() == PagedTensors;
+        const unsigned placement_start = paged ? 2 : 1;
+        if ((!paged && part.tensor_count() != 20 * Fields) ||
+            (part.scalar_count() != placement_start && part.scalar_count() != placement_start + 3) ||
+            part.scalar<unsigned>(0) != group)
+            throw std::invalid_argument("invalid direct Attention segment");
+        orchestration::NativeArguments expanded(paged ? 20 * Fields : 0);
+        const auto roles = paged ? part.scalar<uint64_t>(1) : 0;
+        if (paged) bind_paged_fields(expanded, part, 0, roles);
+        const auto &fields = paged ? expanded.value : part;
+        for (unsigned local = 0; local < 20; ++local) {
+            const unsigned index = 20 * shard + local, lane = local % 5;
+            const unsigned owner = 30 * shard + 3 * (local / 10) + (local / 5) % 2 + 6 * lane;
+            const auto core = physical_core_id(part, placement_start, local, owner);
+            const unsigned token = index / 10;
+            const bool active = roles & (1ull << local);
+            if (active && (!lane || !(roles & (1ull << (local % 10 < 5 ? local + 5 : local - 5)))))
+                throw std::invalid_argument("incomplete paged Attention pair");
+            for (unsigned pe = 0; pe < 4; ++pe) {
+                members.push_back({device, core, pe});
+                if (active) pairs[token].push_back(members.back());
+            }
+            for (unsigned field = 0; field < Fields; ++field) {
+                views[index][field] = fields.tensor(local * Fields + field).ref();
+                views[index][field].manual_dep = true;
+            }
+            auto &block = blocks[index];
+            block.add_inout(views[index][0]);
+            for (unsigned field = 1; field < Fields; ++field)
+                block.add_input(views[index][field]);
+            block.add_scalar(lane, group | ((FirstPair + token) << 8));
+            for (unsigned i = 0; i < 5; ++i) {
+                const auto &peer = fields.tensor((5 * (local / 5) + i) * Fields).ref();
+                block.add_scalar(peer.buffer.addr + peer.start_offset);
+            }
+            launch.placement.emplace_back(core);
+            launch.block_args.push_back(&block);
+        }
+    }
+    return graph.call(
+        *parts[0],
+        [&](const ChipTaskArgs &) {
+            CoreTaskArgs invocation;
+            invocation.launch_spec.set_block_num(Blocks);
+            invocation.launch_spec.set_require_sync_start(true);
+            orchestration::define_group(group, members, true);
+            for (unsigned token = 0; token < pairs.size(); ++token) {
+                if (pairs[token].empty()) continue;
+                orchestration::define_group(FirstPair + token, pairs[token], true);
+                launch.group_ids.push_back(FirstPair + token);
+            }
+            orchestration::submit(sparse_attn::Kernel, invocation, launch);
+        },
+        incoming
+    );
 }
 }  // namespace dsv41::sparse_attn

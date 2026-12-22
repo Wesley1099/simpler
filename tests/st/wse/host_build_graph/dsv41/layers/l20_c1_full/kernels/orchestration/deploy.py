@@ -13,15 +13,16 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 
 import numpy as np
-from simpler.task_interface import DataType
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from .....common import fixed_global_regions as storage
-from .....common.deployment import LI_GROUPS, require_die
+from .....common.deployment import LI_GROUPS
 from .....common.index_cache_binding import index_target_spans
+from .....common.topology import owner_site
 from .....operators.retrieval.kernels.orchestration import deploy as retrieval
 from .....operators.retrieval.kernels.orchestration.layout import partition
 from .... import index_project
-from ....l0_swa.kernels.orchestration.deploy import index_projection
+from ....l0_swa.kernels.orchestration.deploy import add_panels, index_projection
 from ....l2_c2_full.kernels.orchestration import cache_producers
 from ....l2_c2_full.kernels.orchestration.backbone import prepare_front, prepare_tail
 from ....l2_c2_full.kernels.orchestration.deploy import _cache_sizes, _fixed_operands
@@ -47,12 +48,12 @@ class Layout:
         return self.sites
 
 
-def positions(inputs):
+def positions(inputs, *, direct=False):
     opts = inputs["options"]
     start = opts["index_start"]
     if opts["index_ratio"] != 1 or type(start) is not int or not 0 <= start <= 131072 - 8:
         raise ValueError("invalid C1 history position")
-    sites = tuple(tuple(divmod(owner, 30) for owner in group) for group in LI_GROUPS)
+    sites = tuple(tuple(owner_site(owner, direct) for owner in group) for group in LI_GROUPS)
     rescan = opts["layer"] == 24
     rows = tuple(tuple(f.rows for f in partition(start + t + 1, rescan=rescan)) for t in range(8))
     return Layout(start, sites, rows, tuple(group[0] for group in sites), frozenset((0, i) for i in range(8)))
@@ -64,7 +65,7 @@ class Caches:
     def __init__(self, binding, inputs, offsets, pool_offset):
         self.worker = binding.worker
         self.frame_owner = None
-        memories = require_die(self.worker, binding.device_ids)
+        memories = binding.bindings.memories
         self.stack = ExitStack()
         self.reader = ExitStack()
         self.stack.callback(self.reader.close)
@@ -103,7 +104,8 @@ class Indexed:
 
 
 def start_front(binding, inputs):
-    layout = positions(inputs)
+    layout = positions(inputs, direct=binding.worker.level == 2)
+    retrieval.check_scan_groups(layout.sites, layer_barrier=True)
     front = prepare_front(binding, dict(inputs, compensated_wq_b=True), scan_plan=layout)
     return layout, front
 
@@ -115,7 +117,10 @@ def _scan(binding, inputs, front, layout, fields, sparse, *, cache=None):
     binding.stages.update(index_project=index.projection, scan_inputs=index.delivery)
     abi = binding.bindings
     for name, args in index.arguments.items():
-        abi.add(name, args)
+        if len(args) == 4:
+            add_panels(abi, name, args)
+        else:
+            abi.add(name, args)
     values = dict(index.scan_inputs, start=layout.start, ratio=1, history=inputs["index"]["history"], **fields)
     plan = retrieval.plan_scan(
         binding.worker,
@@ -133,8 +138,8 @@ def _scan(binding, inputs, front, layout, fields, sparse, *, cache=None):
     if cache is None:
         abi.bind_home(batch, fa["source"].homes, writer_children=())
     abi.bind_operands(batch, fa["fixed_operands"])
-    abi.add("scan", scan.task_args)
-    abi.add("attention", fa["tasks"])
+    add_panels(abi, "scan", scan.task_args)
+    add_panels(abi, "attention", fa["tasks"])
     prepare_tail(binding, inputs, front, fa)
     index.validate()
     tasks = abi.seal(batch, dependencies=front["dependencies"])
@@ -161,7 +166,13 @@ def prepare(binding, inputs, *, sources, offsets, pool_offset):
     abi.bind_home(binding.batch, main["pool"]["home_tensors"], writer_children=(0,))
     abi.bind_operands(binding.batch, _fixed_operands(cache))
     for name, args in cache.arguments.items():
-        abi.add(name, args)
+        if len(args) == 4:
+            add_panels(abi, name, args)
+        else:
+            abi.add(name, args)
+    home = TaskArgs()
+    home.add_tensor(main["pool"]["home_tensors"][0], TensorArgType.INOUT)
+    abi.add("main_pool", (home,))
     fields = dict(
         main_cache=main, index_cache=index, publish_pages=True, candidate_offset=binding.offset("cand_pool", 48 * MIB)
     )

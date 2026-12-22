@@ -9,11 +9,29 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "deploy.h"
+#include "../../../../common/orchestration/native_arguments.h"
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
-    return {.expected_arg_count = static_cast<int>(32 + dsv41::wo_input::Scalars + args.scalar<unsigned>(6))};
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
+    const auto tensors = root.tensor_count() / 4;
+    constexpr unsigned ScalarsPerPanel = 5;
+    if (root.tensor_count() != 4 * tensors || root.scalar_count() != 4 * ScalarsPerPanel)
+        throw std::invalid_argument("invalid wo_input root arguments");
+    std::array<ChipTaskArgs, 4> panels;
+    for (unsigned shard = 0; shard < panels.size(); ++shard) {
+        auto &panel = panels[shard];
+        for (int i = 0; i < tensors; ++i) {
+            const auto &tensor = root.tensor(shard * tensors + i).ref();
+            if (i < 16) panel.add_inout(tensor);
+            else panel.add_input(tensor);
+        }
+        for (unsigned i = 0; i < ScalarsPerPanel; ++i)
+            panel.add_scalar(root.scalar<uint64_t>(shard * ScalarsPerPanel + i));
+    }
+    const std::array<const ChipTaskArgs *, 4> parts = {&panels[0], &panels[1], &panels[2], &panels[3]};
     dsv41::orchestration::Composition graph;
-    graph.call(args, dsv41::wo_input::deploy);
+    dsv41::wo_input::deploy_direct(graph, parts);
 }

@@ -13,37 +13,30 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable
+from simpler.task_interface import CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.host_binding import preparation
+from ...common.orchestration.native_arguments import NativeBindings
 from ...common.tensor_transfer import Endpoint
+from ...common.topology import CORES, direct_device_ids, physical_core_id, placement_override
 from .kernels.orchestration.deploy import prepare as prepare_binding
 
 
 @dataclass
 class Program:
     core: object
-    orchestration: bytes
+
+    platform: str
+    build_dir: Path
 
     @property
     def children(self):
         return [(234, self.core)]
 
-    def register(self, worker):
-        return worker.register(
-            ChipCallable.build(
-                signature=[D.INOUT] * 20 + [D.IN] * 60 + [D.SCALAR] * 86,
-                func_name="aicpu_orchestration_entry",
-                config_name="aicpu_orchestration_config",
-                binary=self.orchestration,
-                children=self.children,
-            )
-        )
 
-
-def build(platform="wsesim", *, build_dir, pto_isa_root=None):
+def build(platform="wsesim", *, build_dir, pto_isa_root=None, standalone=True):
     compiler = KernelCompiler(platform)
     root = Path(__file__).parent / "kernels"
     Path(build_dir).mkdir(parents=True, exist_ok=True)
@@ -57,12 +50,8 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
-    return Program(
-        core,
-        compiler.compile_orchestration(
-            "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
-        ),
-    )
+    program = Program(core, platform, Path(build_dir))
+    return program
 
 
 def encode(inputs):
@@ -108,16 +97,21 @@ def encode(inputs):
     return values
 
 
-def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), owners=None, placement=None, front_offsets=None, batch=None):
+def prepare(
+    worker, inputs, *, device_ids=None, owners=None, placement=None, front_offsets=None, batch=None, group_id=0
+):
+    device_ids = direct_device_ids(worker, device_ids)
+    placement = placement_override(placement)
     values = dict(inputs)
     if "front_frames" in values:
         front = values.pop("front_frames")
         for name, offset, size in (("residual", front_offsets[0], 4096), ("coeff", front_offsets[1], 768)):
             endpoints = []
             for rank in range(80):
-                child, block = rank % 4, rank // 4
-                core = front["cores"][child][block]
-                address = front["windows"][child][core]
+                panel, block = rank % 4, rank // 4
+                child = 0
+                core = front["cores"][panel][block]
+                address = front["windows"][panel][core]
                 endpoints.append(
                     Endpoint(address, address.nbytes, child, core, front["device_ids"][child]).slice(offset, size)
                 )
@@ -128,9 +122,17 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), owners=None, placement=N
 
         values["attention"] = wo.output_bindings(worker, projection)["attention_out"]
     with preparation(worker, batch, projection) as active:
-        return prepare_binding(
+        result = prepare_binding(
             active, encode(values), device_ids=device_ids, owners=owners, placement=placement, pending=batch is not None
         )
+        if batch is None:
+            physical = tuple(physical_core_id(owner, placement) for owner in range(CORES))
+            source_cores = (view.core for views in result["resident"].values() for view in views)
+            abi = NativeBindings(worker, device_ids, core_ids=tuple(dict.fromkeys((*physical, *source_cores))))
+            for segment in range(4):
+                abi.add(f"panel{segment}", (arguments(result, segment, group_id=group_id),))
+            result["bindings"], result["root_args"] = abi, abi.seal(active)
+        return result
 
 
 def arguments(binding, child, *, group_id):
@@ -146,25 +148,33 @@ def arguments(binding, child, *, group_id):
     for block in blocks:
         for source in block[1:]:
             args.add_tensor(source, T.INPUT)
-    for value in (child, *binding["device_ids"], group_id):
-        args.add_scalar(value)
-    for owner, mask in zip(binding["owners"], binding["masks"], strict=True):
-        args.add_scalar(owner | (mask << 8))
+    args.add_scalar(group_id)
+    for rank in binding["ranks"][child]:
+        args.add_scalar(binding["owners"][rank] | binding["masks"][rank] << 8)
     return args
+
+
+def register_device(compiled, binding, *, build_dir=None):
+    source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
+    chip = binding["bindings"].compile_callable(
+        compiled.platform, source, build_dir or compiled.build_dir, compiled.children
+    )
+    return binding["worker"].register(chip)
+
+
+def launch_device(worker, handle, binding, config=None):
+    if worker is not binding["batch"].worker:
+        raise ValueError("expert binding belongs to another Worker")
+    abi, batch, args = binding["bindings"], binding["batch"], binding["root_args"]
+    abi.require_live(batch, args)
+    abi.require_callable(handle)
+    return batch.launch(handle, args[0], config)
 
 
 def output_bindings(worker, binding):
     if binding["worker"] is not worker:
         raise ValueError("HC outputs belong to a different Worker")
     return binding["outputs"]
-
-
-def launch(worker, program, binding, *, group_id, config=None):
-    """Submit the four native Device calls once; the caller owns the outer wait."""
-    from ...common.host_binding import launch_grouped  # noqa: PLC0415
-
-    calls = [arguments(binding, child, group_id=group_id) for child in range(4)]
-    return launch_grouped(worker, binding["batch"], lambda: program.register(worker), calls, config)
 
 
 def resident_outputs(binding, completion=None):

@@ -15,9 +15,48 @@
 #include <vector>
 
 #include "../../../orchestration/composition.h"
+#include "../../../core_map.h"
 
 namespace dsv41::compressor_writeback {
 inline constexpr unsigned Kernel = 62, Cores = 30, Group = 4, Scalars = 12;
+
+inline void bind_block(
+    const ChipTaskArgs &args, CoreTaskArgs &block, unsigned &next, unsigned device, unsigned rows, unsigned first,
+    uint64_t split, uint64_t combined, bool writer, bool remote, bool observe
+) {
+    const auto resolve = [&](unsigned bytes, TensorArgType tag) {
+        const auto slot = next++;
+        const auto &v = args.tensor(slot).ref();
+        if (v.dtype != DataType::UINT8 || v.nbytes() != bytes || !v.is_contiguous || args.tag(slot) != tag)
+            throw std::invalid_argument("cache exchange field has a wrong extent or direction");
+        return v.buffer.addr + v.start_offset;
+    };
+    const auto page = [](uint64_t pages, unsigned position) {
+        return uint64_t(uint32_t(pages >> (32 * (position / 128)))) * 128 + position % 128;
+    };
+    uint64_t source = 0, codes = 0, scales = 0, packed = 0, table = 0, out = 0;
+    if (writer) {
+        source = resolve(remote ? 40 : 68 * rows, TensorArgType::INPUT);
+        const auto &k = args.tensor(next).ref();
+        const auto &s = args.tensor(next + 1).ref();
+        const auto &c = args.tensor(next + 2).ref();
+        if (k.ndims != 2 || s.ndims != 2 || c.ndims != 2 || k.shapes[1] != 64 || s.shapes[1] != 4 ||
+            c.shapes[1] != 544 || k.shapes[0] != s.shapes[0])
+            throw std::invalid_argument("cache exchange requires split and grouped records");
+        for (unsigned t = first; t < first + rows; ++t)
+            if (page(split, t) >= k.shapes[0] || page(combined, t) / 8 >= c.shapes[0])
+                throw std::invalid_argument("cache exchange exceeds its mapped page");
+        codes = resolve(k.shapes[0] * 64, TensorArgType::INOUT);
+        scales = resolve(s.shapes[0] * 4, TensorArgType::INOUT);
+        packed = resolve(c.shapes[0] * 544, TensorArgType::INOUT);
+    }
+    if (observe) {
+        table = resolve(32 * 40, TensorArgType::INPUT);
+        out = resolve(16 * 68, TensorArgType::INOUT);
+    }
+    // Empty members only participate in the original ready and consumed rounds.
+    block.add_scalar(device, rows, first, split, combined, source, codes, scales, packed, table, out, unsigned(remote));
+}
 
 inline void submit(const ChipTaskArgs &args) {
     if (args.scalar_count() != Scalars) throw std::invalid_argument("invalid cache exchange argument count");
@@ -40,46 +79,15 @@ inline void submit(const ChipTaskArgs &args) {
     orchestration::define_group(Group, members, true);
 
     unsigned next = 0;
-    const auto resolve = [&](unsigned bytes, TensorArgType tag) {
-        const auto slot = next++;
-        const auto &v = args.tensor(slot).ref();
-        if (v.dtype != DataType::UINT8 || v.nbytes() != bytes || !v.is_contiguous || args.tag(slot) != tag)
-            throw std::invalid_argument("cache exchange field has a wrong extent or direction");
-        return v.buffer.addr + v.start_offset;
-    };
-    const auto page = [](uint64_t pages, unsigned position) {
-        return uint64_t(uint32_t(pages >> (32 * (position / 128)))) * 128 + position % 128;
-    };
     std::array<CoreTaskArgs, Cores> blocks;
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {Group};
     for (unsigned core = 0; core < Cores; ++core) {
         const auto bit = 1u << core;
-        uint64_t source = 0, codes = 0, scales = 0, packed = 0, table = 0, out = 0;
-        const bool remote = (writers & bit) && !(local & bit);
-        if (writers & bit) {
-            source = resolve(remote ? 40 : 68 * rows, TensorArgType::INPUT);
-            const auto &k = args.tensor(next).ref();
-            const auto &s = args.tensor(next + 1).ref();
-            const auto &c = args.tensor(next + 2).ref();
-            if (k.ndims != 2 || s.ndims != 2 || c.ndims != 2 || k.shapes[1] != 64 || s.shapes[1] != 4 ||
-                c.shapes[1] != 544 || k.shapes[0] != s.shapes[0])
-                throw std::invalid_argument("cache exchange requires split and grouped records");
-            for (unsigned t = first; t < first + rows; ++t)
-                if (page(split, t) >= k.shapes[0] || page(combined, t) / 8 >= c.shapes[0])
-                    throw std::invalid_argument("cache exchange exceeds its mapped page");
-            codes = resolve(k.shapes[0] * 64, TensorArgType::INOUT);
-            scales = resolve(s.shapes[0] * 4, TensorArgType::INOUT);
-            packed = resolve(c.shapes[0] * 544, TensorArgType::INOUT);
-        }
-        if (core == probe) {
-            table = resolve(32 * 40, TensorArgType::INPUT);
-            out = resolve(16 * 68, TensorArgType::INOUT);
-        }
-        // Empty members only participate in the original ready and consumed rounds.
-        blocks[core].add_scalar(
-            device, rows, first, split, combined, source, codes, scales, packed, table, out, unsigned(remote)
+        bind_block(
+            args, blocks[core], next, device, rows, first, split, combined, writers & bit,
+            (writers & bit) && !(local & bit), core == probe
         );
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&blocks[core]);
@@ -93,5 +101,56 @@ inline void submit(const ChipTaskArgs &args) {
 inline orchestration::Tasks
 deploy(orchestration::Composition &graph, const ChipTaskArgs &args, const orchestration::Tasks &incoming) {
     return graph.call(args, submit, incoming);
+}
+inline orchestration::Tasks
+deploy_direct(orchestration::Composition &graph, const ChipTaskArgs &args, const orchestration::Tasks &incoming) {
+    constexpr unsigned Count = 120, PhysicalCount = 144;
+    const auto device = rt_wse_device_id();
+    const unsigned rows = args.scalar<unsigned>(0), first = args.scalar<unsigned>(1);
+    const auto split = args.scalar<uint64_t>(2), combined = args.scalar<uint64_t>(3);
+    const auto probe = args.scalar<unsigned>(4), writers = unsigned(args.scalar_count()) - 5;
+    if (first >= 128 || (rows != 0 && rows != 4 && rows != 8) || writers != (rows ? 8u : 0u) ||
+        args.tensor_count() != 4 * writers + 2 || probe >= PhysicalCount)
+        throw std::invalid_argument("invalid direct cache exchange");
+    std::array<unsigned, PhysicalCount> ordinal{};
+    std::array<bool, PhysicalCount> local{};
+    for (unsigned i = 0; i < writers; ++i) {
+        const auto entry = args.scalar<unsigned>(5 + i), core = entry & 255;
+        if (core >= PhysicalCount || ordinal[core] || entry >> 9) throw std::invalid_argument("invalid cache writer");
+        ordinal[core] = i + 1;
+        local[core] = entry >> 8;
+    }
+    std::vector<wse::GroupEndpoint> members;
+    std::vector<CoreTaskArgs> blocks(Count);
+    WseLaunchSpec launch;
+    launch.thread_num = 4;
+    launch.group_ids = {Group};
+    for (unsigned owner = 0; owner < Count; ++owner) {
+        const auto core = physical_core_id(owner);
+        for (unsigned pe = 0; pe < 4; ++pe)
+            members.push_back({device, core, pe});
+        // Writers are packed first. Read the observer fields after the writer fields.
+        unsigned next = ordinal[core] ? (ordinal[core] - 1) * 4 : 4 * writers;
+        const bool writer = ordinal[core] != 0;
+        auto &block = blocks[owner];
+        if (writer && core == probe && ordinal[core] != writers)
+            throw std::invalid_argument("the observer writer must follow the other writers");
+        bind_block(
+            args, block, next, device, rows, first, split, combined, writer, writer && !local[core], core == probe
+        );
+        launch.placement.emplace_back(core);
+        launch.block_args.push_back(&block);
+    }
+    return graph.call(
+        args,
+        [&](const ChipTaskArgs &) {
+            orchestration::define_group(Group, members, true);
+            CoreTaskArgs invocation;
+            invocation.launch_spec.set_block_num(Count);
+            invocation.launch_spec.set_require_sync_start(true);
+            orchestration::submit(Kernel, invocation, launch);
+        },
+        incoming
+    );
 }
 }  // namespace dsv41::compressor_writeback

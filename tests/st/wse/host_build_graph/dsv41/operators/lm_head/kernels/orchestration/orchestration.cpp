@@ -8,28 +8,42 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "../../../../common/core_placement.h"
+#include "../../../../common/core_map.h"
+#include "../../../../common/orchestration/native_arguments.h"
+#include "bindings.h"
+
+#include <array>
 #include <vector>
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &a) {
-    return {.expected_arg_count = 4 * a.scalar<unsigned>(0) + 2 + dsv41::CoreListWords};
+
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
-    const dsv41::CoreList cores(a, 2);
-    const unsigned count = a.scalar<unsigned>(0), child = a.scalar<unsigned>(1);
-    if (count != 30) __builtin_trap();
-    std::vector<CoreTaskArgs> blocks(count);
+
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
+    auto p0 = native_bindings::panel0(root), p1 = native_bindings::panel1(root), p2 = native_bindings::panel2(root),
+         p3 = native_bindings::panel3(root);
+    const std::array<const ChipTaskArgs *, 4> panels = {&p0->value, &p1->value, &p2->value, &p3->value};
+    constexpr unsigned PerShard = 30, Blocks = 4 * PerShard;
+    std::vector<CoreTaskArgs> blocks(Blocks);
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    for (unsigned i = 0; i < count; ++i) {
-        for (unsigned f = 0; f < 4; ++f) {
-            if (f == 1) blocks[i].add_inout(a.tensor(4 * i + f).ref());
-            else blocks[i].add_input(a.tensor(4 * i + f).ref());
+    for (unsigned shard = 0; shard < panels.size(); ++shard) {
+        const auto &args = *panels[shard];
+        if (args.tensor_count() != 4 * PerShard || (args.scalar_count() != 2 && args.scalar_count() != 6) ||
+            args.scalar<unsigned>(0) != PerShard || args.scalar<unsigned>(1) != shard)
+            throw std::invalid_argument("invalid direct LM panel arguments");
+        for (unsigned i = 0; i < PerShard; ++i) {
+            auto &block = blocks[shard * PerShard + i];
+            for (unsigned f = 0; f < 4; ++f) {
+                if (f == 1) block.add_inout(args.tensor(4 * i + f).ref());
+                else block.add_input(args.tensor(4 * i + f).ref());
+            }
+            block.add_scalar(shard + 4 * i, rt_wse_device_id());
+            launch.placement.emplace_back(dsv41::physical_core_id(args, 2, i, PerShard * shard + i));
+            launch.block_args.push_back(&block);
         }
-        blocks[i].add_scalar(child + 4 * i, rt_wse_device_id());
-        launch.placement.emplace_back(cores.core_at(i));
-        launch.block_args.push_back(&blocks[i]);
     }
     CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(count);
+    invocation.launch_spec.set_block_num(Blocks);
     rt_submit_wse_task(2, invocation, launch);
 }

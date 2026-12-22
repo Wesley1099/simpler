@@ -11,8 +11,8 @@
 
 from itertools import combinations
 
-from .....common.deployment import core_lists
 from .....common.tensor_transfer import Endpoint
+from .....common.topology import physical_core_id
 from .....operators.hc_qa.kernels.orchestration.layout import FIELDS
 from ....l0_swa.kernels.orchestration.deploy import bind_output_ffn
 from ....l0_swa.program import prepare_input_window, prepare_output_ffn
@@ -41,15 +41,24 @@ def _projection_rows(active, heads):
 
 def prepare_front(binding, inputs, *, scan_plan=None):
     """Bind the actual QA, normalized X and QR replicas before the cache producers."""
-    active = [set() for _ in binding.device_ids]
+    front_sites = tuple(tuple(physical_core_id(30 * shard + core) for core in range(30)) for shard in range(4))
+    active = set()
     if scan_plan is not None:
-        for token in range(8):
-            for (child, core), rows in zip(scan_plan.sites[token], scan_plan.rows[token], strict=True):
-                if rows:
-                    active[child].add(core)
+        active = {
+            core
+            for sites, rows in zip(scan_plan.sites, scan_plan.rows, strict=True)
+            for (_, core), count in zip(sites, rows, strict=True)
+            if count
+        }
     pack = binding.stage_placements.get("wo_input")
+    heads = set() if pack is None else {pack[30 * shard + i] for shard in range(4) for i in range(16)}
     query, kv = zip(
-        *(_projection_rows(sites, set(pack[c][:16]) if pack else set()) for c, sites in enumerate(active)),
+        *(
+            _projection_rows(
+                {i for i, core in enumerate(row) if core in active}, {i for i, core in enumerate(row) if core in heads}
+            )
+            for row in front_sites
+        ),
         strict=True,
     )
     front = prepare_input_window(
@@ -67,18 +76,18 @@ def prepare_front(binding, inputs, *, scan_plan=None):
 def _hc_sources(binding, front):
     """Every K1 participant has the same ordered reduction of all 24 coefficients."""
     hc = front["hc"]
-    rows = core_lists(binding.stage_placements.get("hc_ffn"), 20)
+    placement = binding.stage_placements.get("hc_ffn")
     residual, coefficients = [], []
 
     def field(child, core, name):
         offset, size = FIELDS[name]
         start = hc["allocations"][child][core] + offset
-        return Endpoint(start, size, child, core, binding.device_ids[child])
+        return Endpoint(start, size, 0, core, binding.device_ids[0])
 
     for rank in range(80):
         child, block = rank % 4, rank // 4
         source = hc["cores"][child][block]
-        dest = rows[child][block]
+        dest = physical_core_id(30 * child + block, placement)
         residual.append(field(child, source, "x"))
         local = dest if dest in hc["allocations"][child] else source
         coefficients.append(field(child, local, "coefficients"))
@@ -95,7 +104,11 @@ def prepare_tail(binding, inputs, front, attention):
         raise ValueError("the output chain requires this batch's front and attention")
     if len(attention.output_endpoints) != 16:
         raise ValueError("the output chain requires sixteen ordered FA roots")
-    rows = tuple(row + tuple(range(20, 30)) for row in front["qr_cores"])
+    rows = tuple(
+        core
+        for shard, row in enumerate(front["qr_cores"])
+        for core in (*row, *front["physical_cores"][30 * shard + 20 : 30 * (shard + 1)])
+    )
     prepare_output_ffn(
         binding,
         inputs,
@@ -104,4 +117,6 @@ def prepare_tail(binding, inputs, front, attention):
         wo_input_placement=rows,
         hc_inputs=_hc_sources(binding, front),
     )
-    return bind_output_ffn(binding, projection_group=6, hc_group=5, score_group=5, local_packets=True)
+    packed = binding.stages["wo_input"]
+    local_packets = len(packed["attention"]) == 16 and not any(packed["remote"])
+    return bind_output_ffn(binding, projection_group=6, hc_group=5, score_group=5, local_packets=local_packets)

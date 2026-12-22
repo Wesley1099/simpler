@@ -12,6 +12,7 @@
 from unittest.mock import Mock
 
 import pytest
+from simpler.task_interface import TaskArgs
 from simpler.worker import RunHandle
 
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program
@@ -20,7 +21,7 @@ from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program
 def _deployment():
     deployment = program.Deployment(
         batch=Mock(),
-        device_ids=(0, 1, 2, 3),
+        device_ids=(0,),
         placement=(),
         ranks=(),
         mode=program.layout.PROJECT,
@@ -36,6 +37,8 @@ def _deployment():
         image=Mock(),
         fields={(rank, name): Mock() for name in ("partial0", "partial1") for rank in range(8)},
     )
+    deployment.metadata.update(abi=Mock(), root_args=(TaskArgs(),))
+    deployment.batch.wait.side_effect = lambda run, timeout=None: run.wait(timeout=timeout)
     deployment.original = deployment._signature()
     return deployment
 

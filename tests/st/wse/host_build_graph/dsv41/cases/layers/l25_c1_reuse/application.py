@@ -10,6 +10,7 @@
 """Original full layer comparison and native public build/deploy entry."""
 
 from ....common.deployment import EXPERT_UP, FA_GROUPS, balanced_expert_placement
+from ....common.topology import physical_core_id
 from ....layers.l25_c1_reuse.program import build
 from ....layers.l25_c1_reuse.program import deploy as deploy_component
 from ...common.layer_outputs import assemble, validate_c1_layout
@@ -57,19 +58,25 @@ def output_owners(capacity):
 
 def output_placement(owners, devices):
     """Selection follows the HC source shards. Dispatch and Down outputs follow expert placement."""
-    experts = balanced_expert_placement(devices)
+    direct = len(devices) == 1
+    experts = balanced_expert_placement() if direct else balanced_expert_placement(devices)
     if len({device // len(devices) for device in devices}) != 1:
         raise ValueError("L25 devices must share one GM domain")
     windows = []
     for rank in owners["window"]:
         child, core = divmod(rank, 30)
-        windows.append((child, core, devices[child]))
+        windows.append((child, core, devices[child] if not direct else devices[0]))
     placement = {"window": windows}
     for name, ranks in owners.items():
         if name in ("selected", "weights"):
-            placement[name] = [(rank % 4, rank // 4, devices[rank % 4]) for rank in ranks]
+            placement[name] = [(rank % 4, rank // 4, devices[rank % 4] if not direct else devices[0]) for rank in ranks]
         elif name != "window":
             placement[name] = [experts[rank] for rank in ranks]
+    if direct:
+        return {
+            name: [(0, physical_core_id(30 * child + core), devices[0]) for child, core, _ in sites]
+            for name, sites in placement.items()
+        }
     return placement
 
 

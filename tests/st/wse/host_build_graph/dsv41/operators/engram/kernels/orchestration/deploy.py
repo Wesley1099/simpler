@@ -14,9 +14,11 @@ from simpler.task_interface import TaskArgs, TensorArgType
 
 from .....common import fixed_global_regions as storage
 from .....common import host_binding
-from .....common.deployment import CORES, allocate_frames, pack_core_list, place_blocks, require_die
+from .....common.deployment import CORES, allocate_frames, pack_core_list, place_blocks
+from .....common.host_binding import physical_core_words
 from .....common.peer_binding import SramPeerBinding, prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
+from .....common.topology import physical_core_id
 from . import layout as L
 
 TOKENS = 8
@@ -144,7 +146,10 @@ def image_mask(inputs):
 
 
 def positions(owners, placement, device_ids):
-    rows = place_blocks(_placement(owners), placement)
+    logical = _placement(owners)
+    if len(device_ids) == 1:
+        return tuple((0, physical_core_id(c * 30 + k, placement), device_ids[0]) for c, k in logical)
+    rows = place_blocks(logical, placement)
     return tuple((c, k, device_ids[c]) for c, k in rows)
 
 
@@ -185,8 +190,13 @@ def view(batch, endpoint, *, borrowed=False):
 
 
 def _arguments(arenas, x, peers, y, device_ids, group_id, observe):
-    local = tuple(tuple(i for i, a in enumerate(arenas) if a.child == child) for child in range(4))
-    words = tuple(word for ranks in local for word in pack_core_list(arenas[r].core for r in ranks))
+    direct = len(device_ids) == 1
+    if direct:
+        local = tuple(range(first, first + 20) for first in range(0, OWNERS, 20))
+        words = ()
+    else:
+        local = tuple(tuple(i for i, a in enumerate(arenas) if a.child == child) for child in range(4))
+        words = tuple(word for ranks in local for word in pack_core_list(arenas[r].core for r in ranks))
     arguments = []
     for ranks in local:
         args = TaskArgs()
@@ -195,7 +205,14 @@ def _arguments(arenas, x, peers, y, device_ids, group_id, observe):
             args.add_tensor(x[rank].tensor(), TensorArgType.INPUT)
             args.add_tensor(peers.endpoints[rank], TensorArgType.INPUT)
             args.add_tensor(y[rank].tensor(), TensorArgType.INOUT)
-        for scalar in (group_id, int(observe), *ranks, *device_ids, *words):
+        if direct:
+            cores = tuple(arenas[r].core for r in ranks)
+            baseline = tuple(physical_core_id(30 * (r % 4) + r // 4) for r in ranks)
+            placement = () if cores == baseline else physical_core_words(cores)
+            scalars = (group_id, int(observe), ranks[0], *placement)
+        else:
+            scalars = (group_id, int(observe), *ranks, *device_ids, *words)
+        for scalar in scalars:
             args.add_scalar(scalar)
         arguments.append(args)
     return tuple(arguments)
@@ -204,7 +221,7 @@ def _arguments(arenas, x, peers, y, device_ids, group_id, observe):
 def _frames(batch, memories, sites, sizes, offset):
     if offset is not None:
         return tuple(memories[c].get_base_addr(coreid=k) + offset for c, k, _ in sites)
-    ranks = tuple(tuple(i for i, s in enumerate(sites) if s[0] == c) for c in range(4))
+    ranks = tuple(tuple(i for i, s in enumerate(sites) if s[0] == c) for c in range(len(memories)))
     cores = tuple(tuple(sites[r][1] for r in group) for group in ranks)
     lengths = tuple(tuple(sizes[r] for r in group) for group in ranks)
     frames, _ = allocate_frames(batch, memories, cores, lengths)
@@ -266,11 +283,11 @@ def _initialize(batch, frames, arenas, lookups, codes, scales, weight, mask, obs
     return SramPeerBinding(roots.endpoints + readers.endpoints)
 
 
-def prepare(batch, inputs, sites, device_ids, *, offset, observe, live=(), targets=None, group_id=0):
+def prepare(batch, inputs, sites, device_ids, *, offset, observe, live=(), targets=None, group_id=0, abi=None):
     """Register the selected shards and their last-use regions in a single SRAM batch."""
     if type(group_id) is not int or group_id not in range(8):
         raise ValueError("invalid Engram Group")
-    memories = require_die(batch.worker, device_ids)
+    memories = (batch.worker.device_memory(),)
     x, initial = bind_residual(sites, inputs["x"])
     mask = image_mask(inputs)
     lookups = _lookups(inputs)
@@ -295,13 +312,20 @@ def prepare(batch, inputs, sites, device_ids, *, offset, observe, live=(), targe
         writes.extend((f"HC[{r}]", e) for r, e in enumerate(y))
     host_binding.validate(memories, device_ids, live=protected, writes=writes)
     storage.preflight(batch.worker, (storage.region(name, e.address, e.nbytes) for name, e in writes))
+    if abi is not None:
+        views = [view(batch, frame) for frame in frames]
+        if not initial:
+            views.extend(view(batch, endpoint, borrowed=True) for endpoint in x)
+        if targets is not None:
+            views.extend(view(batch, endpoint) for endpoint in y)
+        abi.bind_operands(batch, views)
     initialized = []
     if initial:
         for e, payload in zip(x, initial, strict=True):
             field = view(batch, e)
             batch.input(field, data=payload)
             initialized.append(field)
-    else:
+    elif abi is None:
         for e in x:
             view(batch, e, borrowed=True)
     if targets is None:
@@ -312,4 +336,4 @@ def prepare(batch, inputs, sites, device_ids, *, offset, observe, live=(), targe
     peers = _initialize(batch, frames, arenas, lookups, codes, scales, weight, mask, observe, initialized)
     storage.hold_static(batch, "Engram", initialized)
     arguments = _arguments(arenas, x, peers, y, device_ids, group_id, observe)
-    return arenas, x, outputs, peers, arguments
+    return frames, arenas, x, outputs, peers, arguments

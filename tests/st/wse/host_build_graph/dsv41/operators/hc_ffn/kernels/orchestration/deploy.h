@@ -15,64 +15,64 @@
 #include "../../../../common/orchestration/composition.h"
 namespace dsv41::hc_ffn {
 #include "layout.h"
-inline constexpr unsigned Tensors = 20 + 60, Scalars = 6 + 80;
+inline constexpr unsigned Tensors = 20 + 60;
 
-// Each rank word gives the physical owner and the three incoming peer transfers.
-inline void deploy(const ChipTaskArgs &args) {
-    if (args.tensor_count() != Tensors || args.scalar_count() != Scalars) throw std::invalid_argument("HC FFN ABI");
-    const unsigned child = args.scalar<unsigned>(0), id = args.scalar<unsigned>(5);
-    unsigned devices[4];
-    for (unsigned i = 0; i < 4; ++i)
-        devices[i] = args.scalar<unsigned>(1 + i);
-    if (child >= 4 || devices[child] != rt_wse_device_id() || id >= 8)
-        throw std::invalid_argument("HC FFN placement/Group");
-
-    std::array<CoreTaskArgs, 20> blocks;
-    std::array<simpler::hbg::Tensor, Tensors> views;
-    std::array<bool, 120> seen{};
+inline orchestration::Tasks deploy_direct(
+    orchestration::Composition &graph, const std::array<const ChipTaskArgs *, 4> &panels,
+    const orchestration::Tasks &incoming = {}
+) {
+    const auto device = rt_wse_device_id(), id = panels[0]->scalar<unsigned>(0);
+    if (id >= WSE_GROUP_COUNT) throw std::invalid_argument("invalid direct HC FFN Group");
     std::vector<wse::GroupEndpoint> members;
+    std::vector<CoreTaskArgs> blocks(80);
+    std::vector<std::array<Tensor, 4>> views(80);
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {id};
-    unsigned slot = 0;
-    for (unsigned rank = 0; rank < 80; ++rank) {
-        const unsigned word = args.scalar<unsigned>(6 + rank), owner = word & 255, mask = word >> 8;
-        if (owner >= seen.size() || seen[owner] || mask >= 8) throw std::invalid_argument("HC owner");
-        seen[owner] = true;
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({devices[owner / 30], owner % 30, pe});
-        if (owner / 30 != child) continue;
-        if (slot >= blocks.size()) throw std::invalid_argument("HC Block count");
-        auto &block = blocks[slot];
-        auto &frame = views[slot];
-        frame = args.tensor(slot).ref();
-        frame.manual_dep = true;
-        block.add_inout(frame);
-        unsigned extent = layout::INPUTS;
-        constexpr unsigned bytes[] = {4096, 1024, 768};
-        for (unsigned field = 0; field < 3; ++field) {
-            const auto index = 20 + 3 * slot + field;
-            auto &source = views[index];
-            source = args.tensor(index).ref();
-            if (!source.is_contiguous || source.nbytes() != bytes[field] ||
-                source.dtype != (field == 2 ? DataType::FLOAT32 : DataType::BFLOAT16))
-                throw std::invalid_argument("HC activation");
-            if (mask & (1u << field)) extent += bytes[field];
-            source.manual_dep = true;
-            block.add_input(source);
+    for (unsigned shard = 0; shard < panels.size(); ++shard) {
+        const auto &args = *panels[shard];
+        if (args.tensor_count() != Tensors || args.scalar_count() != 21 || args.scalar<unsigned>(0) != id)
+            throw std::invalid_argument("invalid direct HC FFN arguments");
+        for (unsigned i = 0; i < 20; ++i) {
+            const unsigned rank = shard * 20 + i, word = args.scalar<unsigned>(i + 1);
+            const unsigned core = word & 255, mask = word >> 8;
+            if (mask >= 8) throw std::invalid_argument("invalid direct HC FFN peer mask");
+            for (unsigned pe = 0; pe < 4; ++pe)
+                members.push_back({device, core, pe});
+            auto &v = views[rank];
+            auto &block = blocks[rank];
+            v[0] = args.tensor(i).ref();
+            v[0].manual_dep = true;
+            block.add_inout(v[0]);
+            unsigned extent = layout::INPUTS;
+            constexpr unsigned bytes[] = {4096, 1024, 768};
+            for (unsigned field = 0; field < 3; ++field) {
+                auto &source = v[field + 1];
+                source = args.tensor(20 + 3 * i + field).ref();
+                if (!source.is_contiguous || source.nbytes() != bytes[field] ||
+                    source.dtype != (field == 2 ? DataType::FLOAT32 : DataType::BFLOAT16))
+                    throw std::invalid_argument("invalid direct HC FFN activation");
+                if (mask & (1u << field)) extent += bytes[field];
+                source.manual_dep = true;
+                block.add_input(source);
+            }
+            if (v[0].nbytes() != extent || v[0].dtype != DataType::UINT8 || !v[0].is_contiguous)
+                throw std::invalid_argument("invalid direct HC FFN frame");
+            block.add_scalar(rank, device, id, mask);
+            launch.placement.emplace_back(core);
+            launch.block_args.push_back(&block);
         }
-        if (frame.nbytes() != extent || frame.dtype != DataType::UINT8 || !frame.is_contiguous)
-            throw std::invalid_argument("HC frame");
-        block.add_scalar(rank, devices[child], id, mask);
-        launch.placement.emplace_back(owner % 30);
-        launch.block_args.push_back(&block);
-        ++slot;
     }
-    if (slot != blocks.size()) throw std::invalid_argument("HC local Block count");
-    orchestration::define_group(id, members, true);
-    CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(20);
-    invocation.launch_spec.set_require_sync_start(true);
-    orchestration::submit(234, invocation, launch);
+    return graph.call(
+        *panels[0],
+        [&](const ChipTaskArgs &) {
+            orchestration::define_group(id, members, true);
+            CoreTaskArgs invocation;
+            invocation.launch_spec.set_block_num(blocks.size());
+            invocation.launch_spec.set_require_sync_start(true);
+            orchestration::submit(234, invocation, launch);
+        },
+        incoming
+    );
 }
 }  // namespace dsv41::hc_ffn

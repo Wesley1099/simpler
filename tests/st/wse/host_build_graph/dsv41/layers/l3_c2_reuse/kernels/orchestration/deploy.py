@@ -13,6 +13,7 @@ import numpy as np
 
 from .....common.deployment import SOURCE_REVISION
 from .....operators.sparse_attn import program as attention
+from ....l0_swa.kernels.orchestration.deploy import add_panels
 from ....l2_c2_full.kernels.orchestration.backbone import prepare_front, prepare_tail
 
 
@@ -73,6 +74,6 @@ def prepare(binding, inputs, sources):
     abi, batch = binding.bindings, binding.batch
     abi.bind_home(batch, fa["source"].homes, writer_children=())
     abi.bind_operands(batch, fa["fixed_operands"])
-    abi.add("attention", fa["tasks"])
+    add_panels(abi, "attention", fa["tasks"])
     prepare_tail(binding, inputs, front, fa)
     return abi.seal(batch, dependencies=front["dependencies"])

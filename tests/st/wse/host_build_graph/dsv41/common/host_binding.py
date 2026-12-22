@@ -13,12 +13,26 @@ import logging
 from contextlib import contextmanager
 
 import numpy as np
+from simpler.task_interface import TaskArgs
 
 from . import fixed_global_regions as storage
 
 CORE_BITS = 5
 CORE_CAPACITY = 1 << CORE_BITS
 CORES_PER_WORD = 64 // CORE_BITS
+
+
+def join_panels(panels):
+    """Pack ordered logical panels into one direct Chip argument list."""
+    root = TaskArgs()
+    panels = tuple(panels)
+    for panel in panels:
+        for i in range(panel.tensor_count()):
+            root.add_tensor(panel.tensor(i), panel.tag(i), transfer=panel.transfer(i))
+    for panel in panels:
+        for i in range(panel.scalar_count()):
+            root.add_scalar(panel.scalar(i))
+    return root
 
 
 def rollback_batch(batch):
@@ -67,36 +81,28 @@ def registering(worker, *, owned=None):
         raise
 
 
-def launch_grouped(worker, batch, register, calls, config=None):
-    """Pass the registration to the caller only after a grouped launch returns its handle."""
-    from simpler.task_interface import CallConfig  # noqa: PLC0415
-
+def launch_registered(worker, batch, register, args, config):
+    """Transfer the L2 registration to the caller after admission."""
     if batch.worker is not worker:
         raise ValueError("SRAM binding belongs to another Worker")
     storage.preflight(worker, ())
-    config = CallConfig() if config is None else config
     handle = register()
-    entered = False
-
-    def root(orch, _args, _config):
-        nonlocal entered
-        entered = True
-        orch.submit_next_level_group(handle, calls, config, workers=[0, 1, 2, 3])
-
     try:
-        run = batch.launch(root)
+        run = batch.launch(handle, args, config)
     except BaseException as error:
-        # A busy batch can still own an earlier Run. Only this graph can use the new token.
-        try:
-            if entered:
-                batch.close()
-        except BaseException as cleanup_error:
+        if batch._state == "quarantined":
             storage.quarantine(worker)
-            storage.unresolved_registration(worker, handle, cleanup_error)
+            storage.unresolved_registration(worker, handle, error)
         else:
             retire_registrations(worker, (handle,), cause=error)
         raise
     return run, (handle,)
+
+
+def physical_core_words(cores):
+    """Pack eight physical Core IDs into each scalar for direct Chip calls."""
+    data = bytes(cores)
+    return tuple(int.from_bytes(data[start : start + 8], "little") for start in range(0, len(data), 8))
 
 
 def core_words(count):
@@ -247,17 +253,18 @@ def resident_dependencies(inputs):
     """Wait submitted producers and retain genuine native task dependencies.
 
     Call before querying Device memory or performing any initialization upload.
-    A successful RunHandle.wait() fences execution and cleanup and propagates
-    producer failure. Even a handle reporting done must be waited. The native
-    scheduler remains responsible for validating TaskHandle scope and lifetime.
+    Confirm a producing SRAM batch's current Run before handing off its views.
+    Even a handle reporting done must be waited. The native scheduler validates
+    TaskHandle scope and lifetime.
     """
 
     from simpler.task_interface import TaskHandle  # noqa: PLC0415
     from simpler.worker import RunHandle  # noqa: PLC0415
+    from simpler.wse.sram_init import _wait_for_sram_run  # noqa: PLC0415
 
     completions = []
     for name, value in inputs.items():
-        if not isinstance(value, dict) or "endpoints" not in value:
+        if not isinstance(value, dict) or not ("endpoints" in value or "windows" in value):
             continue
         completion = value["completion"]
         if not isinstance(completion, (RunHandle, TaskHandle)):
@@ -266,7 +273,7 @@ def resident_dependencies(inputs):
             completions.append(completion)
     for completion in completions:
         if isinstance(completion, RunHandle):
-            completion.wait()
+            _wait_for_sram_run(completion)
     return tuple(completion for completion in completions if isinstance(completion, TaskHandle))
 
 

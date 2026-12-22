@@ -21,8 +21,8 @@ from ..operators.q.kernels.orchestration import deploy as query
 from ..operators.weights.kernels.orchestration import deploy as weights
 from . import fixed_global_regions as storage
 from . import indexer_runtime
-from .deployment import allocate_frames, core_lists, require_die
-from .topology import CORES, LI_GROUPS
+from .deployment import allocate_frames
+from .topology import CORES, LI_GROUPS, direct_device_ids, physical_core_id, placement_override
 
 QW_IDS = dict(q=130, weights=131)
 KERNEL_IDS = dict(QW_IDS, k=132)
@@ -260,22 +260,24 @@ def prepare_rows(batch, inputs, *, device_ids, active, qr, norm, front, scan_pla
 def prepare_host(batch, query, *, device_ids, scope_owners=range(120), q_placement=None, group_ids=(3, 4)):
     """The public 120-row output includes every stripe, including empty Scan stripes."""
     devices = tuple(device_ids)
-    memories = require_die(batch.worker, devices)
+    memories = (batch.worker.device_memory(),)
     owners = tuple(scope_owners)
     if len(owners) != CORES or any(type(o) is not int for o in owners) or set(owners) != set(range(CORES)):
         raise ValueError("Indexer requires a permutation of 120 physical owners")
-    rows = core_lists(q_placement, 30)
+    mapping = placement_override(q_placement)
+    rows = tuple(tuple(physical_core_id(30 * c + k, mapping) for k in range(30)) for c in range(4))
 
     def site(rank):
         c, i = divmod(owners[rank], 30)
-        return c, rows[c][i]
+        return (0), rows[c][i]
 
     active = {(t, s): site(rank) for t, group in enumerate(LI_GROUPS) for s, rank in enumerate(group)}
     code, scale = (np.asarray(query[name]) for name in ("qr", "qs"))
     if code.shape != (8, 1280) or scale.shape != (8, 40) or code.dtype != np.uint8 or scale.dtype != np.uint8:
         raise ValueError("Indexer requires prequantized QR codes[8,1280] and scales[8,40]")
     selected = tuple(row[:16] for row in rows)
-    allocations, _ = allocate_frames(batch, memories, selected, 10560)
+    flat, _ = allocate_frames(batch, memories, (tuple(k for row in selected for k in row),), 10560)
+    allocations = tuple(flat[0][i : i + 16] for i in range(0, 64, 16))
     qr = []
     initial = []
     for rank in range(64):
@@ -285,7 +287,7 @@ def prepare_host(batch, query, *, device_ids, scope_owners=range(120), q_placeme
         pair = []
         for address, data in ((base, code), (base + 10240, scale)):
             tensor = address.tensor(data.shape, DataType.UINT8)
-            view = batch.view(tensor, child=c, core=core, address=address)
+            view = batch.view(tensor, child=(0), core=core, address=address)
             batch.input(view, data=data.tobytes())
             pair.append(view)
         qr.append(tuple(pair))
@@ -303,12 +305,24 @@ def prepare_host(batch, query, *, device_ids, scope_owners=range(120), q_placeme
     )
 
 
-def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), q_placement=None, scope_owners=range(120)):
+def prepare(worker, inputs, *, device_ids=None, q_placement=None, scope_owners=range(120)):
+    device_ids = direct_device_ids(worker, device_ids)
     with SramBinding(worker) as batch:
         prepared = prepare_host(
             batch, inputs, device_ids=device_ids, scope_owners=scope_owners, q_placement=q_placement
         )
+        stages = prepared.arguments
+        options = {}
+        stages = {"idx_weights": stages["idx_weights"]}
+        for name in ("idx_qb", "idx_post"):
+            for panel, args in enumerate(prepared.arguments[name]):
+                stages[f"{name}{panel}"] = (args,)
+        mapping = placement_override(q_placement)
+        # Weights can still run on their default Cores when Q and the Scan
+        # receivers use a different physical placement.
+        cores = tuple(dict.fromkeys(physical_core_id(o, layout) for layout in (None, mapping) for o in range(CORES)))
+        options = dict(core_ids=cores, children=(0,))
         prepared.root = indexer_runtime.Root(
-            batch, device_ids, prepared.arguments, QW_IDS, images=(prepared.image, prepared.delivery.image)
+            batch, device_ids, stages, QW_IDS, images=(prepared.image, prepared.delivery.image), **options
         )
     return prepared

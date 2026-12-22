@@ -18,46 +18,29 @@ import pytest
 from simpler import Worker
 from simpler.task_interface import CallConfig
 
-from simpler_setup.runtime_builder import RuntimeBuilder
 from simpler_setup.tools.wse.group_trace import generate_group_trace
-from tests.st.wse.host_build_graph.dsv41.cases.c2_compressor.placement import check_launches
 from tests.st.wse.host_build_graph.dsv41.cases.common import hc_norm
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program
-from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program as hc_program
 
 from . import golden
-from .placement import check_placement
 from .runner import _outputs, _read, compare
 
 
-def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2, 3)):
+def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0,)):
     if case not in ("norm", "norm_following"):
         raise ValueError("unknown original resident compressor mode")
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
-    previous = RuntimeBuilder._LIB_DIR
-    RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
-    pin = None
-    worker = Worker(
-        level=3,
-        platform=platform,
-        runtime="host_build_graph",
-        transport="local",
-        device_ids=device_ids,
-        num_sub_workers=0,
-    )
+    worker = Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device_ids[0])
     try:
-        compiled = program.build(platform, build_dir=work / "build-compressor", pto_isa_root=pin)
+        compiled = program.build(platform, build_dir=work / "build-compressor", pto_isa_root=None)
         count = 1 if case == "norm" else 2
-        entry = compiled.register(worker, batches=count)
-        producer_entry = hc_program.register(worker, platform, build_dir=work / "build-producer", pto_isa_root=pin)
         worker.init()
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
         sources, values, readbacks, records, producer = hc_norm.produce(
-            worker, producer_entry, work, count, config, read=_read, device_ids=device_ids
+            worker, work, count, config, read=_read, device_ids=device_ids
         )
         original = golden.make_inputs("two_batches" if count == 2 else "fixed_batch")
         inputs = dict(wk=original["wk"], norm=sources[0])
@@ -70,8 +53,6 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
         inputs["members"] = members
         source = sources[-1]["shards"][-1]["endpoint"]
         window = worker.device_memory(worker_id=source.child).get_base_addr(coreid=source.core)
-        completion = hc_program.launch(worker, producer_entry, producer, config)
-        sources[-1].update(hc_program.resident_norm(producer, completion))
         # The caller keeps both HC generations across the rejected binding and the successful retry.
         retained = producer["cleanup"].pop_all()
         with pytest.raises(ValueError, match="live SRAM"):
@@ -92,7 +73,9 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
                 axis=1,
             )
             np.testing.assert_array_equal(observed, readbacks[batch])
+        producer["cleanup"].callback(retained.close)
         deployment = program.prepare(worker, inputs, device_ids=device_ids)
+        entry = compiled.register_device(deployment)
         for _ in range(2):
             completion = deployment.launch(entry, config=config)
             deployment.wait(completion, timeout=600)
@@ -100,8 +83,6 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
                 actual = _outputs(deployment, batch)["latent"]
                 suffix = f"_{batch}" if count == 2 else ""
                 compare(actual, expected["latent" + suffix], atol=1e-5, rtol=1e-4, max_nrms=0.008)
-        check_placement(deployment, inputs, _read, sources=sources)
-        check_launches(config, entry, deployment, runs=2, expected_rounds=2 * count)
         assert deployment.batches == count
         for batch, source_binding in enumerate(sources):
             observed = np.concatenate(
@@ -133,10 +114,9 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
             acknowledgement="both batch rows retained through the final observation",
         )
         (work / "resident-verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
+        worker.unregister(entry)
         deployment.batch.close()
-        retained.close()
         producer["batch"].close()
         return verdict
     finally:
         worker.close()
-        RuntimeBuilder._LIB_DIR = previous

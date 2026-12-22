@@ -17,6 +17,7 @@ from unittest.mock import Mock
 
 import pytest
 from simpler.callable_identity import CallableHandle
+from simpler.task_interface import TaskArgs
 from simpler.worker import RunHandle, RunReclamationUnconfirmed
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.indexer_checks import (
@@ -188,6 +189,7 @@ def test_hc_strided_prefixes_exclude_each_gap():
 def test_indexer_guards_lifetime_and_replay(changed, error):
     worker = Mock()
     batch = Mock(worker=worker)
+    batch.wait.side_effect = lambda run, timeout=None: run.wait(timeout=timeout)
     with ExitStack() as cleanup:
         batch.callback = cleanup.callback
         source, table = _external(1024), _external(80, start=65536)
@@ -195,7 +197,10 @@ def test_indexer_guards_lifetime_and_replay(changed, error):
         image = indexer_runtime.read_image(batch, operands=(source,), exchanges=(plan,))
         readers = ExitStack()
         cleanup.callback(readers.close)
-        root = SimpleNamespace(batch=batch, reader_cleanup=readers, images=(image,), validate=Mock())
+        root = SimpleNamespace(
+            batch=batch, reader_cleanup=readers, images=(image,), validate=Mock(), tasks=(TaskArgs(),)
+        )
+        root.abi = Mock()
         binding = SimpleNamespace(root=root, validate=lambda: image.require(worker, 0))
         token = CallableHandle("sha256:" + "1" * 64, "CHIP_CALLABLE", "LOCAL_CHIP")
         entry = indexer_runtime.Registration(binding, object(), token)
@@ -211,6 +216,12 @@ def test_indexer_guards_lifetime_and_replay(changed, error):
         with pytest.raises(ValueError, match="reader"):
             storage.begin_writes(worker, [hit])
         if error == "retry":
+            run.finalized = True  # RunHandle.wait() completed without confirming the batch.
+            with pytest.raises(RuntimeError, match="previous Indexer invocation"):
+                entry.launch(binding)
+            with pytest.raises(ValueError, match="reader"):
+                storage.begin_writes(worker, [hit])
+            run.finalized = False
             run.wait.side_effect = TimeoutError("transient")
             with pytest.raises(TimeoutError):
                 entry.wait(run)
@@ -231,15 +242,20 @@ def test_indexer_guards_lifetime_and_replay(changed, error):
         batch.launch.assert_called_once()
 
 
-def test_unconfirmed_indexer_reclamation_keeps_input():
+@pytest.mark.parametrize("failure", ("wait", "submit"))
+def test_unconfirmed_indexer_reclamation_keeps_input(failure):
     worker = Mock()
     batch = Mock(worker=worker)
+    batch.wait.side_effect = lambda run, timeout=None: run.wait(timeout=timeout)
     with ExitStack() as cleanup:
         batch.callback = cleanup.callback
         image = indexer_runtime.read_image(batch, operands=(_external(),))
         readers = ExitStack()
         cleanup.callback(readers.close)
-        root = SimpleNamespace(batch=batch, reader_cleanup=readers, images=(image,), validate=Mock())
+        root = SimpleNamespace(
+            batch=batch, reader_cleanup=readers, images=(image,), validate=Mock(), tasks=(TaskArgs(),)
+        )
+        root.abi = Mock()
         binding = SimpleNamespace(root=root, validate=lambda: image.require(worker, 0))
         token = CallableHandle("sha256:" + "2" * 64, "CHIP_CALLABLE", "LOCAL_CHIP")
         entry = indexer_runtime.Registration(binding, object(), token)
@@ -247,7 +263,19 @@ def test_unconfirmed_indexer_reclamation_keeps_input():
         run.finalized = True
         run.wait.side_effect = RunReclamationUnconfirmed(RuntimeError("driver"))
         batch.launch.return_value = run
-        entry.launch(binding)
-        with pytest.raises(RunReclamationUnconfirmed):
-            entry.wait(run)
+        if failure == "submit":
+
+            def lose_ack(*args, **kwargs):
+                batch._state = "quarantined"
+                raise OSError("missing submission acknowledgement")
+
+            batch.launch.side_effect = lose_ack
+            with pytest.raises(OSError, match="missing submission acknowledgement"):
+                entry.launch(binding)
+        else:
+            entry.launch(binding)
+            with pytest.raises(RunReclamationUnconfirmed):
+                entry.wait(run)
         assert image.readers == 1 and storage.quarantined(worker)
+        with pytest.raises(RuntimeError, match="Worker teardown"):
+            storage.begin_writes(worker, [storage.region("source", _external().address, 1)])

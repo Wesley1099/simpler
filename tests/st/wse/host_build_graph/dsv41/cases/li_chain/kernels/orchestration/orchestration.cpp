@@ -8,35 +8,37 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "../../../../common/indexer_runtime.h"
+#include "../../../../common/orchestration/native_arguments.h"
+#include "bindings.h"
+#include "../../../../common/indexer_exchange.h"
 #include "../../../../operators/k/kernels/orchestration/deploy.h"
 #include "../../../../operators/q/kernels/orchestration/deploy.h"
 #include "../../../../operators/qa_norm/kernels/orchestration/deploy.h"
 #include "../../../../operators/weights/kernels/orchestration/deploy.h"
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = dsv41::indexer::RootWindows};
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     using namespace dsv41;
-    indexer::validate(root);
     orchestration::Composition graph;
-    auto qa = index_bindings::qa(root);
+    auto qa = native_bindings::qa(root), qr = native_bindings::qr(root), rope = native_bindings::rope(root);
     orchestration::Tasks ready;
-    if (qa->value.tensor_count()) ready = graph.call(qa->value, qa_norm::deploy);
-    auto input = index_bindings::qr(root);
-    auto projected = index_bindings::qb(root);
-    auto rope = index_bindings::rope(root);
-    auto post = index_bindings::post(root);
-    auto latent = index_bindings::latent(root);
-    auto weight = index_bindings::weight(root);
-    q::deploy(
-        graph, q::Route{input->value, projected->value, rope->value, post->value, latent->value, weight->value}, ready
-    );
-    auto w = index_bindings::weights(root);
-    weights::deploy(graph, w->value);
-    auto x = index_bindings::deliver(root);
-    const auto delivered = indexer_exchange::deploy(graph, x->value);
-    auto key = index_bindings::key(root);
-    if (key->value.tensor_count()) k::deploy(graph, key->value, delivered);
+    if (qa->value.tensor_count()) ready = graph.call(qa->value, qa_norm::deploy_direct);
+    ready = indexer_exchange::deploy(graph, qr->value, ready, true);
+    const orchestration::Panels qb{
+        {native_bindings::qb0(root), native_bindings::qb1(root), native_bindings::qb2(root), native_bindings::qb3(root)}
+    };
+    ready = q::deploy_direct(graph, qb.args(), ready);
+    ready = indexer_exchange::deploy(graph, rope->value, ready, true);
+    const orchestration::Panels post{
+        {native_bindings::post0(root), native_bindings::post1(root), native_bindings::post2(root),
+         native_bindings::post3(root)}
+    };
+    q::deploy_direct(graph, post.args(), ready);
+    auto w = native_bindings::weights(root);
+    graph.call(w->value, weights::submit_direct);
+    auto delivery = native_bindings::deliver(root), key = native_bindings::key(root);
+    const auto delivered = indexer_exchange::deploy(graph, delivery->value, {}, true);
+    if (key->value.tensor_count()) k::deploy(graph, key->value, delivered, true);
 }

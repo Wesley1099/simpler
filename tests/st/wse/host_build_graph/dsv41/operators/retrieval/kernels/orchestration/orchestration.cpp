@@ -11,31 +11,26 @@
 
 #include "deploy.h"
 #include "../../../sparse_attn/kernels/orchestration/deploy.h"
+#include "../../../../common/orchestration/native_arguments.h"
+#include "bindings.h"
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = dsv41::retrieval::BoundArgs};
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
 
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    dsv41::orchestration::Composition graph;
-    dsv41::retrieval::deploy(graph, args);
-}
-
-extern "C" OrchestrationConfig reindex_attention_config(const ChipTaskArgs &) {
-    return {
-        .expected_arg_count =
-            dsv41::retrieval::BoundArgs + dsv41::sparse_attn::PagedTensors + dsv41::sparse_attn::PagedScalars
-    };
-}
-
-extern "C" void reindex_attention(const ChipTaskArgs &args) {
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     using namespace dsv41;
+    const auto scan = orchestration::Panels{
+        {native_bindings::scan0(root), native_bindings::scan1(root), native_bindings::scan2(root),
+         native_bindings::scan3(root)}
+    };
     orchestration::Composition graph;
-    orchestration::NativeArguments scan(retrieval::TensorCount);
-    for (unsigned i = 0; i < retrieval::TensorCount; ++i)
-        scan.tensor_ref(i, args, i, i % retrieval::Fields ? TensorArgType::INPUT : TensorArgType::INOUT);
-    for (unsigned i = 0; i < CoreListWords; ++i)
-        scan.value.add_scalar(args.scalar<uint64_t>(i));
-    const auto selected = retrieval::deploy(graph, scan.value);
-    sparse_attn::deploy_paged(graph, args, retrieval::TensorCount, CoreListWords, selected);
+    const auto selected = retrieval::deploy_direct(graph, scan.args());
+    if (native_bindings::attention0(root)->value.tensor_count()) {
+        const auto attention = orchestration::Panels{
+            {native_bindings::attention0(root), native_bindings::attention1(root), native_bindings::attention2(root),
+             native_bindings::attention3(root)}
+        };
+        sparse_attn::deploy_direct(graph, attention.args(), selected);
+    }
 }

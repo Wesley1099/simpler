@@ -9,10 +9,15 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "deploy.h"
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = dsv41::hc_ffn::Tensors + dsv41::hc_ffn::Scalars};
+#include "../../../../common/orchestration/native_arguments.h"
+#include "bindings.h"
+
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
+    auto p0 = native_bindings::panel0(root), p1 = native_bindings::panel1(root), p2 = native_bindings::panel2(root),
+         p3 = native_bindings::panel3(root);
     dsv41::orchestration::Composition graph;
-    graph.call(args, dsv41::hc_ffn::deploy);
+    dsv41::hc_ffn::deploy_direct(graph, {&p0->value, &p1->value, &p2->value, &p3->value});
 }

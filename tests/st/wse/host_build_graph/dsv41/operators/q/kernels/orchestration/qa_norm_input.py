@@ -126,8 +126,7 @@ def pending_source(qa):
     devices, rows = qa["device_ids"], qa["token_count"]
     allocations, shards = [], []
     for rank, base in enumerate(qa.arenas):
-        c = rank % 4
-        k = qa["cores"][c][rank // 4]
+        c, k = qa.site(rank)
         endpoints = []
         for name in ("qr_codes", "qr_scales"):
             offset, n = FIELDS[name]

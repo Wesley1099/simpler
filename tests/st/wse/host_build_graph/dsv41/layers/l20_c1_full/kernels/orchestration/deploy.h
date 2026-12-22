@@ -8,46 +8,24 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+
 #pragma once
-#include "../../../../common/indexer_qw.h"
-#include "../../../../operators/retrieval/kernels/orchestration/deploy.h"
-#include "../../../l3_c2_reuse/kernels/orchestration/deploy.h"
+#include "../../../../common/orchestration/native_arguments.h"
+#include "../../../../operators/c1_compressor/kernels/orchestration/deploy.h"
+#include "../../../../operators/k/kernels/orchestration/deploy.h"
+#include "bindings.h"
 
-namespace dsv41::c1_layer {
-template <class Publish>
-inline void deploy(orchestration::Composition &graph, const ChipTaskArgs &root, Publish publish) {
-    using orchestration::joined;
-    auto front = paged_bindings::front(root);
-    auto hc = mla_prolog::bindings::hc(front->value);
-    auto qa = mla_prolog::bindings::qa(front->value);
-    auto qkv = mla_prolog::bindings::qkv(front->value);
-    auto cache = mla_prolog::bindings::cache(front->value);
-    auto hidden = mla_prolog::bindings::hidden(front->value);
-    auto qr = mla_prolog::bindings::qr(front->value);
-    auto query = mla_prolog::bindings::query(front->value);
-
-    const auto norm = graph.call(hc->value, hc_qa::deploy_norm);
-    const auto delivered = graph.call(hidden->value, mla_prolog::deploy_hidden, norm);
-    const auto kv = graph.call(qkv->value, window_qkv::deploy_kv, delivered);
-    const auto updated = graph.call(cache->value, window_cache::deploy_prepare, kv);
-
-    const auto stored = publish(graph, root, norm);
-    auto idx_weights = paged_bindings::idx_weights(root);
-    const auto weights = index_qw::deploy_weights(graph, idx_weights->value, norm);
-    const auto projected = graph.call(hc->value, hc_qa::deploy_projection, delivered);
-    const auto normalized = graph.call(qa->value, qa_norm::deploy, projected);
-    const auto replicas = graph.call(qr->value, mla_prolog::deploy_qr, normalized);
-    const auto q = graph.call(qkv->value, window_qkv::deploy_query, replicas);
-    auto idx_qb = paged_bindings::idx_qb(root);
-    const auto qb = index_qw::deploy_qb(graph, idx_qb->value, replicas);
-
-    // The full-die Query gather also publishes the completed W and QB writes.
-    const auto visible = graph.call(query->value, mla_prolog::deploy_query, joined(q, joined(qb, weights)));
-    const auto window = graph.call(cache->value, window_cache::deploy_replicas, updated);
-    auto idx_post = paged_bindings::idx_post(root);
-    const auto post = index_qw::deploy_post(graph, idx_post->value, qb, weights, visible);
-    auto scan = paged_bindings::scan(root);
-    const auto selected = retrieval::deploy_layer(graph, scan->value, joined(stored, post));
-    paged_layer::tail(graph, root, joined(selected, joined(visible, window)));
+namespace dsv41::l20_c1_full {
+inline orchestration::Tasks
+deploy_cache(orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &norm) {
+    namespace b = paged_bindings;
+    const orchestration::Panels panels{
+        {b::c1_compress0(root), b::c1_compress1(root), b::c1_compress2(root), b::c1_compress3(root)}
+    };
+    auto main_pool = b::main_pool(root);
+    const auto &pool = main_pool->value.tensor(0).ref();
+    const auto compressed = c1_compressor::deploy(graph, panels.args(), pool.buffer.addr + pool.start_offset, norm);
+    auto key = b::k_project(root);
+    return k::deploy(graph, key->value, compressed, true);
 }
-}  // namespace dsv41::c1_layer
+}  // namespace dsv41::l20_c1_full

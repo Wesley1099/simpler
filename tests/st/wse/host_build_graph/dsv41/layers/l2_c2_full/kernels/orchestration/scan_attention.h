@@ -10,23 +10,21 @@
  */
 
 #pragma once
-
+#include "../../../../common/orchestration/native_arguments.h"
 #include "../../../../operators/retrieval/kernels/orchestration/deploy.h"
 #include "../../../../operators/sparse_attn/kernels/orchestration/deploy.h"
 
-namespace dsv41::l2_c2_full {
+namespace dsv41::indexed_layer {
 inline orchestration::Tasks deploy_scan_attention(
-    orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &inputs,
-    const orchestration::Tasks &front_ready
+    orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &stored,
+    const orchestration::Tasks &post, const orchestration::Tasks &visible, const orchestration::Tasks &window
 ) {
-    auto scan = l2_bindings::scan(root);
-    auto paged = l2_bindings::attention(root);
-    if (paged->value.tensor_count() != sparse_attn::PagedTensors ||
-        paged->value.scalar_count() != sparse_attn::PagedScalars)
-        throw std::invalid_argument("incorrect L2 attention field table");
-    orchestration::NativeArguments attention(20 * sparse_attn_layout::FIELDS);
-    sparse_attn::bind_paged(attention, paged->value, 0, 0);
-    const auto selected = retrieval::deploy_layer(graph, scan->value, inputs);
-    return sparse_attn::deploy(graph, attention.value, orchestration::joined(selected, front_ready));
+    using orchestration::joined;
+    using orchestration::Panels;
+    namespace b = indexed_bindings;
+    const Panels scan{{b::scan0(root), b::scan1(root), b::scan2(root), b::scan3(root)}};
+    const auto selected = retrieval::deploy_direct(graph, scan.args(), joined(stored, post), true);
+    const Panels attention{{b::attention0(root), b::attention1(root), b::attention2(root), b::attention3(root)}};
+    return sparse_attn::deploy_direct(graph, attention.args(), joined(selected, joined(visible, window)));
 }
-}  // namespace dsv41::l2_c2_full
+}  // namespace dsv41::indexed_layer

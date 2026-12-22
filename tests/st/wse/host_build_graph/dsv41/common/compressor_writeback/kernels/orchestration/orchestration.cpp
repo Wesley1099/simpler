@@ -9,50 +9,60 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "../../../orchestration/native_arguments.h"
-#include "../../../indexer_qw.h"
-#include "../../../../operators/c1_compressor/kernels/orchestration/deploy.h"
-#include "../../../../operators/c2_compressor/kernels/orchestration/deploy.h"
+#include "../../../compressor_direct.h"
 #include "../../../../operators/k/kernels/orchestration/deploy.h"
+#include "../../../../operators/q/kernels/orchestration/deploy.h"
+#include "../../../../operators/weights/kernels/orchestration/deploy.h"
 #include "../../../../operators/retrieval/kernels/orchestration/deploy.h"
 #include "deploy.h"
+#include "../../../orchestration/native_arguments.h"
 #include "bindings.h"
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
-    return {.expected_arg_count = args.tensor_count()};
+    return {.expected_arg_count = args.tensor_count() + args.scalar_count()};
 }
 
-namespace {
-dsv41::orchestration::Tasks update(
-    dsv41::orchestration::Composition &graph, const ChipTaskArgs &key, const ChipTaskArgs &probe,
-    dsv41::orchestration::Tasks incoming
-) {
-    if (key.tensor_count()) incoming = dsv41::k::deploy(graph, key, incoming);
-    return dsv41::compressor_writeback::deploy(graph, probe, incoming);
-}
-}  // namespace
-
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    dsv41::orchestration::Composition graph;
-    dsv41::orchestration::Tasks ready;
-    auto compressor = cache_bindings::compressor(args);
-    auto probe = cache_bindings::probe(args);
-    if (compressor->value.tensor_count()) {
-        if (probe->value.scalar<unsigned>(5) == 8) ready = dsv41::c1_compressor::deploy(graph, compressor->value);
-        else ready = dsv41::c2_compressor::deploy(graph, compressor->value);
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
+    using namespace dsv41;
+    orchestration::Composition graph;
+    orchestration::Tasks ready;
+    if (native_bindings::pool(root)->value.tensor_count()) {
+        const auto compression = orchestration::Panels{
+            {native_bindings::compressor0(root), native_bindings::compressor1(root), native_bindings::compressor2(root),
+             native_bindings::compressor3(root)}
+        };
+        const auto pool = native_bindings::pool(root);
+        const auto rows = pool->value.scalar<unsigned>(0);
+        if (rows != 4 && rows != 8) throw std::invalid_argument("invalid writeback compression format");
+        const auto format = rows == 8 ? compressor::Format{60, 40, 8} : compressor::Format{61, 320, 4};
+        const auto &home = pool->value.tensor(0).ref();
+        ready = compressor::deploy_direct(graph, compression.args(), format, home.buffer.addr + home.start_offset);
     }
-    auto key = cache_bindings::key(args);
-    ready = update(graph, key->value, probe->value, ready);
-    auto next = cache_bindings::next_probe(args);
-    if (next->value.scalar_count()) {
-        auto following = cache_bindings::next_key(args);
-        ready = update(graph, following->value, next->value, ready);
+    auto key = native_bindings::key(root), probe = native_bindings::probe(root);
+    ready = k::deploy(graph, key->value, ready, true);
+    ready = compressor_writeback::deploy_direct(graph, probe->value, ready);
+    if (native_bindings::next_key(root)->value.tensor_count()) {
+        auto following = native_bindings::next_key(root), next = native_bindings::next_probe(root);
+        ready = k::deploy(graph, following->value, ready, true);
+        ready = compressor_writeback::deploy_direct(graph, next->value, ready);
     }
-    auto scan = cache_bindings::scan(args);
-    if (scan->value.tensor_count()) {
-        auto weights = cache_bindings::idx_weights(args);
-        auto qb = cache_bindings::idx_qb(args);
-        auto post = cache_bindings::idx_post(args);
-        const auto projected = dsv41::index_qw::deploy(graph, weights->value, qb->value, post->value);
-        dsv41::retrieval::deploy_layer(graph, scan->value, dsv41::orchestration::joined(ready, projected));
+    if (native_bindings::scan0(root)->value.tensor_count()) {
+        auto weights = native_bindings::idx_weights(root);
+        const auto projected_w = graph.call(weights->value, weights::submit_direct);
+        const auto qb = orchestration::Panels{
+            {native_bindings::idx_qb0(root), native_bindings::idx_qb1(root), native_bindings::idx_qb2(root),
+             native_bindings::idx_qb3(root)}
+        };
+        const auto projected_q = q::deploy_direct(graph, qb.args(), {});
+        const auto post = orchestration::Panels{
+            {native_bindings::idx_post0(root), native_bindings::idx_post1(root), native_bindings::idx_post2(root),
+             native_bindings::idx_post3(root)}
+        };
+        const auto projected = q::deploy_direct(graph, post.args(), orchestration::joined(projected_q, projected_w));
+        const auto scan = orchestration::Panels{
+            {native_bindings::scan0(root), native_bindings::scan1(root), native_bindings::scan2(root),
+             native_bindings::scan3(root)}
+        };
+        retrieval::deploy_direct(graph, scan.args(), orchestration::joined(ready, projected));
     }
 }

@@ -13,34 +13,49 @@ import hashlib
 import json
 import re
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 from simpler.buffer import BackendKind
+from simpler.callable_identity import CallableHandle, build_chip_callable_descriptor, compute_callable_hashid
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import DataType, TaskArgs, TensorArgType, get_element_size
+from simpler.task_interface import ChipCallable, DataType, TaskArgs, TensorArgType, get_element_size
+
+from simpler_setup.kernel_compiler import KernelCompiler
 
 from ..fixed_global_regions import arguments as argument_snapshot
 from ..fixed_global_regions import native_span
+
+_reusable_callables = WeakKeyDictionary()
 
 
 class NativeBindings:
     """Describe field views relative to real fixed windows without reading payloads."""
 
-    def __init__(self, worker, device_ids, core_count=30):
+    def __init__(self, worker, device_ids, core_count=30, *, core_ids=None, reader_core_ids=()):
         self.worker = worker
         self.devices = tuple(device_ids)
-        self.memories = tuple(worker.device_memory(worker_id=i) for i in range(len(self.devices)))
+        if core_ids is None:
+            if reader_core_ids:
+                raise ValueError("read-only Core windows require a direct binding")
+            cores = range(core_count)
+            self.memories = tuple(worker.device_memory(worker_id=i) for i in range(len(self.devices)))
+        else:
+            writers = tuple(core_ids)
+            cores = (*writers, *reader_core_ids)
+            if worker.level != 2 or len(self.devices) != 1 or not writers or len(set(cores)) != len(cores):
+                raise ValueError("direct native bindings require distinct Cores on one L2 Device")
+            core_count = len(writers)
+            self.memories = (worker.device_memory(),)
         self.windows = tuple(
-            tuple(
-                memory.get_base_addr(deviceid=device, coreid=core)
-                for device in self.devices
-                for core in range(core_count)
-            )
+            tuple(memory.get_base_addr(deviceid=device, coreid=core) for device in self.devices for core in cores)
             for memory in self.memories
         )
-        if not self.devices or len(set(self.devices)) != len(self.devices) or len(self.windows[0]) > 256:
+        if not self.devices or len(set(self.devices)) != len(self.devices) or not 0 < len(self.windows[0]) <= 256:
             raise ValueError("native root requires distinct Devices and a bounded root-window ABI")
         self._cores = core_count
+        self._core_ids = tuple(cores)
         self._batch = self._tasks = None
+        self._callable_hashids = set()
         self._homes = ()
         self._writers = frozenset()
         self._read, self._written = set(), set()
@@ -107,7 +122,10 @@ class NativeBindings:
                 or tensor != (home + tensor.byte_offset).tensor(tensor.shapes, DataType.UINT8)
             ):
                 raise ValueError("native home must be the same bounded UINT8 pool on every Device")
-            if memory.get_base_addr(coreid=0).identity != self.windows[child][self._cores * child].identity:
+            if (
+                len(self.devices) > 1
+                and memory.get_base_addr(coreid=0).identity != self.windows[child][self._cores * child].identity
+            ):
                 raise ValueError("native Device order differs from Worker child order")
         self._homes, self._writers = homes, writers
 
@@ -186,6 +204,7 @@ class NativeBindings:
         if not re.fullmatch(r"[a-zA-Z_]\w*", name) or name in self.records:
             raise ValueError("native binding requires a unique C++ identifier")
         nested = isinstance(arguments, NativeBindings)
+        carriers = tuple(0 for _ in self.devices)
         window_slots = frozenset(window_slots)
         if any(type(slot) is not int or slot < 0 for slot in window_slots):
             raise ValueError("resource window slots must be nonnegative integer ABI positions")
@@ -193,6 +212,7 @@ class NativeBindings:
             if arguments.worker is not self.worker or arguments.devices != self.devices:
                 raise ValueError("nested bindings must share their Worker and selected Devices")
             self._nested[name] = arguments
+            carriers = tuple(map(len, arguments.windows))
             for child, value in arguments._allocations.values():
                 self._remember(child, value)
             arguments = arguments.arguments()
@@ -206,7 +226,7 @@ class NativeBindings:
             if args.scalar_count() > 128 or args.tensor_count() + args.scalar_count() > 256:
                 raise ValueError("native stage exceeds the Chip argument limit")
             tensors = [
-                self._record(child, args, slot, slot in window_slots or (nested and slot < len(self.windows[child])))
+                self._record(child, args, slot, slot in window_slots or slot < carriers[child])
                 for slot in range(args.tensor_count())
             ]
             records.append(dict(tensors=tensors, scalars=[int(args.scalar(i)) for i in range(args.scalar_count())]))
@@ -347,6 +367,49 @@ class NativeBindings:
             return directions
         return [D.INOUT] * count
 
+    def _callable_layout(self, entry):
+        return entry, self._digest(self._layout()), self._core_ids, tuple(self.signature())
+
+    def build_callable(self, binary, children, *, reusable_for=None):
+        """Record the compiled callable that can interpret this binding's root arguments."""
+        target = ChipCallable.build(
+            signature=self.signature(),
+            func_name="aicpu_orchestration_entry",
+            config_name="aicpu_orchestration_config",
+            binary=binary,
+            children=children,
+        )
+        descriptor = build_chip_callable_descriptor(target=target, platform="wsesim", runtime="host_build_graph")
+        hashid = compute_callable_hashid(descriptor)
+        self._callable_hashids.add(hashid)
+        if reusable_for is not None:
+            entries = _reusable_callables.setdefault(self.worker, {})
+            entries.setdefault(hashid, set()).add(self._callable_layout(reusable_for))
+        return target
+
+    def require_callable(self, handle, *, reusable_for=None):
+        if (
+            not isinstance(handle, CallableHandle)
+            or handle.kind != "CHIP_CALLABLE"
+            or handle.target_namespace != "LOCAL_CHIP"
+            or handle.digest.hex() != handle.hashid.removeprefix("sha256:")
+        ):
+            raise ValueError("Chip callable does not match the compiled DSv4.1 SRAM binding")
+        if handle.hashid in self._callable_hashids:
+            return
+        layouts = _reusable_callables.get(self.worker, {}).get(handle.hashid, ())
+        if reusable_for is None or self._callable_layout(reusable_for) not in layouts:
+            raise ValueError("Chip callable does not match the compiled DSv4.1 SRAM binding")
+
+    def compile_callable(
+        self, platform, source, build_dir, children, *, namespace="native_bindings", reusable_for=None
+    ):
+        header = self.generate(build_dir, namespace=namespace)
+        binary = KernelCompiler(platform).compile_orchestration(
+            "host_build_graph", str(source), build_dir=str(header.parent), extra_include_dirs=[str(header.parent)]
+        )
+        return self.build_callable(binary, children, reusable_for=reusable_for)
+
     def generate(self, build_dir, namespace="native_bindings"):
         if not re.fullmatch(r"[a-zA-Z_]\w*(?:::[a-zA-Z_]\w*)*", namespace):
             raise ValueError("invalid native binding namespace")
@@ -355,10 +418,16 @@ class NativeBindings:
         layout = self._layout()
         if self._tasks is not None and (self._retired or self._manifest != self._digest(layout)):
             raise ValueError("cannot compile stale native arguments")
-        manifest = dict(layout, namespace=namespace)
+        manifest = dict(layout, namespace=namespace, direct=getattr(self.worker, "level", None) == 2)
         output = Path(build_dir) / ("bindings-" + self._digest(manifest).hex())
         output.mkdir(parents=True, exist_ok=True)
-        lines = ["#pragma once", f"namespace {namespace} {{", "using dsv41::orchestration::NativeArguments;"]
+        direct = "true" if getattr(self.worker, "level", None) == 2 else "false"
+        lines = [
+            "#pragma once",
+            f"namespace {namespace} {{",
+            "using dsv41::orchestration::NativeArguments;",
+            f"inline constexpr bool direct_l2 = {direct};",
+        ]
         for name, records in self.records.items():
             lines += [
                 f"inline std::unique_ptr<NativeArguments> {name}(const ChipTaskArgs &root) {{",

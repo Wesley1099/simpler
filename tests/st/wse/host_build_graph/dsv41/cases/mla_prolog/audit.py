@@ -11,11 +11,8 @@
 
 import struct
 from collections import defaultdict
-from contextlib import contextmanager
 from dataclasses import replace
-from unittest.mock import patch
 
-from simpler.orchestrator import Orchestrator
 from simpler.task_interface import DataType
 
 from ...operators.hc_qa.kernels.orchestration.layout import FIELDS as HC
@@ -305,23 +302,3 @@ def verify_tables(front):
         width=1280,
         first=lambda rank, core: 1280 * (core % 3),
     )
-
-
-@contextmanager
-def submitted(stage, binding):
-    """Inspect the actual four TaskArgs passed to the only grouped submission."""
-    submit = Orchestrator.submit_next_level_group
-    groups = []
-
-    def observe(orch, handle, args, config, *, workers, **kwargs):
-        groups.append((tuple(workers), tuple(args)))
-        return submit(orch, handle, args, config, workers=workers, **kwargs)
-
-    with patch.object(Orchestrator, "submit_next_level_group", observe):
-        yield
-    [(workers, args)] = groups
-    assert workers == tuple(range(4)) and len(args) == 4
-    if stage == "mla":
-        audit(binding, args)
-    else:
-        audit_stage(stage, binding, args)

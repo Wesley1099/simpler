@@ -12,7 +12,7 @@
 import numpy as np
 from simpler.task_interface import DataType
 
-from .....common.deployment import EXPERT_UP, balanced_expert_placement
+from .....common.deployment import EXPERT_UP, expert_owners
 from .....common.role_frames import Frame, reserve
 
 FIELDS = (
@@ -42,14 +42,11 @@ ROLES = {rank: (slot, lane) for slot, members in enumerate(EXPERT_UP) for lane, 
 def _score_blocks(owners, sources):
     if not sources:
         return tuple(range(80))
-    available = set(range(len(owners)))
+    available = {owner: rank for rank, owner in enumerate(owners)}
     blocks = [None] * 80
     for score, source in enumerate(sources):
-        rank = owners.index(30 * source.child + source.core)
-        if rank in available:
-            blocks[score] = rank
-            available.remove(rank)
-    fallback = iter(sorted(available))
+        blocks[score] = available.pop(30 * source.child + source.core, None)
+    fallback = iter(sorted(available.values()))
     return tuple(rank if rank is not None else next(fallback) for rank in blocks)
 
 
@@ -110,7 +107,7 @@ def _sources(local, batch, device_ids, pending):
 
 
 def prepare(batch, inputs, device_ids, placement, pending):
-    owners = tuple(30 * c + k for c, k, _ in balanced_expert_placement(device_ids, placement=placement))
+    owners = expert_owners(device_ids, placement=placement)
     routes = inputs["options"]["slot_rows"]
     if len(routes) != 4 or sorted(map(tuple, routes[3])) != [(0, t) for t in range(8)]:
         raise ValueError("expected three routed slots and all eight shared tokens")

@@ -14,106 +14,65 @@ application comparison adapter; no device payload is calculated here.
 """
 
 from collections import Counter, defaultdict
-from functools import wraps
-from unittest.mock import patch
 
 import numpy as np
-from simpler.orchestrator import Orchestrator
 from simpler.task_interface import TensorArgType
 
-from ...common.deployment import EXPERT_UP, FA_GROUPS, LI_GROUPS
+from ...common.deployment import EXPERT_UP, LI_GROUPS
 from ...common.fixed_global_regions import native_span
 from ...common.host_binding import same_span, tensor_endpoint
+from ...common.topology import owner_site
 from ...operators.ffn import program as ffn_program
 from ...operators.gate import program as gate_program
-from ..ffn import audit as ffn_audit
-from ..gate import audit as gate_audit
-from ..hc_ffn import audit as hc_audit
-from ..mla_prolog import audit as mla_audit
-from ..wo_input import audit as input_audit
-from ..wo_projection import audit as projection_audit
 from .native_validation import read
 from .resource_audit import check_lifetimes
 
 
-def deploy_checked(deploy, worker, inputs, *, edge_placement=None, **kwargs):
-    """Check each actual root submission against all its bound stages."""
-    submit = Orchestrator.submit_next_level_group
-    calls = []
-
-    @wraps(submit)
-    def observe(orch, handle, args, config, *, workers, **options):
-        if config.output_prefix.endswith("-layer"):
-            assert list(workers) == list(range(4)) and len(args) == 4
-            calls.append((config.output_prefix, tuple(args)))
-        return submit(orch, handle, args, config, workers=workers, **options)
-
-    with patch.object(Orchestrator, "submit_next_level_group", observe):
-        binding = deploy(worker, inputs, **kwargs)
-    layers = list(binding.layers.values()) if hasattr(binding, "layers") else [binding]
-    assert len(calls) == len(layers)
-    for layer, (prefix, args) in zip(layers, calls, strict=True):
-        assert prefix == layer.capture_prefix + "-layer"
-        values = inputs[layer.layer_contract["dsv41_layer"]] if hasattr(binding, "layers") else inputs
-        layer.actual_roots = args
-        _audit_layer(layer, args, inputs=values, edge_placement=edge_placement)
-    return binding
-
-
-def _audit_paged(binding, roots):
-    """Compare all 80 real Q inputs and every window reader with its local MLA producer."""
-    from .scan_attention import _check_abi  # noqa: PLC0415
-
-    stages = binding.stages
-    front, fa = stages["front"], stages["attention"]
-    calls = fa["tasks"]
-    tag = TensorArgType
-    tags = [[tag.INOUT, tag.INPUT, tag.INPUT, tag.INPUT] * 20 + [tag.INPUT] for _ in range(4)]
-    _check_abi(binding, roots, "attention", calls, tags, [19] * 4)
-    for child, (task, root) in enumerate(zip(calls, roots, strict=True)):
-        assert root.tensor_count() == 121 and not root.scalar_count()
-        writable = child == 0 and "c1_compress" in binding.bindings.records
-        assert root.tensor(120) == task.tensor(80)
-        assert root.tag(120) == (tag.INOUT if writable else tag.INPUT)
-        assert [root.tag(i) for i in range(120)] == [tag.INOUT] * 30 + [tag.INPUT] * 90
-        assert task.scalar(0) == child and task.scalar(1) == 2
-        assert [task.scalar(i) for i in range(2, 6)] == list(binding.device_ids)
-        for local in range(20):
-            core = (task.scalar(6 + child * 3 + local // 12) >> (5 * (local % 12))) & 31
-            assert core == fa["cores"][child][local]
-            owner = child * 30 + core
-            group = FA_GROUPS[4 * child + local // 5]
-            assert owner in group
-            for n, name in enumerate(("query", "window"), 1):
-                if n == 2 and local % 5:
-                    continue
-                source = front.outputs[name][owner]
-                assert (source.child, source.core, source.device_id) == (child, core, binding.device_ids[child])
-                assert native_span(task.tensor(4 * local + n)) == (source.address.base, source.nbytes)
-    return fa
+def _check_stage_arguments(abi, root):
+    for name, (calls, _, _) in abi._plans.items():
+        (args,) = calls
+        (record,) = abi.records[name]
+        assert record["scalars"] == [args.scalar(i) for i in range(args.scalar_count())], name
+        assert len(record["tensors"]) == args.tensor_count(), name
+        for i, field in enumerate(record["tensors"]):
+            assert 0 <= field["window"] < root.tensor_count(), (name, i)
+            actual = root.tensor(field["window"])
+            expected = args.tensor(i)
+            if field.get("passthrough"):
+                assert actual == expected, (name, i)
+            else:
+                base, span = native_span(actual)
+                address, width = native_span(expected)
+                assert base + field["offset"] == address and address + width <= base + span, (name, i)
+                assert (field["dtype"], field["shapes"], field["strides"]) == (
+                    expected.dtype,
+                    list(expected.shapes),
+                    list(expected.strides),
+                ), (name, i)
+            assert field["tag"] == args.tag(i).value, (name, i)
+        if name in abi._nested:
+            _check_stage_arguments(abi._nested[name], args)
 
 
-def _audit_layer(binding, roots, *, inputs, edge_placement):
-    stages = binding.stages
-    front = stages["front"]
-    mla_audit.audit(front, roots, records=binding.bindings.records.get("front"))
-    mla_audit.verify_tables(front)
-    if "scan_attention" in stages:
-        from .scan_attention import audit  # noqa: PLC0415
-
-        attention = stages["attention"]
-        binding.scan_audit = audit(binding, roots, inputs, placement=edge_placement)
-    else:
-        attention = _audit_paged(binding, roots)
-    packed = stages["wo_input"]
-    for ep, operand in zip(attention.output_endpoints, packed["attention"], strict=True):
-        assert native_span(operand.tensor) == (ep.address.base, ep.nbytes)
-        assert (operand.child, operand.core, operand.device) == (ep.child, ep.core, ep.device_id)
-    records = binding.bindings.records
-    input_audit.audit(packed, roots, records["wo_input"])
-    projection_audit.check(binding.worker, stages["wo_projection"], roots, producer=packed, records=records["wo"])
-    for name, audit in (("hc_ffn", hc_audit), ("gate", gate_audit), ("ffn", ffn_audit)):
-        audit.audit(stages[name], roots, records[name])
+def audit_layer_arguments(binding, arguments):
+    """Verify the real L2 SRAM and GM descriptors used to reconstruct stage operands."""
+    abi = binding.bindings
+    (device,) = binding.device_ids
+    memory = binding.worker.device_memory()
+    cores = abi._core_ids
+    assert arguments.scalar_count() == 0
+    assert arguments.tensor_count() == len(cores) + bool(abi._homes)
+    for index, core in enumerate(cores):
+        window = memory.get_base_addr(deviceid=device, coreid=core)
+        actual = arguments.tensor(index)
+        assert actual.buffer.identity == window.identity
+        assert native_span(actual) == (window.base, window.nbytes)
+        assert arguments.tag(index) == TensorArgType.INOUT
+    if abi._homes:
+        assert arguments.tensor(len(cores)) == abi._homes[0]
+        expected = TensorArgType.INOUT if abi._writers else TensorArgType.INPUT
+        assert arguments.tag(len(cores)) == expected
+    _check_stage_arguments(abi, arguments)
 
 
 def verify_retained(specs):
@@ -129,9 +88,10 @@ def verify_retained(specs):
             sources = specs[blocks]
             assert list(receivers["owners"]) == list(range(120))
             assert list(sources["owners"]) == [g[0] for g in LI_GROUPS]
+            direct = len({ep.device_id for ep in receivers["endpoints"]}) == 1
             for rank, endpoint in zip(sources["owners"], sources["endpoints"], strict=True):
                 assert endpoint is receivers["endpoints"][rank] and endpoint.nbytes == 8196
-                assert (endpoint.child, endpoint.core) == divmod(rank, 30)
+                assert (endpoint.child, endpoint.core) == owner_site(rank, direct)
                 roots[pool, rank] = endpoint
     for name, spec in specs.items():
         if name.endswith("compressed_pool"):
@@ -213,6 +173,7 @@ def tail_fields(binding, expected):
     gate = gate_program.output_bindings(binding.worker, binding.stages["gate"], observe_dispatch=True)
     ffn = ffn_program.resident_outputs(binding.stages["ffn"])
     specs = {}
+    direct = binding.worker.level == 2
     for name, value in expected.items():
         dtype = value.dtype.str
         if name == "engram_y":
@@ -228,7 +189,9 @@ def tail_fields(binding, expected):
             routed = binding.stages["gate"]
             for score, ep in enumerate(endpoints):
                 rank = routed["scores"][score]
-                assert (ep.child, ep.core) == divmod(routed["owners"][rank], 30)
+                assert (ep.child, ep.core) == (
+                    (0, routed["owners"][rank]) if direct else divmod(routed["owners"][rank], 30)
+                )
                 selection = routed["plans"][rank].endpoint("selection")
                 assert same_span(ep, selection.slice(0 if name == "selected" else 24, 24))
         elif name.startswith("slot"):
@@ -432,7 +395,10 @@ def verify_indexer(binding):
     from .indexer_checks import check_qw_tables  # noqa: PLC0415
     from .native_validation import verify_scan_sources  # noqa: PLC0415
 
-    index, scan = binding.indexed.index, binding.indexed.scan
+    c2 = hasattr(binding, "scan_producer")
+    producer = binding.scan_producer if c2 else binding.indexed
+    index = producer.index
+    scan = binding.stages["retrieval"] if c2 else producer.scan
     q, weights = index.projection, index.delivery
     assert len(scan.arenas) == 120
     active = {key for key, frame in scan.frames.items() if frame.fragment.rows}
@@ -448,19 +414,29 @@ def verify_indexer(binding):
     for rank, (ep, site) in enumerate(zip(weights.inputs, weights.placement, strict=True)):
         assert (ep.child, ep.core) == site and ep.nbytes == 1024
         assert same_span(ep, binding.stages["front"].outputs["norm"][rank])
-    for rank in range(64):
-        child, local = rank % 4, rank // 4
-        front = binding.stages["front"]["qkv"]
-        core = front["query_cores"][child][local]
-        assert index.projection.frames[child, core].rank == rank
-        base = front["allocations"][child][core].base
-        task = index.arguments["idx_qb"][child]
-        assert native_span(task.tensor(3 * local + 1)) == (base, 10240)
-        assert native_span(task.tensor(3 * local + 2)) == (base + 10240, 320)
-    cache = binding.indexed.cache
+    front = binding.stages["front"]["qkv"]
+    # Qb's native argument segments follow QR rank order on the single Device.
+    projection_inputs = (
+        (task.tensor(i + 1), task.tensor(i + 2))
+        for task in index.arguments["idx_qb"]
+        for i in range(0, task.tensor_count(), 3)
+    )
+    for rank, (payload, scale) in zip(range(64), projection_inputs, strict=True):
+        shard, local = rank % 4, rank // 4
+        core = front["query_cores"][shard][local]
+        assert index.projection.frames[0, core].rank == rank
+        address = front["allocations"][shard][core]
+        for tensor, offset, size in ((payload, 0, 10240), (scale, 10240, 320)):
+            assert tensor.buffer.identity == address.identity
+            assert native_span(tensor) == (address.base + offset, size)
+    cache = producer.cache
     source = binding.resident_inputs.get("index_cache") if cache is None else cache.index_cache
     counts["split_sources"] = verify_scan_sources(binding.worker, scan, source)
-    if cache is not None:
+    if c2:
+        from ..layers.l2_c2_full.observations import _key_records  # noqa: PLC0415
+
+        counts["cache_targets"] = _key_records(binding)
+    elif cache is not None:
         key, compression = cache.key, cache.compressor
         assert key.rows == len(key.prefix) == len(compression.roots) == 8
         for rank, prefix in enumerate(key.prefix):
@@ -488,7 +464,7 @@ def verify_candidate_pool(binding):
         data = read(binding.worker, headers[root], "u1", (8196,))
         for stripe, owner in enumerate(group):
             ep = pool[owner]
-            child, core = divmod(owner, 30)
+            child, core = owner_site(owner, binding.worker.level == 2)
             assert ep is plan.outputs["cand_pool"][owner]
             assert (ep.child, ep.core, ep.device_id, ep.nbytes) == (child, core, binding.device_ids[child], 8196)
             assert plan.frames[t, stripe].site == (child, core)
@@ -516,8 +492,8 @@ def verify_c1_fetch(binding, layer, positions, pool, table):
             half, lane = divmod(stripe, 5)
             key = token, half, lane
             fields = fa["endpoints"][key]
-            child, core = divmod(owner, 30)
-            assert fa["cores"][child][10 * (token % 2) + stripe] == core
+            child, core = owner_site(owner, binding.worker.level == 2)
+            assert fa["cores"][token // 2][10 * (token % 2) + stripe] == core
             if positions is not None:
                 source = fields["selection"]
                 assert source.nbytes == 2052 and (source.child, source.core) == (child, core)

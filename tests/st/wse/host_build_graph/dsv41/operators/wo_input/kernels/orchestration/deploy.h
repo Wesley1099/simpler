@@ -18,39 +18,16 @@
 
 namespace dsv41::wo_input {
 #include "layout.h"
-inline constexpr unsigned Scalars = 8 + 4 * CoreListWords;
-inline void deploy(const ChipTaskArgs &args) {
-    if (args.scalar_count() != Scalars) throw std::invalid_argument("WO input ABI");
-    const auto child = args.scalar<unsigned>(0), collect = args.scalar<unsigned>(5);
-    const unsigned attention_count = args.scalar<unsigned>(6);
-    const uint64_t transfers = args.scalar<uint64_t>(7);
-    const unsigned remote_rotation = transfers & 0xffffu;
-    const bool local_packets = transfers & (1u << 16);
-    if (child >= 4 || collect >= 8 || args.scalar<unsigned>(1 + child) != rt_wse_device_id() || transfers >> 17 ||
-        (local_packets && (attention_count != 16 || remote_rotation)))
-        throw std::invalid_argument("invalid WO input Device, Group or transfer plan");
-    if (attention_count != 0 && attention_count != 1 && attention_count != 16)
-        throw std::invalid_argument("WO input attention requires local heads, a complete source or 16 roots");
-    if (args.tensor_count() != static_cast<int>(32 + attention_count)) throw std::invalid_argument("WO input ABI");
-    const CoreList local(args, 8 + child * CoreListWords);
-    std::vector<wse::GroupEndpoint> members;
-    for (unsigned device = 0; device < 4; ++device) {
-        if (local_packets && device != child) continue;
-        const CoreList row(args, 8 + device * CoreListWords);
-        for (unsigned block = 0; block < 16; ++block)
-            for (unsigned pe = 0; pe < 4; ++pe)
-                members.push_back({args.scalar<unsigned>(1 + device), row.core_at(block), pe});
-    }
-    orchestration::define_group(collect, members, true);
+template <class Physical>
+inline void append(
+    const ChipTaskArgs &args, unsigned child, unsigned collect, unsigned attention_count, unsigned remote_rotation,
+    unsigned first, Physical physical, CoreTaskArgs *blocks, std::array<Tensor, 18> *views, WseLaunchSpec &launch
+) {
     constexpr unsigned count = 16;
-    std::array<CoreTaskArgs, count> blocks;
-    std::array<std::array<Tensor, 18>, count> views;
-    WseLaunchSpec launch;
-    launch.thread_num = 4;
-    launch.group_ids = {collect};
     for (unsigned block = 0; block < count; ++block) {
         const unsigned rank = (block / 8) * 32 + child * 8 + block % 8;
-        auto &v = views[block];
+        const unsigned index = first + block;
+        auto &v = views[index];
         v[0] = args.tensor(block).ref();
         v[1] = args.tensor(16 + block).ref();
         for (unsigned source = 0; source < 8; ++source) {
@@ -75,17 +52,63 @@ inline void deploy(const ChipTaskArgs &args) {
         }
         for (auto &view : v)
             view.manual_dep = true;
-        blocks[block].add_inout(v[0]);
+        blocks[index].add_inout(v[0]);
         for (unsigned field = 1; field < v.size(); ++field)
-            blocks[block].add_input(v[field]);
-        blocks[block].add_scalar(collect);
-        blocks[block].add_scalar(((remote_rotation >> block) & 1) | (attention_count ? 2 : 0));
-        launch.placement.emplace_back(local.core_at(block));
-        launch.block_args.push_back(&blocks[block]);
+            blocks[index].add_input(v[field]);
+        blocks[index].add_scalar(collect);
+        blocks[index].add_scalar(((remote_rotation >> block) & 1) | (attention_count ? 2 : 0));
+        launch.placement.emplace_back(physical(block));
+        launch.block_args.push_back(&blocks[index]);
     }
-    CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(count);
-    invocation.launch_spec.set_require_sync_start(true);
-    orchestration::submit(26, invocation, launch);
+}
+
+inline orchestration::Tasks deploy_direct(
+    orchestration::Composition &graph, const std::array<const ChipTaskArgs *, 4> &panels,
+    const orchestration::Tasks &incoming = {}
+) {
+    const auto device = rt_wse_device_id();
+    const unsigned group = panels[0]->scalar<unsigned>(0);
+    constexpr unsigned LocalPackets = 1u << 16;
+    const bool local_packets = panels[0]->scalar<unsigned>(2) & LocalPackets;
+    std::array<std::vector<wse::GroupEndpoint>, 4> members;
+    std::vector<CoreTaskArgs> blocks(64);
+    std::vector<std::array<Tensor, 18>> views(64);
+    WseLaunchSpec launch;
+    launch.thread_num = 4;
+    if (group + (local_packets ? 3 : 0) >= WSE_GROUP_COUNT) throw std::invalid_argument("invalid WO packet Group IDs");
+    for (unsigned i = 0; i < (local_packets ? 4u : 1u); ++i)
+        launch.group_ids.push_back(group + i);
+    for (unsigned shard = 0; shard < panels.size(); ++shard) {
+        const auto &args = *panels[shard];
+        const unsigned attention = args.scalar<unsigned>(1), transfers = args.scalar<unsigned>(2);
+        const unsigned remote = transfers & 0xffff;
+        if ((args.scalar_count() != 3 && args.scalar_count() != 5) || group >= WSE_GROUP_COUNT ||
+            group != args.scalar<unsigned>(0) || transfers >> 17 || bool(transfers & LocalPackets) != local_packets ||
+            (local_packets && (attention != 16 || remote)) || (attention != 0 && attention != 1 && attention != 16) ||
+            args.tensor_count() != 32 + attention)
+            throw std::invalid_argument("invalid direct WO input arguments");
+        auto physical = [&](unsigned block) {
+            return physical_core_id(args, 3, block, 30 * shard + block);
+        };
+        const unsigned cohort = local_packets ? shard : 0;
+        for (unsigned block = 0; block < 16; ++block)
+            for (unsigned pe = 0; pe < 4; ++pe)
+                members[cohort].push_back({device, physical(block), pe});
+        wo_input::append(
+            args, shard, group + cohort, attention, remote, shard * 16, physical, blocks.data(), views.data(), launch
+        );
+    }
+    return graph.call(
+        *panels[0],
+        [&](const ChipTaskArgs &) {
+            for (unsigned i = 0; i < launch.group_ids.size(); ++i)
+                orchestration::define_group(launch.group_ids[i], members[i], true);
+            CoreTaskArgs invocation;
+            invocation.launch_spec.set_block_num(64);
+            invocation.launch_spec.set_require_sync_start(true);
+            orchestration::submit(26, invocation, launch);
+        },
+        incoming
+    );
 }
 }  // namespace dsv41::wo_input

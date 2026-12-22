@@ -18,7 +18,9 @@ from simpler.task_interface import ChipCallable, CoreCallable, TaskArgs, TensorA
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common.host_binding import encode_bf16, preparation
+from ...common.host_binding import encode_bf16, launch_registered, preparation
+from ...common.role_frames import root_arguments
+from ...common.topology import direct_device_ids, placement_override
 from .kernels.orchestration.deploy import DOWN_GROUPS, HIDDEN_OWNERS, LOCAL_TOKENS, WIDTH, bind_combine
 from .kernels.orchestration.deploy import prepare as bind
 
@@ -53,17 +55,17 @@ class Compiler(KernelCompiler):
 
 @dataclass
 class Program:
-    orchestration: bytes
     compute: object
 
-    @property
-    def children(self):
-        return [(244, self.compute)]
+    orchestration: bytes | None = None
 
-    def register(self, worker):
+    def register(self, worker, args=None):
+        signature = [D.INOUT] * 120 + [D.SCALAR] * 123
+        if args is not None:
+            signature = [D.INOUT] * 120 + [D.IN] * (args.tensor_count() - 120) + [D.SCALAR] * args.scalar_count()
         return worker.register(
             ChipCallable.build(
-                signature=[D.INOUT] * 30 + [D.SCALAR] * 128,
+                signature=signature,
                 func_name="aicpu_orchestration_entry",
                 config_name="aicpu_orchestration_config",
                 binary=self.orchestration,
@@ -71,8 +73,14 @@ class Program:
             )
         )
 
+    @property
+    def children(self):
+        return [(244, self.compute)]
 
-def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_bf16=True, compensated_projection=False):
+
+def build(
+    platform="wsesim", *, build_dir, pto_isa_root=None, recipes_bf16=True, compensated_projection=False, standalone=True
+):
     """Build the selected arithmetic mode and the shared FFN deployment."""
     compiler = Compiler(platform, recipes_bf16=recipes_bf16)
     root = Path(__file__).parent / "kernels"
@@ -93,12 +101,11 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_bf16=True,
             ),
         )
 
-    return Program(
-        compiler.compile_orchestration(
-            "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
-        ),
-        core("compensated" if compensated_projection else "standard", [D.INOUT] + [D.SCALAR] * 4),
-    )
+    program = Program(core("compensated" if compensated_projection else "standard", [D.INOUT] + [D.SCALAR] * 4))
+    if standalone:
+        source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
+        program.orchestration = compiler.compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
+    return program
 
 
 def encode_weights(inputs):
@@ -133,14 +140,17 @@ def encode_weights(inputs):
     return b"".join(parts)
 
 
-def prepare(worker, inputs, *, capacity=None, device_ids=(0, 1, 2, 3), placement=None, batch=None):
+def prepare(worker, inputs, *, capacity=None, device_ids=None, placement=None, batch=None):
+    device_ids = direct_device_ids(worker, device_ids)
+    placement = placement_override(placement)
     gate = inputs.get("gate")
     if gate is not None:
         capacity = gate["capacity"]
     elif capacity is None:
         capacity = inputs.get("capacity") or 8 * ((max(1, *(len(q) for q, _ in inputs["shards"])) + 7) // 8)
     with preparation(worker, batch, gate) as active:
-        return bind(active, inputs, encode_weights(inputs), capacity, device_ids, placement, batch is not None)
+        result = bind(active, inputs, encode_weights(inputs), capacity, device_ids, placement, batch is not None)
+        return result
 
 
 def arguments(binding, child, *, group_ids):
@@ -150,23 +160,24 @@ def arguments(binding, child, *, group_ids):
     for frame in binding["frames"][30 * child : 30 * child + 30]:
         args.add_tensor(frame, TensorArgType.INOUT)
     for value in (
-        child,
-        *binding["device_ids"],
         group_ids[0],
         binding["capacity"],
         int(binding["keep_down_shards"]),
-        *binding["words"],
+        *binding["words"][30 * child : 30 * (child + 1)],
     ):
         args.add_scalar(value)
     return args
 
 
-def launch(worker, program, binding, *, group_ids, config=None):
-    """Submit four concurrently admitted native FFN calls in one root invocation."""
-    from ...common.host_binding import launch_grouped  # noqa: PLC0415
+def direct_arguments(binding, *, group_ids):
+    first = arguments(binding, 0, group_ids=group_ids)
+    sources = tuple(view for row in binding["sources"] for view in row.values())
+    return root_arguments(binding, (first.scalar(i) for i in range(3)), sources)
 
-    calls = [arguments(binding, child, group_ids=group_ids) for child in range(4)]
-    return launch_grouped(worker, binding["batch"], lambda: program.register(worker), calls, config)
+
+def launch(worker, program, binding, *, group_ids, config=None):
+    args = direct_arguments(binding, group_ids=group_ids)
+    return launch_registered(worker, binding["batch"], lambda: program.register(worker, args), args, config)
 
 
 def _root_outputs(worker, binding):

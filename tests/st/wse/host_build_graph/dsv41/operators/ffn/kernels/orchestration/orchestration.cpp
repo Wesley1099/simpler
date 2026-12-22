@@ -9,10 +9,14 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "deploy.h"
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = dsv41::ffn::Tensors + dsv41::ffn::Scalars};
+#include "../../../../common/orchestration/role_arguments.h"
+
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
+    std::array<ChipTaskArgs, 4> panels;
+    dsv41::orchestration::unpack_role_arguments(root, panels);
     dsv41::orchestration::Composition graph;
-    graph.call(args, dsv41::ffn::deploy);
+    dsv41::ffn::deploy_direct(graph, {&panels[0], &panels[1], &panels[2], &panels[3]});
 }

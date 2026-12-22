@@ -15,34 +15,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, ChipCallable, CoreCallable
+from simpler.task_interface import CallConfig, CoreCallable
 from simpler.worker import RunHandle, RunReclamationUnconfirmed
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common import compressor_binding, host_binding
 from ...common import fixed_global_regions as storage
-from ...common.peer_binding import retain_operands
+from ...common.compressor_binding import Program
 from .kernels.orchestration import deploy
 
 __all__ = ["build", "children", "prepare", "Program"]
-
-
-@dataclass
-class Program:
-    core: object
-    orchestration: bytes
-
-    def register(self, worker):
-        return worker.register(
-            ChipCallable.build(
-                signature=[D.INOUT, D.IN] * deploy.BLOCKS + [D.SCALAR] * deploy.DIRECT_SCALARS,
-                func_name="aicpu_orchestration_entry",
-                config_name="aicpu_orchestration_config",
-                binary=self.orchestration,
-                children=[(61, self.core)],
-            )
-        )
 
 
 def children(platform="wsesim", *, build_dir, pto_isa_root=None):
@@ -64,11 +47,9 @@ def children(platform="wsesim", *, build_dir, pto_isa_root=None):
 
 
 def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
-    core = children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)[0][1]
     source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
-    return Program(
-        core, KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
-    )
+    cores = children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
+    return compressor_binding.build_program(platform, source, build_dir, cores)
 
 
 @dataclass
@@ -76,6 +57,7 @@ class Deployment(deploy.Binding):
     _output_run: tuple | None = field(init=False, default=None, repr=False)
     _confirmed: RunHandle | None = field(init=False, default=None, repr=False)
     _active: list = field(init=False, default_factory=list, repr=False)
+    _direct_batches: int | None = field(init=False, default=None, repr=False)
 
     def __post_init__(self):
         self.batch.callback(self._release)
@@ -130,7 +112,7 @@ class Deployment(deploy.Binding):
         if self._confirmed is completion:
             return
         try:
-            completion.wait(timeout=timeout)
+            self.batch.wait(completion, timeout=timeout)
         except BaseException as error:
             if completion.finalized or isinstance(error, RunReclamationUnconfirmed):
                 host_binding.rollback_batch(self.batch)
@@ -162,9 +144,8 @@ class Deployment(deploy.Binding):
         scratch = storage.stable_parts(self.writes, tuple(r for result in outputs.values() for r in result.regions))
         config = config or CallConfig()
 
-        def root(orch, _args, _config):
-            if self.indirect:
-                retain_operands(orch, self.indirect)
+        def begin():
+            issued = ()
             storage.begin_writes(self.worker, scratch)
             for result in outputs.values():
                 storage.begin_writes(self.worker, result.regions, update=(result, 0))
@@ -172,13 +153,19 @@ class Deployment(deploy.Binding):
             if image is not None:
                 issued = storage.begin_writes(self.worker, self.pool_updates, permit=permit, update=(image, revision))
                 self._active.append((image, revision))
-            orch.submit_next_level_group(entry, list(self.arguments), config, workers=list(range(4)))
-            if image is not None:
-                storage.written(permit, issued)
+            return issued
 
         self._output_run = None
         try:
-            run = self.batch.launch(root)
+            issued = ()
+
+            def before_submit():
+                nonlocal issued
+                issued = begin()
+
+            run = compressor_binding.launch_direct(self, entry, config, before_submit, kernel=61)
+            if image is not None:
+                storage.written(permit, issued)
         except BaseException:
             host_binding.rollback_batch(self.batch)
             raise
@@ -230,7 +217,7 @@ def prepare(
     worker,
     inputs,
     *,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
     placement=None,
     members=None,
     arena_offset=16 * 1024**2,
@@ -244,7 +231,7 @@ def prepare(
             if not isinstance(publication.completion, RunHandle):
                 raise ValueError("C2 standalone preparation requires completed resident producers")
             if all(producer is not publication.producer for producer in upstream):
-                publication.completion.wait()
+                publication.producer["batch"].wait(publication.completion)
                 upstream.append(publication.producer)
     with host_binding.preparation(worker, None, *upstream) as batch:
         cache = inputs.get("main_cache")
@@ -268,4 +255,5 @@ def prepare(
                 permit.expect(binding.pool_updates)
             storage.preflight(worker, binding.pool_updates, permit=permit, update=(generation, revision))
         binding.metadata.update(permit=permit, generation=generation, revision=revision)
+        compressor_binding.select_standalone_abi(binding)
         return binding

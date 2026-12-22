@@ -19,9 +19,9 @@ from simpler.task_interface import ChipCallable, CoreCallable, Tensor
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common.deployment import CORE_LIST_WORDS
-from ...common.host_binding import encode_bf16, preparation
+from ...common.host_binding import encode_bf16, join_panels, preparation
 from ...common.rotation import bf16_rotation
+from ...common.topology import direct_device_ids, placement_override
 from .kernels.orchestration import deploy as deployment
 from .kernels.orchestration.deploy import arguments
 
@@ -88,12 +88,15 @@ def prepare(
     inputs,
     *,
     batch=None,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
+    core_ids=None,
     query_cores=None,
     kv_cores=None,
     group_id=5,
     compensated=False,
 ):
+    device_ids = direct_device_ids(worker, device_ids)
+    core_ids = placement_override(core_ids)
     if "options" in inputs:
         q, kv, rotation = capture_projection_inputs(inputs["options"])
         inputs = dict(inputs, **q, **kv, rotation=rotation)
@@ -102,7 +105,7 @@ def prepare(
     if missing:
         raise ValueError(f"missing QKV input fields: {sorted(missing)}")
     with preparation(worker, batch) as active:
-        return deployment.prepare(
+        binding = deployment.prepare(
             active,
             encoded,
             device_ids=device_ids,
@@ -110,11 +113,9 @@ def prepare(
             kv_cores=kv_cores,
             group_id=group_id,
             compensated=compensated,
+            core_ids=core_ids,
         )
-
-
-def signature():
-    return [D.INOUT] * 26 + [D.IN] * 10 + [D.SCALAR] * (7 + 8 * CORE_LIST_WORDS)
+        return binding
 
 
 def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
@@ -147,49 +148,32 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     return result
 
 
-def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
-    compiled_children = children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
+def build(platform="wsesim", *, build_dir, pto_isa_root=None):
     source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
+    Path(build_dir).mkdir(parents=True, exist_ok=True)
     binary = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
     return ChipCallable.build(
-        signature=signature(),
+        signature=([D.INOUT] * 26 + [D.IN] * 10) * 4 + [D.SCALAR] * 24,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=binary,
-        children=compiled_children,
+        children=children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root),
     )
-
-
-def invoke(orch, handle, binding, config, *, dependencies=()):
-    """Dispatch prepared native operands inside the caller's Host graph."""
-    calls = []
-    for child in range(4):
-        args = arguments(binding, child)
-        for dependency in dependencies:
-            args.add_dep(dependency)
-        calls.append(args)
-    return orch.submit_next_level_group(handle, calls, config, workers=list(range(4)))
 
 
 def launch(worker, handle, binding, config):
     if worker is not binding["batch"].worker:
         raise ValueError("SRAM binding belongs to another Worker")
-    return binding["batch"].launch(lambda orch, _args, _config: invoke(orch, handle, binding, config))
-
-
-def register(worker, platform="wsesim", **kwargs):
-    return worker.register(build(platform, **kwargs))
+    args = join_panels(arguments(binding, i, explicit_placement=True) for i in range(4))
+    return binding["batch"].launch(handle, args, config)
 
 
 __all__ = [
-    "invoke",
     "encode_inputs",
     "prepare",
     "arguments",
-    "signature",
     "children",
-    "build",
     "launch",
-    "register",
+    "build",
     "capture_projection_inputs",
 ]

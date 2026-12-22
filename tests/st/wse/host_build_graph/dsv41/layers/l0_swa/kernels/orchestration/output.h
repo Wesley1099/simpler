@@ -9,27 +9,29 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-
+#include "layer_features.h"
 #include "output_chain.h"
 #include "bindings.h"
-#include "layer_features.h"
 
 namespace dsv41::l0_swa {
-inline orchestration::Tasks deploy_output_ffn(
-    orchestration::Composition &graph, const ChipTaskArgs &args, const orchestration::Tasks &attention = {}
+using orchestration::Panels;
+
+inline orchestration::Tasks deploy_output_ffn_direct(
+    orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &attended
 ) {
-    auto input = l0_bindings::wo_input(args);
-    auto wo = l0_bindings::wo(args);
-    auto hc = l0_bindings::hc_ffn(args);
-    auto gate = l0_bindings::gate(args);
-    auto ffn = l0_bindings::ffn(args);
-    const auto done =
-        deploy_output_ffn(graph, {input->value, wo->value, hc->value, gate->value, ffn->value}, attention);
+    namespace b = l0_bindings;
+    const Panels wo_input_args{{b::wo_input0(root), b::wo_input1(root), b::wo_input2(root), b::wo_input3(root)}};
+    const Panels wo{{b::wo0(root), b::wo1(root), b::wo2(root), b::wo3(root)}};
+    const Panels hc{{b::hc_ffn0(root), b::hc_ffn1(root), b::hc_ffn2(root), b::hc_ffn3(root)}};
+    const Panels gate_args{{b::gate0(root), b::gate1(root), b::gate2(root), b::gate3(root)}};
+    const Panels ffn_args{{b::ffn0(root), b::ffn1(root), b::ffn2(root), b::ffn3(root)}};
+    const auto experts = deploy_output_chain(graph, wo_input_args, wo, hc, gate_args, ffn_args, attended);
 #if DSV41_COMBINE
-    auto combine = l0_bindings::combine(args);
-    return graph.call(combine->value, ffn::deploy_combine, done);
+    const Panels combine{{b::combine0(root), b::combine1(root), b::combine2(root), b::combine3(root)}};
+    return ffn::deploy_combine_direct(graph, combine.args(), experts);
 #else
-    return done;
+    return experts;
 #endif
 }
+
 }  // namespace dsv41::l0_swa

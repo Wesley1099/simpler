@@ -11,8 +11,9 @@
 
 from simpler.task_interface import DataType
 
-from .....common.deployment import FrameInputs, allocate_frames, core_lists, require_die
+from .....common.deployment import FrameInputs, allocate_frames
 from .....common.peer_binding import prepare_sram_peers
+from .....common.topology import physical_core_id
 from . import layout as L
 
 
@@ -75,9 +76,9 @@ def _assign(slots, pairs):
 
 def prepare(batch, weights, activations, *, device_ids, placement=None, sources=None):
     worker = batch.worker
-    rows = core_lists(placement, 20)
-    slots = tuple((child, rows[child][block]) for block in range(20) for child in range(4))
-    memories = require_die(worker, device_ids)
+    rows = tuple(tuple(physical_core_id(30 * shard + block, placement) for block in range(20)) for shard in range(4))
+    memories = (worker.device_memory(),)
+    slots = tuple(((0), rows[child][block]) for block in range(20) for child in range(4))
     for memory, device in zip(memories, device_ids, strict=True):
         if memory.get_base_addr(coreid=0).identity != memory.get_base_addr(coreid=0, deviceid=device).identity:
             raise ValueError("WO deployment requires Worker Device order")
@@ -96,11 +97,11 @@ def prepare(batch, weights, activations, *, device_ids, placement=None, sources=
         length + L.TABLE_BYTES + (payload if projection is not None else 0)
         for projection, length in zip(projections, writable, strict=True)
     ]
-    windows, cleanup = allocate_frames(batch, memories, rows, tuple(tuple(sizes[c::4]) for c in range(4)))
+    windows, cleanup = allocate_frames(batch, memories, (tuple(core for _, core in slots),), (sizes,))
     initial = FrameInputs(batch)
     partials, tables, operands, arenas, outputs = [None] * 64, [], [], [], []
     for rank, (child, core) in enumerate(slots):
-        address = windows[child][rank // 4]
+        address = windows[child][(rank)]
 
         def field(offset, shape, dtype=DataType.UINT8, *, base=address, c=child, k=core):
             start = base + offset

@@ -14,6 +14,7 @@ import struct
 from simpler.task_interface import TaskArgs, TensorArgType
 
 from .....common.deployment import pack_core_list
+from .....common.host_binding import physical_core_words
 
 PROJECTION = struct.Struct("<16I")
 POST = struct.Struct("<9If24x")
@@ -54,6 +55,25 @@ def arguments(stages, kernel):
             tasks.append(task)
         prepared.append(tuple(tasks))
     return tuple(prepared)
+
+
+def direct_arguments(stages, kernel):
+    """Keep descriptor segments below the ABI limit of each ChipTaskArgs."""
+    groups = []
+    for stage, blocks in enumerate(stages, 1):
+        parts = []
+        for row in blocks:
+            args = TaskArgs()
+            for _, output, first, second in row:
+                args.add_tensor(output, TensorArgType.INOUT)
+                args.add_tensor(first, TensorArgType.INPUT)
+                args.add_tensor(second, TensorArgType.INPUT)
+            if row:
+                for word in (len(row), stage, kernel, *physical_core_words(core for core, *_ in row)):
+                    args.add_scalar(word)
+            parts.append(args)
+        groups.append(tuple(parts))
+    return tuple(groups)
 
 
 class Frame:

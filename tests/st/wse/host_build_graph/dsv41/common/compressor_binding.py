@@ -9,15 +9,24 @@
 
 """Ordered K64 projection sites, producer bindings and disjoint per-role allocations."""
 
+from dataclasses import dataclass
+from pathlib import Path
+
 import numpy as np
-from simpler.task_interface import DataType
+from simpler.callable_identity import CallableHandle, build_chip_callable_descriptor, compute_callable_hashid
+from simpler.task_interface import ArgDirection as D
+from simpler.task_interface import ChipCallable, DataType, TaskArgs, TensorArgType
 from simpler.wse import SramOperand
+
+from simpler_setup.kernel_compiler import KernelCompiler
 
 from ..operators.hc_qa.kernels.orchestration.norm import NormPublication
 from . import fixed_global_regions as storage
 from . import host_binding
 from .deployment import allocate_frames, place_blocks
+from .orchestration.native_arguments import NativeBindings
 from .tensor_transfer import Endpoint
+from .topology import CORES, direct_device_ids, physical_core_id, placement_override
 
 
 def activation(source, worker, batch):
@@ -44,9 +53,19 @@ def activation(source, worker, batch):
     return ()
 
 
-def positions(members, rows):
+def deployment_sites(worker, device_ids, placement, members):
+    devices = direct_device_ids(worker, device_ids)
+    placement = placement_override(placement)
+    sites, panels = positions(members, placement, direct=True)
+    return devices, (worker.device_memory(),), sites, panels, placement
+
+
+def positions(members, rows, *, direct=False):
     if len(members) != 80 or len(set(members)) != 80 or any(type(i) is not int or not 0 <= i < 120 for i in members):
         raise ValueError("requires eighty distinct source logical owners")
+    if direct:
+        sites = tuple((0, physical_core_id(30 * (owner % 4) + owner // 4, rows)) for owner in members)
+        return sites, tuple(tuple(range(i, i + 20)) for i in range(0, 80, 20))
     sites = place_blocks(((owner % 4, owner // 4) for owner in members), rows)
     ranks = tuple(tuple(i for i, (c, _) in enumerate(sites) if c == child) for child in range(4))
     if any(len(row) != 20 for row in ranks):
@@ -60,6 +79,7 @@ def frames(worker, memories, devices, sites, ranks, sizes, batch, offset, activa
         declared = memory.get_base_addr(coreid=0, deviceid=device)
         if local.identity != declared.identity or local.base != declared.base:
             raise ValueError("compressor physical Device differs from its Worker child")
+    ranks = (tuple(range(len(sites))),)
     rows = tuple(tuple(sites[r][1] for r in row) for row in ranks)
     if batch is not None:
         requests = tuple(tuple(sizes[r] for r in row) for row in ranks)
@@ -109,3 +129,142 @@ def prefixes(batch, targets, devices, rows, batches):
     if len(set(sites[:8])) != 8 or any(site != sites[i % 8] for i, site in enumerate(sites)):
         raise ValueError("K prefixes must have eight distinct, stable physical owners")
     return tuple(sites[:8])
+
+
+def _view(batch, endpoint):
+    return batch.view(endpoint.tensor(), address=endpoint.address, child=endpoint.child, core=endpoint.core)
+
+
+def direct_bindings(binding, placement, targets):
+    operands = [_view(binding.batch, frame) for frame in binding.frames]
+    sources = tuple(_view(binding.batch, endpoint) for parts in binding.source_bindings for endpoint, _ in parts)
+    writers = tuple(
+        dict.fromkeys(
+            (*(physical_core_id(owner, placement) for owner in range(CORES)), *(target.core for target in targets))
+        )
+    )
+    abi = NativeBindings(
+        binding.worker,
+        binding.device_ids,
+        core_ids=writers,
+        reader_core_ids=sorted({source.core for source in sources} - set(writers)),
+    )
+    abi.bind_operands(binding.batch, (*operands, *sources, *targets))
+    return abi
+
+
+def direct_arguments(binding, frames, operands, targets, group, value, batches, prefixes, writers):
+    """Keep the four argument panels in projection-rank order."""
+    result = []
+    for ranks in binding.ranks:
+        args = TaskArgs()
+        for rank in ranks:
+            args.add_tensor(frames[rank], TensorArgType.INOUT)
+            for n in range(batches):
+                args.add_tensor(operands[n, rank], TensorArgType.INPUT)
+        prefix_mask = pool_mask = 0
+        for block, rank in enumerate(ranks):
+            if rank in prefixes:
+                prefix_mask |= 1 << block
+                args.add_tensor(targets[prefixes[rank]].tensor, TensorArgType.INOUT)
+            if rank in writers:
+                pool_mask |= 1 << block
+        cores = tuple(binding.placement[rank][1] for rank in ranks)
+        default = tuple(physical_core_id(30 * (rank % 4) + rank // 4) for rank in ranks)
+        words = () if cores == default else host_binding.physical_core_words(cores)
+        for word in (group, value, batches, ranks[0], prefix_mask, pool_mask, *words):
+            args.add_scalar(word)
+        result.append(args)
+    return tuple(result)
+
+
+def seal_direct(abi, binding):
+    for panel, arguments in enumerate(binding.arguments):
+        abi.add(f"panel{panel}", (arguments,))
+    pool = TaskArgs()
+    if binding.cache is not None:
+        homes = binding.cache["pool"]["home_tensors"]
+        abi.bind_home(binding.batch, homes, writer_children=(0,))
+        pool.add_tensor(homes[0], TensorArgType.INOUT)
+    abi.add("pool", (pool,))
+    binding.metadata["abi"] = abi
+    binding.metadata["root_args"] = abi.seal(binding.batch, reader_children=() if binding.cache is not None else None)
+
+
+_direct_callables = {}
+
+
+@dataclass(frozen=True)
+class Program:
+    orchestration: bytes
+    children: tuple
+    platform: str
+    source: Path
+    build_dir: Path | None
+
+    def chip(self, batches):
+        if batches not in (1, 2):
+            raise ValueError("expected one or two compressor batches")
+        chip = ChipCallable.build(
+            signature=[D.INOUT, *([D.IN] * batches)] * 80 + [D.SCALAR] * 13,
+            func_name="aicpu_orchestration_entry",
+            config_name="aicpu_orchestration_config",
+            binary=self.orchestration,
+            children=self.children,
+        )
+        descriptor = build_chip_callable_descriptor(target=chip, platform=self.platform, runtime="host_build_graph")
+        (child,) = self.children
+        _direct_callables[compute_callable_hashid(descriptor)] = (child[0], batches)
+        return chip
+
+    def register(self, worker, *, batches=1):
+        return worker.register(self.chip(batches))
+
+    def register_device(self, binding, *, build_dir=None):
+        abi, args = binding.metadata["abi"], binding.metadata["root_args"]
+        if binding._direct_batches is not None:
+            return self.register(binding.worker, batches=binding._direct_batches)
+        abi.require_live(binding.batch, args)
+        directory = build_dir or self.build_dir
+        if directory is None:
+            raise ValueError("compressed resident operands require a binding build directory")
+        chip = abi.compile_callable(self.platform, self.source, directory, self.children)
+        return binding.worker.register(chip)
+
+
+def build_program(platform, source, build_dir, children):
+    binary = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
+    return Program(binary, tuple(children), platform, source, build_dir)
+
+
+def _pack_direct(binding):
+    """Build the submitted ABI from the panels checked by require_live."""
+    args = TaskArgs()
+    for panel in binding.arguments:
+        for index in range(panel.tensor_count()):
+            args.add_tensor(panel.tensor(index), panel.tag(index))
+    for field in range(3):
+        args.add_scalar(binding.arguments[0].scalar(field))
+    cores = (binding.placement[rank][1] for panel in binding.ranks for rank in panel)
+    for word in host_binding.physical_core_words(cores):
+        args.add_scalar(word)
+    return args
+
+
+def select_standalone_abi(binding):
+    if binding.cache is None and not any(binding.source_bindings):
+        binding._direct_batches = binding.arguments[0].scalar(2)
+
+
+def launch_direct(binding, entry, config, before_submit, *, kernel):
+    abi, args = binding.metadata["abi"], binding.metadata["root_args"]
+    abi.require_live(binding.batch, args)
+    if (batches := binding._direct_batches) is not None:
+        if not isinstance(entry, CallableHandle) or _direct_callables.get(entry.hashid) != (kernel, batches):
+            raise ValueError("Chip callable does not match the standalone compressor and batch count")
+        binding.worker._resolve_handle(entry, expected_namespace="LOCAL_CHIP")
+        root = _pack_direct(binding)
+    else:
+        abi.require_callable(entry)
+        root = args[0]
+    return binding.batch.launch(entry, root, config, before_submit=before_submit)

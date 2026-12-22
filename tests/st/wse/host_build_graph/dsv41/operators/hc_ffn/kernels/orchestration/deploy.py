@@ -11,9 +11,10 @@
 
 from simpler.task_interface import DataType as DT
 
-from .....common.deployment import FrameInputs, allocate_frames, place_blocks, require_die
+from .....common.deployment import FrameInputs, allocate_frames
 from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
+from .....common.topology import physical_core_id
 from . import layout as L
 
 FIELDS = (
@@ -88,12 +89,12 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
     owners = tuple(range(80)) if owners is None else tuple(owners)
     if len(owners) != 80 or len(set(owners)) != 80 or any(type(o) is not int or o not in range(120) for o in owners):
         raise ValueError("HC FFN requires 80 distinct owners within the 120-Core die")
-    slots = place_blocks(((owner % 4, owner // 4) for owner in owners), placement)
-    ranks = tuple(tuple(r for r, (owner, _) in enumerate(slots) if owner == child) for child in range(4))
+    slots = tuple((0, physical_core_id(30 * (owner % 4) + owner // 4, placement)) for owner in owners)
+    ranks = tuple(tuple(range(first, first + 20)) for first in range(0, 80, 20))
+    memories = (batch.worker.device_memory(),)
     rows = tuple(tuple(slots[r][1] for r in local) for local in ranks)
     if any(len(row) != 20 for row in rows):
-        raise ValueError("HC FFN requires 20 owners on each Device")
-    memories = require_die(batch.worker, device_ids)
+        raise ValueError("HC FFN requires twenty owners per segment")
     resident = _sources(batch, inputs, device_ids, pending)
     masks, sizes = [], []
     for rank, slot in enumerate(slots):
@@ -110,10 +111,9 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
             size += count
         masks.append(mask)
         sizes.append(size)
-    windows, cleanup = allocate_frames(batch, memories, rows, tuple(tuple(sizes[r] for r in local) for local in ranks))
+    windows, cleanup = allocate_frames(batch, memories, (tuple(core for _, core in slots),), (sizes,))
+    addresses = windows[0]
     initial = FrameInputs(batch)
-    by_child = tuple(map(iter, windows))
-    addresses = tuple(next(by_child[child]) for child, _ in slots)
     plans = [
         _initialize(initial, address, slot, device_ids[slot[0]], rank, inputs, resident, masks[rank])
         for rank, (address, slot) in enumerate(zip(addresses, slots, strict=True))

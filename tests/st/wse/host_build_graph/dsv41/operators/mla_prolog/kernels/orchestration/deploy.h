@@ -16,72 +16,75 @@
 #include "../../../window_qkv/kernels/orchestration/deploy.h"
 #include "../../../window_cache/kernels/orchestration/deploy.h"
 namespace dsv41::mla_prolog {
-inline void delivery(const ChipTaskArgs &args, unsigned kernel) {
-    const bool qr = kernel == 226;
-    const unsigned receivers = qr ? 16 : kernel == 229 ? 10 : 20;
-    const unsigned rows = qr ? 4 : kernel == 229 ? 2 : 0;
-    if (args.tensor_count() != static_cast<int>(2 * receivers) ||
-        args.scalar_count() != static_cast<int>(6 + CoreListWords * rows))
-        throw std::invalid_argument("invalid MLA delivery arguments");
-    const unsigned child = args.scalar<unsigned>(0), group = args.scalar<unsigned>(1), count = qr ? 20 : 30;
-    if (child >= 4 || group >= 8 || args.scalar<unsigned>(2 + child) != rt_wse_device_id())
-        throw std::invalid_argument("invalid MLA delivery Device or Group");
+
+using DirectParts = std::array<const ChipTaskArgs *, 4>;
+
+inline orchestration::Tasks direct_delivery(
+    orchestration::Composition &graph, const DirectParts &parts, unsigned kernel, const orchestration::Tasks &incoming
+) {
+    const bool qr = kernel == 226, hidden = kernel == 229;
+    const unsigned receivers = qr ? 16 : hidden ? 10 : 20, count = qr ? 20 : 30;
+    const auto device = rt_wse_device_id();
+    const auto group = parts[0]->scalar<unsigned>(0);
+    if (group >= WSE_GROUP_COUNT) throw std::invalid_argument("invalid direct MLA delivery Group");
     std::vector<wse::GroupEndpoint> members;
-    for (unsigned owner = 0; owner < (qr ? 80u : 120u); ++owner) {
-        const unsigned device = owner % 4;
-        const unsigned core = qr ? CoreList(args, 6 + CoreListWords * device).core_at(owner / 4) : owner / 4;
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({args.scalar<unsigned>(2 + device), core, pe});
-    }
-    orchestration::define_group(group, members, true);
-    std::array<CoreTaskArgs, 30> blocks;
+    std::vector<CoreTaskArgs> blocks(4 * count);
+    std::vector<std::array<Tensor, 2>> views(4 * count);
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {group};
-    std::array<std::array<Tensor, 2>, 30> views;
-    for (unsigned core = 0; core < count; ++core) {
-        const unsigned owner = kernel == 216 ? 30 * child + core : 4 * core + child;
-        const unsigned physical = kernel == 216 ? core :
-                                  core < 20     ? CoreList(args, qr ? 6 + CoreListWords * child : 6).core_at(core) :
-                                                  CoreList(args, 6 + CoreListWords).core_at(core - 20);
-        // Barrier-only participants never dereference their invocation's fixed Tensor slots.
-        const unsigned index = kernel == 216 ? 2 * (core / 3) + (core % 3 == 1) : core % receivers;
-        auto &v = views[core];
-        v[0] = args.tensor(index).ref();
-        v[1] = args.tensor(receivers + index).ref();
-        v[0].manual_dep = v[1].manual_dep = true;
-        blocks[core].add_inout(v[0]);
-        blocks[core].add_input(v[1]);
-        blocks[core].add_scalar(owner, group);
-        launch.placement.emplace_back(physical);
-        launch.block_args.push_back(&blocks[core]);
+    for (unsigned shard = 0; shard < parts.size(); ++shard) {
+        const auto &args = *parts[shard];
+        if (args.tensor_count() != 2 * receivers || args.scalar<unsigned>(0) != group ||
+            (args.scalar_count() != 1 && args.scalar_count() != 1 + (count + 7) / 8))
+            throw std::invalid_argument("invalid direct MLA delivery arguments");
+        for (unsigned local = 0; local < count; ++local) {
+            const unsigned owner = qr || hidden ? 4 * local + shard : 30 * shard + local;
+            const unsigned index = qr || hidden ? local % receivers : 2 * (local / 3) + (local % 3 == 1);
+            const auto core = physical_core_id(args, 1, local, 30 * shard + local);
+            for (unsigned pe = 0; pe < 4; ++pe)
+                members.push_back({device, core, pe});
+            const unsigned block_id = shard * count + local;
+            auto &v = views[block_id];
+            v[0] = args.tensor(index).ref();
+            v[1] = args.tensor(receivers + index).ref();
+            v[0].manual_dep = v[1].manual_dep = true;
+            auto &block = blocks[block_id];
+            block.add_inout(v[0]);
+            block.add_input(v[1]);
+            block.add_scalar(owner, group);
+            launch.placement.emplace_back(core);
+            launch.block_args.push_back(&block);
+        }
     }
-    CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(count);
-    invocation.launch_spec.set_require_sync_start(true);
-    orchestration::submit(kernel, invocation, launch);
+    return graph.call(
+        *parts[0],
+        [&](const ChipTaskArgs &) {
+            orchestration::define_group(group, members, true);
+            CoreTaskArgs args;
+            args.launch_spec.set_block_num(blocks.size());
+            args.launch_spec.set_require_sync_start(true);
+            orchestration::submit(kernel, args, launch);
+        },
+        incoming
+    );
 }
-inline void deploy_hidden(const ChipTaskArgs &args) { delivery(args, 229); }
-inline void deploy_qr(const ChipTaskArgs &args) { delivery(args, 226); }
-inline void deploy_query(const ChipTaskArgs &args) { delivery(args, 216); }
-}  // namespace dsv41::mla_prolog
 
-namespace dsv41::mla_prolog {
-struct Arguments {
-    const ChipTaskArgs &hc, &qa, &qkv, &cache, &hidden, &qr, &query;
-};
-inline orchestration::Tasks
-deploy(orchestration::Composition &graph, const Arguments &args, const orchestration::Tasks &dependencies = {}) {
-    const auto norm = graph.call(args.hc, hc_qa::deploy_norm, dependencies);
-    const auto delivered = graph.call(args.hidden, deploy_hidden, norm);
-    const auto front = graph.call(args.hc, hc_qa::deploy_projection, delivered);
-    const auto qa_tasks = graph.call(args.qa, qa_norm::deploy, front);
-    const auto kv = graph.call(args.qkv, window_qkv::deploy_kv, delivered);
-    const auto cache_prepared = graph.call(args.cache, window_cache::deploy_prepare, kv);
-    const auto qr_tasks = graph.call(args.qr, deploy_qr, qa_tasks);
-    const auto q = graph.call(args.qkv, window_qkv::deploy_query, qr_tasks);
-    const auto query_tasks = graph.call(args.query, deploy_query, q);
-    const auto window = graph.call(args.cache, window_cache::deploy_replicas, cache_prepared);
-    return orchestration::joined(query_tasks, window);
+inline orchestration::Tasks deploy_direct(
+    orchestration::Composition &graph, const DirectParts &hc, const ChipTaskArgs &qa, const DirectParts &qkv,
+    const DirectParts &cache, const DirectParts &hidden, const DirectParts &qr, const DirectParts &query,
+    const orchestration::Tasks &incoming = {}
+) {
+    const auto norm = hc_qa::direct_phase(graph, hc, true, incoming);
+    const auto delivered = direct_delivery(graph, hidden, 229, norm);
+    const auto front = hc_qa::direct_phase(graph, hc, false, delivered);
+    const auto normalized = graph.call(qa, qa_norm::deploy_direct, front);
+    const auto kv = window_qkv::direct_phase(graph, qkv, false, delivered);
+    const auto cached = window_cache::direct_phase(graph, cache, false, kv);
+    const auto qr_ready = direct_delivery(graph, qr, 226, normalized);
+    const auto q = window_qkv::direct_phase(graph, qkv, true, qr_ready);
+    const auto query_ready = direct_delivery(graph, query, 216, q);
+    const auto window_ready = window_cache::direct_phase(graph, cache, true, cached);
+    return orchestration::joined(query_ready, window_ready);
 }
 }  // namespace dsv41::mla_prolog
