@@ -17,9 +17,9 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ro
 }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
-    auto p0 = native_bindings::panel0(root), p1 = native_bindings::panel1(root), p2 = native_bindings::panel2(root),
-         p3 = native_bindings::panel3(root);
+    auto p0 = native_bindings::segment0(root), p1 = native_bindings::segment1(root), p2 = native_bindings::segment2(root),
+         p3 = native_bindings::segment3(root);
     const std::array<const ChipTaskArgs *, 4> panels = {&p0->value, &p1->value, &p2->value, &p3->value};
     dsv41::orchestration::Composition graph;
-    dsv41::wo_projection::deploy_direct(graph, panels);
+    dsv41::wo_projection::deploy(graph, panels);
 }

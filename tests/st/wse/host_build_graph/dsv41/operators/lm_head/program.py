@@ -15,14 +15,14 @@ from pathlib import Path
 
 import numpy as np
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CoreCallable
+from simpler.task_interface import ChipCallable, CoreCallable, DataType, TaskArgs, TensorArgType
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common import fixed_global_regions as storage
 from ...common.host_binding import encode_bf16, preparation
-from ...common.orchestration.native_arguments import NativeBindings
-from ...common.topology import CORES, direct_device_ids, physical_core_id, placement_override
+from ...common.host_binding import physical_core_words
+from ...common.topology import CORES, single_device_ids, physical_core_id, placement_override
 from .kernels.orchestration import deploy
 
 
@@ -42,7 +42,15 @@ class Program:
     children: tuple
 
     def register_device(self, binding, build_dir=None):
-        chip = binding.abi.compile_callable(self.platform, self.source, build_dir or self.build_dir, self.children)
+        chip = ChipCallable.build(
+            signature=[D.INOUT, D.IN] * CORES + [D.SCALAR] * 15,
+            func_name="aicpu_orchestration_entry",
+            config_name="aicpu_orchestration_config",
+            binary=KernelCompiler(self.platform).compile_orchestration(
+                "host_build_graph", str(self.source), build_dir=str(build_dir or self.build_dir)
+            ),
+            children=self.children,
+        )
         return binding.batch.worker.register(chip)
 
 
@@ -54,8 +62,8 @@ class Binding:
     placement: tuple
     images: tuple
     original: tuple
-    abi: NativeBindings | None = None
-    root_args: tuple | None = None
+    root_args: TaskArgs | None = None
+    original_root: tuple = ()
     widths = deploy.WIDTHS
 
     def launch(self, handles, config):
@@ -65,13 +73,14 @@ class Binding:
         if tuple(storage.arguments(args) for args in self.arguments) != self.original:
             raise ValueError("LM operands changed after preparation")
 
-        self.abi.require_live(self.batch, self.root_args)
-        self.abi.require_callable(handles)
-        return self.batch.launch(handles, self.root_args[0], config)
+        if storage.arguments(self.root_args) != self.original_root:
+            raise ValueError("LM root arguments changed after preparation")
+        self.batch.worker._resolve_handle(handles, expected_namespace="LOCAL_CHIP")
+        return self.batch.launch(handles, self.root_args, config)
 
 
 def prepare(worker, inputs, *, device_ids=None, placement=None):
-    device_ids = direct_device_ids(worker, device_ids)
+    device_ids = single_device_ids(worker, device_ids)
     placement = placement_override(placement)
     memories, sites = deploy.positions(worker, device_ids, placement)
     source = deploy.weight_source(worker, inputs, sites)
@@ -101,13 +110,17 @@ def prepare(worker, inputs, *, device_ids=None, placement=None):
             pending.pop_all()
             fields, arguments, images = deploy.prepare(batch, memories, sites, x, payloads, source)
             original = tuple(storage.arguments(args) for args in arguments)
-            abi = root_args = None
-            core_ids = tuple(physical_core_id(owner, placement) for owner in range(CORES))
-            abi = NativeBindings(worker, device_ids, core_ids=core_ids)
-            for shard, args in enumerate(arguments):
-                abi.add(f"panel{shard}", (args,))
-            root_args = abi.seal(batch)
-    return Binding(batch, arguments, fields, sites, images, original, abi, root_args)
+            root_args = TaskArgs()
+            for rank in range(CORES):
+                source = fields[rank, "source"]
+                frame = source.address.tensor((source.address.nbytes,), DataType.UINT8)
+                root_args.add_tensor(frame, TensorArgType.INOUT)
+                root_args.add_tensor(fields[rank, "w"].tensor(), TensorArgType.INPUT)
+            for word in physical_core_words(
+                (physical_core_id(owner, placement) for owner in range(CORES)), capacity=CORES
+            ):
+                root_args.add_scalar(word)
+    return Binding(batch, arguments, fields, sites, images, original, root_args, storage.arguments(root_args))
 
 
 def build(platform="wsesim", *, build_dir, pto_isa_root=None):

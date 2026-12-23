@@ -9,28 +9,13 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+
 #include "core_map.h"
 
 namespace dsv41 {
-inline constexpr unsigned CoreListWords = core_words(30);
 
-// Twelve 5-bit physical Core IDs per word, in logical Block order.
-struct CoreList {
-    uint64_t words[CoreListWords];
+inline unsigned physical_core_at(const ChipTaskArgs &args, unsigned first_word, unsigned index, unsigned owner) {
+    return physical_core_id(args, first_word, index, owner);
+}
 
-    CoreList(const ChipTaskArgs &args, unsigned scalar_base) :
-        words{} {
-        for (unsigned i = 0; i < CoreListWords; ++i)
-            words[i] = args.scalar<uint64_t>(scalar_base + i);
-    }
-
-    unsigned core_at(unsigned block) const { return unpack_core(words[block / CoresPerWord], block); }
-
-    uint32_t mask(unsigned count) const {
-        uint32_t result = 0;
-        for (unsigned block = 0; block < count; ++block)
-            result |= uint32_t{1} << core_at(block);
-        return result;
-    }
-};
 }  // namespace dsv41

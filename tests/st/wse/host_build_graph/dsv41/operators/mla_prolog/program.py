@@ -17,7 +17,7 @@ from simpler.task_interface import CoreCallable
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.host_binding import encode_bf16, preparation
-from ...common.topology import direct_device_ids, placement_override
+from ...common.topology import single_device_ids, placement_override
 from ..hc_qa import program as hc_qa
 from ..qa_norm import program as qa_norm
 from ..window_cache import program as window_cache
@@ -50,7 +50,7 @@ def prepare(worker, inputs, *, batch=None, pending_x=False, **kwargs):
         compensated_wq_b=inputs.get("compensated_wq_b", False),
         dependencies=deps,
     )
-    kwargs["device_ids"] = direct_device_ids(worker, kwargs.get("device_ids"))
+    kwargs["device_ids"] = single_device_ids(worker, kwargs.get("device_ids"))
     kwargs["core_ids"] = placement_override(kwargs.get("core_ids"))
     with preparation(worker, batch) as active:
         binding = deployment.prepare(active, fields, **kwargs)

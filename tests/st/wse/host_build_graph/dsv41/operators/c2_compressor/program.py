@@ -163,7 +163,7 @@ class Deployment(deploy.Binding):
                 nonlocal issued
                 issued = begin()
 
-            run = compressor_binding.launch_direct(self, entry, config, before_submit, kernel=61)
+            run = compressor_binding.launch_direct(self, entry, config, before_submit)
             if image is not None:
                 storage.written(permit, issued)
         except BaseException:

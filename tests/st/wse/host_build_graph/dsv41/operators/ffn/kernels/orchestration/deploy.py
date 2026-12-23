@@ -106,7 +106,7 @@ def prepare(batch, inputs, payload, capacity, device_ids, placement, pending):
         raise ValueError("FFN requires positive multiple-of-eight capacity")
     if inputs.get("gate") is not None and tuple(device_ids) != inputs["gate"]["device_ids"]:
         raise ValueError("Gate belongs to another Device mapping")
-    owners = expert_owners(device_ids, placement=placement, remapped=inputs.get("options", {}).get("remapped", False))
+    owners = expert_owners(placement=placement, remapped=inputs.get("options", {}).get("remapped", False))
     keep = bool(inputs.get("keep_down_shards", False))
     matrices = _weights(payload)
     plans = tuple(Frame(FIELDS) for _ in owners)

@@ -13,26 +13,12 @@ import logging
 from contextlib import contextmanager
 
 import numpy as np
-from simpler.task_interface import TaskArgs
 
 from . import fixed_global_regions as storage
 
-CORE_BITS = 5
-CORE_CAPACITY = 1 << CORE_BITS
-CORES_PER_WORD = 64 // CORE_BITS
-
-
-def join_panels(panels):
-    """Pack ordered logical panels into one direct Chip argument list."""
-    root = TaskArgs()
-    panels = tuple(panels)
-    for panel in panels:
-        for i in range(panel.tensor_count()):
-            root.add_tensor(panel.tensor(i), panel.tag(i), transfer=panel.transfer(i))
-    for panel in panels:
-        for i in range(panel.scalar_count()):
-            root.add_scalar(panel.scalar(i))
-    return root
+PHYSICAL_CORE_BITS = 8
+PHYSICAL_CORES = 144
+CORES_PER_WORD = 64 // PHYSICAL_CORE_BITS
 
 
 def rollback_batch(batch):
@@ -99,28 +85,23 @@ def launch_registered(worker, batch, register, args, config):
     return run, (handle,)
 
 
-def physical_core_words(cores):
+def physical_core_words(cores, *, capacity=None, distinct=True):
     """Pack eight physical Core IDs into each scalar for direct Chip calls."""
-    data = bytes(cores)
-    return tuple(int.from_bytes(data[start : start + 8], "little") for start in range(0, len(data), 8))
+    values = tuple(cores)
+    if capacity is not None and len(values) > capacity:
+        raise ValueError("physical Core list exceeds its logical capacity")
+    if any(type(core) is not int or not 0 <= core < PHYSICAL_CORES for core in values):
+        raise ValueError(f"physical Core IDs must be distinct values in [0, {PHYSICAL_CORES - 1}]")
+    if distinct and len(set(values)) != len(values):
+        raise ValueError("physical Core IDs must be distinct")
+    if capacity is None:
+        capacity = len(values)
+    data = bytes(values) + bytes(capacity - len(values))
+    return tuple(int.from_bytes(data[start : start + 8], "little") for start in range(0, capacity, 8))
 
 
 def core_words(count):
     return (count + CORES_PER_WORD - 1) // CORES_PER_WORD
-
-
-def pack_cores(cores, *, capacity=CORE_CAPACITY, distinct=True, core_limit=CORE_CAPACITY):
-    """Encode physical IDs in submission order. The runtime checks device availability."""
-    words = [0] * core_words(capacity)
-    seen = set()
-    for index, core in enumerate(cores):
-        if index >= capacity or type(core) is not int or not 0 <= core < min(core_limit, CORE_CAPACITY):
-            raise ValueError("physical Core list exceeds the wire format")
-        if distinct and core in seen:
-            raise ValueError("expected distinct physical cores")
-        seen.add(core)
-        words[index // CORES_PER_WORD] |= core << (CORE_BITS * (index % CORES_PER_WORD))
-    return words
 
 
 # Host input encoding.
@@ -162,15 +143,15 @@ def validate(memories, device_ids, *, live, writes):
     from .tensor_transfer import Endpoint  # noqa: PLC0415
 
     devices = tuple(device_ids)
-    if len(memories) != len(devices) or len(set(devices)) != len(devices):
-        raise ValueError("SRAM preflight memory views and physical Devices differ")
+    if len(memories) != 1 or len(devices) != 1:
+        raise ValueError("DSv4.1 SRAM preflight requires one Device and one memory view")
     live, writes = tuple(live), tuple(writes)
     windows = {}
     for name, endpoint in live + writes:
         if not isinstance(endpoint, Endpoint):
             raise TypeError(f"{name}: SRAM preflight requires an explicit Endpoint")
-        if not 0 <= endpoint.child < len(memories) or endpoint.device_id != devices[endpoint.child]:
-            raise ValueError(f"{name}: physical Device differs from its Worker child")
+        if endpoint.child != 0 or endpoint.device_id != devices[0]:
+            raise ValueError(f"{name}: endpoint must belong to the selected Device")
         key = endpoint.child, endpoint.core
         if key not in windows:
             windows[key] = memories[endpoint.child].get_base_addr(coreid=endpoint.core)
@@ -212,7 +193,7 @@ def tensor_endpoint(tensor, memory, *, child, core, device_id, allow_global=Fals
     window = memory.get_base_addr(coreid=core)
     declared = memory.get_base_addr(coreid=core, deviceid=device_id)
     if window.identity != declared.identity or window.base != declared.base:
-        raise ValueError("resident physical Device differs from its Worker child")
+        raise ValueError("resident physical Device differs from the selected Device")
     address, extent = native_span(tensor)
     relative = address - window.base
     if 0 <= relative <= window.nbytes and 0 < extent <= window.nbytes - relative:

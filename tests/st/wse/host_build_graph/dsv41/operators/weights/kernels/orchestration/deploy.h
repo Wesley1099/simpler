@@ -17,12 +17,12 @@
 #include "../../../../common/orchestration/composition.h"
 
 namespace dsv41::weights {
-inline constexpr unsigned Blocks = 20, Tensors = 2 * Blocks, Scalars = 8 + 4 * CoreListWords;
-inline void submit_direct(const ChipTaskArgs &args) {
+inline constexpr unsigned Blocks = 20, Tensors = 2 * Blocks;
+inline void submit(const ChipTaskArgs &args) {
     constexpr unsigned Ranks = 4 * Blocks;
     const auto scalars = args.scalar_count();
     if (args.tensor_count() != 2 * Ranks || (scalars != 2 && scalars != 2 + Ranks / 8))
-        throw std::invalid_argument("invalid direct weights arguments");
+        throw std::invalid_argument("invalid weights arguments");
     const auto group = args.scalar<unsigned>(1);
     if (group >= WSE_GROUP_COUNT) throw std::invalid_argument("invalid weights Group");
     const auto device = rt_wse_device_id();

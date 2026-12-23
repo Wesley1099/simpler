@@ -24,20 +24,20 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     orchestration::Composition graph;
     auto qa = native_bindings::qa(root), qr = native_bindings::qr(root), rope = native_bindings::rope(root);
     orchestration::Tasks ready;
-    if (qa->value.tensor_count()) ready = graph.call(qa->value, qa_norm::deploy_direct);
+    if (qa->value.tensor_count()) ready = graph.call(qa->value, qa_norm::deploy);
     ready = indexer_exchange::deploy(graph, qr->value, ready, true);
-    const orchestration::Panels qb{
+    const orchestration::RankSegments qb{
         {native_bindings::qb0(root), native_bindings::qb1(root), native_bindings::qb2(root), native_bindings::qb3(root)}
     };
-    ready = q::deploy_direct(graph, qb.args(), ready);
+    ready = q::deploy(graph, qb.args(), ready);
     ready = indexer_exchange::deploy(graph, rope->value, ready, true);
-    const orchestration::Panels post{
+    const orchestration::RankSegments post{
         {native_bindings::post0(root), native_bindings::post1(root), native_bindings::post2(root),
          native_bindings::post3(root)}
     };
-    q::deploy_direct(graph, post.args(), ready);
+    q::deploy(graph, post.args(), ready);
     auto w = native_bindings::weights(root);
-    graph.call(w->value, weights::submit_direct);
+    graph.call(w->value, weights::submit);
     auto delivery = native_bindings::deliver(root), key = native_bindings::key(root);
     const auto delivered = indexer_exchange::deploy(graph, delivery->value, {}, true);
     if (key->value.tensor_count()) k::deploy(graph, key->value, delivered, true);

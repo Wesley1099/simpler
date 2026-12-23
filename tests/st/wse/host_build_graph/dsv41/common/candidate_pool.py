@@ -255,7 +255,7 @@ def _lanes():
 
 def _check_lane(ep, key, devices, size):
     token, half, lane = key
-    child, core = owner_site(FA_GROUPS[2 * token + half][lane], len(devices) == 1)
+    child, core = owner_site(FA_GROUPS[2 * token + half][lane])
     if not isinstance(ep, Endpoint) or (ep.child, ep.core, ep.device_id, ep.nbytes) != (
         child,
         core,

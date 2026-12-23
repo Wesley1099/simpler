@@ -22,15 +22,15 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     using namespace dsv41;
     orchestration::Composition graph;
     auto w = native_bindings::idx_weights(root);
-    const orchestration::Panels qb{
+    const orchestration::RankSegments qb{
         {native_bindings::idx_qb0(root), native_bindings::idx_qb1(root), native_bindings::idx_qb2(root),
          native_bindings::idx_qb3(root)}
     };
-    const orchestration::Panels post{
+    const orchestration::RankSegments post{
         {native_bindings::idx_post0(root), native_bindings::idx_post1(root), native_bindings::idx_post2(root),
          native_bindings::idx_post3(root)}
     };
-    const auto weight = graph.call(w->value, weights::submit_direct);
-    const auto projected = q::deploy_direct(graph, qb.args(), {});
-    q::deploy_direct(graph, post.args(), orchestration::joined(weight, projected));
+    const auto weight = graph.call(w->value, weights::submit);
+    const auto projected = q::deploy(graph, qb.args(), {});
+    q::deploy(graph, post.args(), orchestration::joined(weight, projected));
 }

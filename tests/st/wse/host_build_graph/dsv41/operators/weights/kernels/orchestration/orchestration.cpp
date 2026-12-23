@@ -23,5 +23,5 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     auto inputs = native_bindings::norm(root);
     const auto ready = indexer_exchange::deploy(graph, inputs->value, {}, true);
     auto projection = native_bindings::weights(root);
-    graph.call(projection->value, weights::submit_direct, ready);
+    graph.call(projection->value, weights::submit, ready);
 }

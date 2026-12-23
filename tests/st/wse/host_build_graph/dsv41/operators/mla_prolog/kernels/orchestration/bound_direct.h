@@ -13,10 +13,10 @@
 #include "mla_bindings.h"
 
 namespace dsv41::mla_prolog {
-using orchestration::Panels;
+using orchestration::RankSegments;
 
 struct BoundFront {
-    Panels hc, qkv, cache, hidden, qr, query;
+    RankSegments hc, qkv, cache, hidden, qr, query;
     std::unique_ptr<orchestration::NativeArguments> qa;
 };
 
@@ -37,7 +37,7 @@ inline orchestration::Tasks deploy_bound_direct(
     orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &incoming = {}
 ) {
     const auto front = bind_front(root);
-    return deploy_direct(
+    return deploy(
         graph, front.hc.args(), front.qa->value, front.qkv.args(), front.cache.args(), front.hidden.args(),
         front.qr.args(), front.query.args(), incoming
     );

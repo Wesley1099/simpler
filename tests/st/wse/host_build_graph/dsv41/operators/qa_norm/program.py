@@ -17,19 +17,19 @@ from simpler.task_interface import ChipCallable, CoreCallable
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.host_binding import encode_bf16, preparation
-from ...common.topology import direct_device_ids
+from ...common.topology import single_device_ids
 from .kernels.orchestration import deploy as deployment
 from .kernels.orchestration.deploy import arguments
 from .kernels.orchestration.layout import OWNERS
 
 KERNEL_ID = 14
-CORES_PER_DEVICE = OWNERS // 4
+LOGICAL_OWNERS_PER_REGION = OWNERS // 4
 
 
 def prepare(
     worker, inputs, *, batch=None, device_ids=None, cores=None, token_count=8, publish_bf16=True, upstream=None
 ):
-    devices = direct_device_ids(worker, device_ids)
+    devices = single_device_ids(worker, device_ids)
     encoded = {}
     for name, shape in (("qa", (8, 1280)), ("gamma", (1280,))):
         value = inputs[name]

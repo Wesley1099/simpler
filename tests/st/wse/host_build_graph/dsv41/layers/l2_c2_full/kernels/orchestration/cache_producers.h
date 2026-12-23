@@ -19,7 +19,7 @@ namespace dsv41::l2_c2_full {
 inline orchestration::Tasks
 deploy_cache(orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &norm) {
     namespace b = l2_bindings;
-    const orchestration::Panels panels{
+    const orchestration::RankSegments panels{
         {b::c2_compress0(root), b::c2_compress1(root), b::c2_compress2(root), b::c2_compress3(root)}
     };
     auto main_pool = b::main_pool(root);

@@ -68,7 +68,7 @@ def test_ffn(worker, case, tmp_path):
         placement = (143, *(physical_core_id(owner) for owner in range(1, CORES)))
         remapped = module.prepare(worker, inputs, placement=placement)
         try:
-            run = remapped["batch"].launch(handle, module.direct_arguments(remapped, group_ids=(0,)))
+            run = remapped["batch"].launch(handle, module.arguments(remapped, group_ids=(0,)))
             remapped["batch"].wait(run, timeout=300)
             outputs = collector(worker, remapped)
             for check in case_module.final_checks.values():

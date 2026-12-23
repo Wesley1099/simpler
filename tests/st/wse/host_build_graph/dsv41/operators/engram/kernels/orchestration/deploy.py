@@ -14,7 +14,7 @@ from simpler.task_interface import TaskArgs, TensorArgType
 
 from .....common import fixed_global_regions as storage
 from .....common import host_binding
-from .....common.deployment import CORES, allocate_frames, pack_core_list, place_blocks
+from .....common.deployment import CORES, allocate_frames
 from .....common.host_binding import physical_core_words
 from .....common.peer_binding import SramPeerBinding, prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
@@ -119,10 +119,10 @@ def _placement(owners):
         raise ValueError("Expected a permutation of all 120 die owners")
     placement = tuple((owner % 4, owner // 4) for owner in owners[:OWNERS])
     if (
-        any(sum(c == child for c, _ in placement) != 20 for child in range(4))
-        or len({c for c, _ in placement[:LOOKUP_OWNERS]}) != 4
+        any(sum(c == region for c, _ in placement) != 20 for region in range(4))
+        or len({region for region, _ in placement[:LOOKUP_OWNERS]}) != 4
     ):
-        raise ValueError("Engram needs 20 HC owners and one lookup source per Device")
+        raise ValueError("Engram needs 20 HC owners and one lookup source per logical region")
     return placement
 
 
@@ -147,10 +147,9 @@ def image_mask(inputs):
 
 def positions(owners, placement, device_ids):
     logical = _placement(owners)
-    if len(device_ids) == 1:
-        return tuple((0, physical_core_id(c * 30 + k, placement), device_ids[0]) for c, k in logical)
-    rows = place_blocks(logical, placement)
-    return tuple((c, k, device_ids[c]) for c, k in rows)
+    if len(device_ids) != 1:
+        raise ValueError("Engram requires one Device")
+    return tuple((0, physical_core_id(c * 30 + k, placement), device_ids[0]) for c, k in logical)
 
 
 def _lookups(inputs):
@@ -190,13 +189,9 @@ def view(batch, endpoint, *, borrowed=False):
 
 
 def _arguments(arenas, x, peers, y, device_ids, group_id, observe):
-    direct = len(device_ids) == 1
-    if direct:
-        local = tuple(range(first, first + 20) for first in range(0, OWNERS, 20))
-        words = ()
-    else:
-        local = tuple(tuple(i for i, a in enumerate(arenas) if a.child == child) for child in range(4))
-        words = tuple(word for ranks in local for word in pack_core_list(arenas[r].core for r in ranks))
+    if len(device_ids) != 1:
+        raise ValueError("Engram requires one Device")
+    local = tuple(tuple(range(first, first + 20)) for first in range(0, OWNERS, 20))
     arguments = []
     for ranks in local:
         args = TaskArgs()
@@ -205,13 +200,10 @@ def _arguments(arenas, x, peers, y, device_ids, group_id, observe):
             args.add_tensor(x[rank].tensor(), TensorArgType.INPUT)
             args.add_tensor(peers.endpoints[rank], TensorArgType.INPUT)
             args.add_tensor(y[rank].tensor(), TensorArgType.INOUT)
-        if direct:
-            cores = tuple(arenas[r].core for r in ranks)
-            baseline = tuple(physical_core_id(30 * (r % 4) + r // 4) for r in ranks)
-            placement = () if cores == baseline else physical_core_words(cores)
-            scalars = (group_id, int(observe), ranks[0], *placement)
-        else:
-            scalars = (group_id, int(observe), *ranks, *device_ids, *words)
+        cores = tuple(arenas[r].core for r in ranks)
+        baseline = tuple(physical_core_id(30 * (r % 4) + r // 4) for r in ranks)
+        placement = () if cores == baseline else physical_core_words(cores)
+        scalars = (group_id, int(observe), ranks[0], *placement)
         for scalar in scalars:
             args.add_scalar(scalar)
         arguments.append(args)

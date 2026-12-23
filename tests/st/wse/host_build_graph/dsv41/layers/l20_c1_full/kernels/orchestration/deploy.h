@@ -19,7 +19,7 @@ namespace dsv41::l20_c1_full {
 inline orchestration::Tasks
 deploy_cache(orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &norm) {
     namespace b = paged_bindings;
-    const orchestration::Panels panels{
+    const orchestration::RankSegments panels{
         {b::c1_compress0(root), b::c1_compress1(root), b::c1_compress2(root), b::c1_compress3(root)}
     };
     auto main_pool = b::main_pool(root);

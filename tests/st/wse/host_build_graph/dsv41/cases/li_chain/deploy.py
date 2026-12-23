@@ -17,7 +17,7 @@ from simpler.wse import SramBinding
 from tests.st.wse.host_build_graph.dsv41.common import indexer_runtime
 from tests.st.wse.host_build_graph.dsv41.common.topology import (
     CORES,
-    direct_device_ids,
+    single_device_ids,
     physical_core_id,
     placement_override,
 )
@@ -95,7 +95,7 @@ def _frames(batch, q, w, k):
 def deploy(worker, inputs, *, device_ids, q_placement=None, k_placement=None, fixture_rows=None):
     direct = worker.level == 2
     if direct:
-        devices = direct_device_ids(worker, device_ids)
+        devices = single_device_ids(worker, device_ids)
         q_placement = placement_override(q_placement)
         k_placement = placement_override(k_placement)
         fixture_rows = placement_override(fixture_rows)

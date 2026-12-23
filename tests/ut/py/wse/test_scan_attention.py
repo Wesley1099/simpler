@@ -25,7 +25,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.graph_dependencies import 
 )
 from tests.st.wse.host_build_graph.dsv41.cases.common.scan_attention import _placement_cost, invocation, unpack
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import ReplicaImage
-from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS, pack_core_list
+from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS, physical_core_words
 from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import (
     Image,
     Region,
@@ -95,16 +95,18 @@ def test_explicit_edge(graph, case):
 @pytest.mark.parametrize("n", [20, 30])
 def test_physical_rows(n):
     row = tuple((7 * i + 13) % 30 for i in range(n))
-    words = pack_core_list(row)
+    words = physical_core_words(row)
     assert unpack(words, n) == row
-    for i, bit in ((0, 63), (2, 5 * max(0, n - 24))):
-        bad = words.copy()
+    last = (n - 1) // 8
+    unused_bit = 8 * (n % 8) if n % 8 else 64
+    for i, bit in ((0, 64), (last, unused_bit)):
+        bad = list(words)
         bad[i] |= 1 << bit
         with pytest.raises(AssertionError):
             unpack(bad, n)
-    for bad_core in (row[0], 30, 31):
-        bad = words.copy()
-        bad[0] = (bad[0] & ~(31 << 5)) | (bad_core << 5)
+    for bad_core in (row[0], 144, 255):
+        bad = list(words)
+        bad[0] = (bad[0] & ~(0xFF << 8)) | (bad_core << 8)
         with pytest.raises(AssertionError):
             unpack(bad, n)
 

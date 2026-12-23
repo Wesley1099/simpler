@@ -22,7 +22,7 @@ from ..operators.weights.kernels.orchestration import deploy as weights
 from . import fixed_global_regions as storage
 from . import indexer_runtime
 from .deployment import allocate_frames
-from .topology import CORES, LI_GROUPS, direct_device_ids, physical_core_id, placement_override
+from .topology import CORES, LI_GROUPS, single_device_ids, physical_core_id, placement_override
 
 QW_IDS = dict(q=130, weights=131)
 KERNEL_IDS = dict(QW_IDS, k=132)
@@ -306,7 +306,7 @@ def prepare_host(batch, query, *, device_ids, scope_owners=range(120), q_placeme
 
 
 def prepare(worker, inputs, *, device_ids=None, q_placement=None, scope_owners=range(120)):
-    device_ids = direct_device_ids(worker, device_ids)
+    device_ids = single_device_ids(worker, device_ids)
     with SramBinding(worker) as batch:
         prepared = prepare_host(
             batch, inputs, device_ids=device_ids, scope_owners=scope_owners, q_placement=q_placement

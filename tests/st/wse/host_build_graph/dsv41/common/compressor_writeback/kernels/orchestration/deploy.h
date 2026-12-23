@@ -103,7 +103,7 @@ deploy(orchestration::Composition &graph, const ChipTaskArgs &args, const orches
     return graph.call(args, submit, incoming);
 }
 inline orchestration::Tasks
-deploy_direct(orchestration::Composition &graph, const ChipTaskArgs &args, const orchestration::Tasks &incoming) {
+deploy(orchestration::Composition &graph, const ChipTaskArgs &args, const orchestration::Tasks &incoming) {
     constexpr unsigned Count = 120, PhysicalCount = 144;
     const auto device = rt_wse_device_id();
     const unsigned rows = args.scalar<unsigned>(0), first = args.scalar<unsigned>(1);

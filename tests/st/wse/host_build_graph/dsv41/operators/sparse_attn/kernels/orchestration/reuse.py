@@ -16,11 +16,11 @@ from simpler.task_interface import DataType
 from .....common import fixed_global_regions as storage
 from .....common import host_binding
 from .....common.c1_cache import cache_slots
-from .....common.deployment import FA_GROUPS, require_die
+from .....common.deployment import FA_GROUPS
 from .....common.index_scan_inputs import SELECTION, bind_id_rows, query_groups
 from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
-from .....common.topology import owner_site, scope_placement
+from .....common.topology import owner_site
 from ....retrieval.kernels.orchestration.cache import reserve_pool
 from . import paged
 from .deploy import compact_rows
@@ -65,20 +65,21 @@ def _local_headers(selection):
 
 
 def _local_endpoints(worker, devices, inputs, endpoints, nbytes, label, writes=()):
-    direct = len(devices) == 1
-    owners = scope_placement(inputs.get("scope_owners")) if not direct else tuple(range(120))
+    if inputs.get("scope_owners") is not None:
+        raise ValueError("scope_owners is not supported by single-device Sparse Attention")
+    owners = tuple(range(120))
     if set(endpoints) != set(_keys()):
         raise ValueError(f"{label} requires all 80 local receivers")
     live = []
     for key in _keys():
         t, half, lane = key
-        site = owner_site(owners[FA_GROUPS[2 * t + half][lane]], direct, inputs.get("core_ids"))
+        site = owner_site(owners[FA_GROUPS[2 * t + half][lane]], inputs.get("core_ids"))
         ep = endpoints[key]
         if not isinstance(ep, Endpoint) or (ep.child, ep.core) != site or ep.nbytes != nbytes:
             raise ValueError(f"{label} needs its complete local SRAM binding at {site}")
         live.append((f"{label}{key}", ep))
     host_binding.validate(
-        (worker.device_memory(),) if len(devices) == 1 else require_die(worker, devices),
+        (worker.device_memory(),),
         devices,
         live=live,
         writes=writes,
@@ -99,7 +100,7 @@ def check_pages(worker, inputs, devices, *, writes=()):
         live = []
         for key, ep in pages.items():
             token, half, lane = key
-            site = owner_site(FA_GROUPS[2 * token + half][lane], len(devices) == 1, inputs.get("core_ids"))
+            site = owner_site(FA_GROUPS[2 * token + half][lane], inputs.get("core_ids"))
             if (
                 not lane
                 or not isinstance(ep, Endpoint)
@@ -109,7 +110,7 @@ def check_pages(worker, inputs, devices, *, writes=()):
                 raise ValueError("resident page prefix does not belong to the primary")
             live.append((f"pages{key}", ep))
         host_binding.validate(
-            (worker.device_memory(),) if len(devices) == 1 else require_die(worker, devices),
+            (worker.device_memory(),),
             devices,
             live=live,
             writes=writes,
@@ -143,7 +144,7 @@ def _selection(batch, inputs, devices, table, slots):
         ):
             raise ValueError("selection needs eight distinct complete Scan roots")
         host_binding.validate(
-            (batch.worker.device_memory(),) if len(devices) == 1 else require_die(batch.worker, devices),
+            (batch.worker.device_memory(),),
             devices,
             live=list(enumerate(roots)),
             writes=(),
@@ -184,10 +185,10 @@ def _selection(batch, inputs, devices, table, slots):
 
     if scan is not None:
         raise ValueError("Scan requires its exact 80 selection_fa endpoints")
-    return _host_selection(inputs, selected, table, slots, direct=len(devices) == 1)
+    return _host_selection(inputs, selected, table, slots)
 
 
-def _host_selection(inputs, selected, table, slots, *, direct):
+def _host_selection(inputs, selected, table, slots):
     if selected is None:
         headers = _headers(inputs["ids"])
     elif set(selected) == {owner for group in FA_GROUPS for owner in group}:
@@ -201,12 +202,14 @@ def _host_selection(inputs, selected, table, slots, *, direct):
     counts = tuple(int(header[0, 0]) for header in headers)
     if "roots" not in inputs:
         return Selection(LOCAL_SEGMENT, counts, headers=headers)
-    owners = scope_placement(inputs.get("scope_owners"))
+    if inputs.get("scope_owners") is not None:
+        raise ValueError("scope_owners is not supported by single-device Sparse Attention")
+    owners = tuple(range(120))
     mapping = tuple(inputs["roots"])
     if len(mapping) != 8 or any(type(r) is not int or not 0 <= r < 120 for r in mapping) or len(set(mapping)) != 8:
         raise ValueError("roots must name eight distinct logical Cores")
     return Selection(
-        TOKEN_ROOT, counts, headers, tuple(owner_site(owners[rank], direct, inputs.get("core_ids")) for rank in mapping)
+        TOKEN_ROOT, counts, headers, tuple(owner_site(owners[rank], inputs.get("core_ids")) for rank in mapping)
     )
 
 
@@ -375,14 +378,14 @@ def _page_words(sel, t, lane, n, limit):
 def _plan(batch, inputs, devices, cores, sel, table, fixed):
     queries, windows, visible, page_sites = _front_sources(batch, inputs, devices, table)
     dynamic = sel.form == LOCAL_HEADER
-    direct = len(devices) == 1
+    direct = True
     source_placement = inputs.get("front", {}).get("physical_cores")
     rows, sizes = [[] for _ in cores], [[] for _ in cores]
     roles = [REUSE | (DYNAMIC_COUNTS if dynamic else 0)] * 4
     plans = {}
     for t in range(8):
         panel, first = t // 2, 10 * (t % 2)
-        child = 0 if direct else panel
+        child = 0
         row = cores[panel][first : first + 10]
         if sel.form == TOKEN_ROOT:
             root = sel.roots[t]
@@ -397,7 +400,7 @@ def _plan(batch, inputs, devices, cores, sel, table, fixed):
         for h in (0, 1):
             root = outputs[h]
             roles[panel] |= root << (20 + 3 * (2 * (t % 2) + h))
-            group = tuple(owner_site(o, direct, source_placement) for o in FA_GROUPS[2 * t + h])
+            group = tuple(owner_site(o, source_placement) for o in FA_GROUPS[2 * t + h])
             for lane in range(5):
                 key = t, h, lane
                 site = child, ordered[5 * h + lane]
@@ -589,13 +592,13 @@ def fields(batch, inputs, devices, cores, memories, workspace, initialized, *, f
         if readers != {key: ep.nbytes for key, ep in inputs["page_bindings"].items()}:
             raise ValueError("resident prefixes differ from the actual compressed readers")
     frames, cleanup = paged.allocate_fields(batch, memories, rows, sizes, roles)
-    direct = len(devices) == 1
+    direct = True
     roots = _roots(batch, source, cleanup, memories, sel)
     spaces = {(t, h, lane): frames[t // 2][10 * (t % 2) + 5 * h + lane] for t, h, lane in _keys()}
     for key, plan in plans.items():
         t, h, lane = key
         panel, local = t // 2, 10 * (t % 2) + 5 * h + lane
-        child = 0 if direct else panel
+        child = 0
         core = rows[panel][local]
         address = spaces[key]
         endpoints = source.endpoints[key] = {}

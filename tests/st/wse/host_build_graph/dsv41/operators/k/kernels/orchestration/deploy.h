@@ -19,14 +19,11 @@
 
 namespace dsv41::k {
 inline constexpr unsigned Kernel = 132;
-inline constexpr unsigned Scalars = 8 + CoreListWords;
-
-template <bool Direct = false>
 inline void submit_post(const ChipTaskArgs &args) {
     const auto count = unsigned(args.scalar_count());
-    if (args.tensor_count() != 10 || (Direct ? (count != 1 && count != 2) : count != 1 + CoreListWords))
+    if (args.tensor_count() != 10 || (count != 1 && count != 2))
         throw std::invalid_argument("invalid K postprocess arguments");
-    const auto core = Direct ? physical_core_id(args, 1, 0, 0) : CoreList(args, 1).core_at(0);
+    const auto core = physical_core_id(args, 1, 0, 0);
     CoreTaskArgs block, invocation;
     for (unsigned i = 0; i < 5; ++i)
         block.add_input(args.tensor(i).ref());
@@ -41,10 +38,9 @@ inline void submit_post(const ChipTaskArgs &args) {
     orchestration::submit(0, invocation, launch);
 }
 
-template <bool Direct = false>
 inline void submit_pipeline(const ChipTaskArgs &args) {
     const auto count = unsigned(args.scalar_count());
-    if ((Direct ? (count != 8 && count != 9) : count != Scalars) || args.scalar<unsigned>(0) != 8)
+    if ((count != 8 && count != 9) || args.scalar<unsigned>(0) != 8)
         throw std::invalid_argument("invalid K pipeline arity");
     const unsigned rows = args.scalar<unsigned>(1), mode = args.scalar<unsigned>(2), owner = args.scalar<unsigned>(3);
     const auto group = args.scalar<unsigned>(4), kernel = args.scalar<unsigned>(5), cache = args.scalar<unsigned>(6);
@@ -54,8 +50,7 @@ inline void submit_pipeline(const ChipTaskArgs &args) {
         throw std::invalid_argument("invalid K pipeline placement or writeback");
     const auto device = rt_wse_device_id();
     auto core_at_rank = [&](unsigned rank) {
-        if constexpr (Direct) return physical_core_id(args, 8, rank, rank);
-        return CoreList(args, 8).core_at(rank);
+        return physical_core_id(args, 8, rank, rank);
     };
     std::vector<wse::GroupEndpoint> members;
     for (unsigned rank = 0; rank < 8; ++rank)
@@ -101,10 +96,9 @@ inline void submit_pipeline(const ChipTaskArgs &args) {
 }
 
 inline orchestration::Tasks deploy(
-    orchestration::Composition &graph, const ChipTaskArgs &args, const orchestration::Tasks &incoming = {},
-    bool direct = false
+    orchestration::Composition &graph, const ChipTaskArgs &args, const orchestration::Tasks &incoming = {}
 ) {
-    if (args.tensor_count() == 10) return graph.call(args, direct ? submit_post<true> : submit_post<false>, incoming);
-    return graph.call(args, direct ? submit_pipeline<true> : submit_pipeline<false>, incoming);
+    if (args.tensor_count() == 10) return graph.call(args, submit_post, incoming);
+    return graph.call(args, submit_pipeline, incoming);
 }
 }  // namespace dsv41::k

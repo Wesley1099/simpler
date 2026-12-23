@@ -25,7 +25,7 @@
 #endif
 
 namespace dsv41::l0_swa {
-using orchestration::Panels;
+using orchestration::RankSegments;
 
 inline orchestration::Tasks deploy_input_window(
     orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &incoming = {}
@@ -33,8 +33,8 @@ inline orchestration::Tasks deploy_input_window(
     namespace b = l0_bindings;
     auto ready = incoming;
 #if DSV41_ENGRAM
-    const Panels stage{{b::engram0(root), b::engram1(root), b::engram2(root), b::engram3(root)}};
-    ready = engram::deploy_direct(graph, stage.args(), incoming);
+    const RankSegments stage{{b::engram0(root), b::engram1(root), b::engram2(root), b::engram3(root)}};
+    ready = engram::deploy(graph, stage.args(), incoming);
 #endif
     auto front = b::front(root);
     return mla_prolog::deploy_bound_direct(graph, front->value, ready);
@@ -42,14 +42,14 @@ inline orchestration::Tasks deploy_input_window(
 
 #if DSV41_L0_DIRECT
 inline orchestration::Tasks
-deploy_direct(orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &incoming = {}) {
+deploy(orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &incoming = {}) {
     const auto front = deploy_input_window(graph, root, incoming);
     {
         namespace b = sparse_attn::bindings;
         auto attention = l0_bindings::swa(root);
         const auto &args = attention->value;
-        const Panels stage{{b::storage0(args), b::storage1(args), b::storage2(args), b::storage3(args)}};
-        const auto attended = sparse_attn::deploy_direct(graph, stage.args(), front);
+        const RankSegments stage{{b::storage0(args), b::storage1(args), b::storage2(args), b::storage3(args)}};
+        const auto attended = sparse_attn::deploy(graph, stage.args(), front);
         return deploy_output_ffn_direct(graph, root, attended);
     }
 }

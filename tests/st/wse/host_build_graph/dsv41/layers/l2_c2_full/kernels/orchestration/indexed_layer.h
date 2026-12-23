@@ -18,15 +18,15 @@
 
 namespace dsv41::indexed_layer {
 template <class DeployCache>
-inline void deploy_direct(orchestration::Composition &graph, const ChipTaskArgs &root, DeployCache deploy_cache) {
+inline void deploy(orchestration::Composition &graph, const ChipTaskArgs &root, DeployCache deploy_cache) {
     using namespace dsv41;
     using orchestration::joined;
-    using orchestration::Panels;
+    using orchestration::RankSegments;
     namespace b = indexed_bindings;
     orchestration::Tasks ready;
 #if DSV41_ENGRAM
-    const Panels engram_args{{b::engram0(root), b::engram1(root), b::engram2(root), b::engram3(root)}};
-    ready = engram::deploy_direct(graph, engram_args.args());
+    const RankSegments engram_args{{b::engram0(root), b::engram1(root), b::engram2(root), b::engram3(root)}};
+    ready = engram::deploy(graph, engram_args.args());
 #endif
     auto front_args = b::front(root);
     const auto front = mla_prolog::bind_front(front_args->value);
@@ -37,19 +37,19 @@ inline void deploy_direct(orchestration::Composition &graph, const ChipTaskArgs 
 
     const auto stored = deploy_cache(graph, root, norm);
     auto w = b::idx_weights(root);
-    const auto weights_ready = graph.call(w->value, weights::submit_direct, norm);
+    const auto weights_ready = graph.call(w->value, weights::submit, norm);
 
     const auto projected = hc_qa::direct_phase(graph, front.hc.args(), false, delivered);
-    const auto normalized = graph.call(front.qa->value, qa_norm::deploy_direct, projected);
+    const auto normalized = graph.call(front.qa->value, qa_norm::deploy, projected);
     const auto qr = mla_prolog::direct_delivery(graph, front.qr.args(), 226, normalized);
     const auto query = window_qkv::direct_phase(graph, front.qkv.args(), true, qr);
-    const Panels qb_args{{b::idx_qb0(root), b::idx_qb1(root), b::idx_qb2(root), b::idx_qb3(root)}};
-    const auto qb = q::deploy_direct(graph, qb_args.args(), qr);
+    const RankSegments qb_args{{b::idx_qb0(root), b::idx_qb1(root), b::idx_qb2(root), b::idx_qb3(root)}};
+    const auto qb = q::deploy(graph, qb_args.args(), qr);
     const auto visible =
         mla_prolog::direct_delivery(graph, front.query.args(), 216, joined(query, joined(qb, weights_ready)));
     const auto window = window_cache::direct_phase(graph, front.cache.args(), true, updated);
-    const Panels post_args{{b::idx_post0(root), b::idx_post1(root), b::idx_post2(root), b::idx_post3(root)}};
-    const auto post = q::deploy_direct(graph, post_args.args(), joined(visible, joined(qb, weights_ready)));
+    const RankSegments post_args{{b::idx_post0(root), b::idx_post1(root), b::idx_post2(root), b::idx_post3(root)}};
+    const auto post = q::deploy(graph, post_args.args(), joined(visible, joined(qb, weights_ready)));
     const auto attended = deploy_scan_attention(graph, root, stored, post, visible, window);
     l0_swa::deploy_output_ffn_direct(graph, root, attended);
 }

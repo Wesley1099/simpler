@@ -22,7 +22,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     orchestration::Composition graph;
     auto qa = native_bindings::qa(root);
     orchestration::Tasks ready;
-    if (qa->value.tensor_count()) ready = graph.call(qa->value, qa_norm::deploy_direct);
+    if (qa->value.tensor_count()) ready = graph.call(qa->value, qa_norm::deploy);
     auto exchange = [&](const ChipTaskArgs &args) {
         ready = indexer_exchange::deploy(graph, args, ready, true);
     };
@@ -30,11 +30,11 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     exchange(native_bindings::qr(root)->value);
     auto qb0 = native_bindings::qb0(root), qb1 = native_bindings::qb1(root), qb2 = native_bindings::qb2(root),
          qb3 = native_bindings::qb3(root);
-    ready = q::deploy_direct(graph, {&qb0->value, &qb1->value, &qb2->value, &qb3->value}, ready);
+    ready = q::deploy(graph, {&qb0->value, &qb1->value, &qb2->value, &qb3->value}, ready);
     exchange(native_bindings::rope(root)->value);
     auto post0 = native_bindings::post0(root), post1 = native_bindings::post1(root),
          post2 = native_bindings::post2(root), post3 = native_bindings::post3(root);
-    ready = q::deploy_direct(graph, {&post0->value, &post1->value, &post2->value, &post3->value}, ready);
+    ready = q::deploy(graph, {&post0->value, &post1->value, &post2->value, &post3->value}, ready);
     exchange(native_bindings::latent(root)->value);
     exchange(native_bindings::weight(root)->value);
 }

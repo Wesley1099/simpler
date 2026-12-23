@@ -23,7 +23,7 @@ namespace dsv41::retrieval {
 inline constexpr unsigned Kernel = 138;
 inline constexpr unsigned TensorCount = Blocks * Fields;
 
-inline orchestration::Tasks deploy_direct(
+inline orchestration::Tasks deploy(
     orchestration::Composition &graph, const std::array<const ChipTaskArgs *, 4> &panels,
     const orchestration::Tasks &incoming = {}, bool layer = false
 ) {
@@ -38,7 +38,7 @@ inline orchestration::Tasks deploy_direct(
     for (unsigned token = 0; token < TokenCount; ++token) {
         const auto &args = *panels[token / 2];
         if (args.tensor_count() != TensorCount || (args.scalar_count() != 0 && args.scalar_count() != 4))
-            throw std::invalid_argument("invalid direct Scan panel");
+            throw std::invalid_argument("invalid direct Scan rank segment");
         const unsigned group = FirstGroup + token, first = (token % 2) * Stripes;
         launch.group_ids.push_back(group);
         for (unsigned stripe = 0; stripe < Stripes; ++stripe) {

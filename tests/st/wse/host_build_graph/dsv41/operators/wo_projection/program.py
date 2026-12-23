@@ -20,7 +20,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 from ...common.host_binding import physical_core_words, preparation
 from ...common.orchestration.native_arguments import NativeBindings
 from ...common.tensor_transfer import Endpoint
-from ...common.topology import CORES, direct_device_ids, physical_core_id, placement_override
+from ...common.topology import CORES, single_device_ids, physical_core_id, placement_override
 from ..wo_input import program as input_program
 from .kernels.orchestration import deploy as N
 
@@ -43,7 +43,7 @@ def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
 
 def prepare(worker, inputs, *, device_ids=None, placement=None, pending=None, batch=None, group_id=0):
     """Pack NZ weights by projection rank and join the producer's SRAM plan."""
-    device_ids = direct_device_ids(worker, device_ids)
+    device_ids = single_device_ids(worker, device_ids)
     placement = placement_override(placement)
     raw = {name: np.asarray(inputs[name], dtype="u1") for name in ("wa", "sa", "wb", "sb")}
     weights = dict(
@@ -83,18 +83,18 @@ def prepare(worker, inputs, *, device_ids=None, placement=None, pending=None, ba
             )
             abi = NativeBindings(worker, device_ids, core_ids=tuple(dict.fromkeys((*physical, *source_cores))))
             for shard, args in enumerate(arguments(binding, group_id=group_id)):
-                abi.add(f"panel{shard}", (args,))
+                abi.add(f"segment{shard}", (args,))
             binding["bindings"], binding["root_args"] = abi, abi.seal(active)
         return binding
 
 
-def _panel_scalars(args, binding, child, ranks, mask, group_id, *, direct):
+def _panel_scalars(args, binding, segment, ranks, mask, group_id):
     args.add_scalar(group_id)
     args.add_scalar((mask << 1) | int(binding["exchange"]))
     for word in physical_core_words(ranks):
         args.add_scalar(word)
-    cores = binding["cores"][child]
-    baseline = tuple(physical_core_id(30 * child + i) for i in range(20))
+    cores = binding["cores"][segment]
+    baseline = tuple(physical_core_id(30 * segment + i) for i in range(20))
     if cores != baseline:
         for word in physical_core_words(cores):
             args.add_scalar(word)
@@ -108,16 +108,15 @@ def arguments(binding, *, group_id):
     ):
         raise ValueError("WO requires each ordered projection shard exactly once")
     result = []
-    direct = binding["worker"].level == 2
-    for child in range(4):
+    for segment in range(4):
         args = TaskArgs()
-        for tensor in binding["arenas"][child::4]:
+        for tensor in binding["arenas"][segment::4]:
             args.add_tensor(tensor, TensorArgType.INOUT)
-        for tensor in binding["tables"][child::4]:
+        for tensor in binding["tables"][segment::4]:
             args.add_tensor(tensor, TensorArgType.INPUT)
         mask, ranks = 0, []
         for block, (rank, fields) in enumerate(
-            zip(binding["projections"][child::4], binding["operands"][child::4], strict=True)
+            zip(binding["projections"][segment::4], binding["operands"][segment::4], strict=True)
         ):
             if (rank is None) != (fields is None):
                 raise ValueError("WO projection and operand roles differ")
@@ -128,8 +127,8 @@ def arguments(binding, *, group_id):
             for tensor in fields:
                 args.add_tensor(tensor, TensorArgType.INPUT)
         if mask >> 20:
-            raise ValueError("WO requires sixteen projection Blocks per Device")
-        _panel_scalars(args, binding, child, ranks, mask, group_id, direct=direct)
+            raise ValueError("WO requires sixteen projection Blocks per logical segment")
+        _panel_scalars(args, binding, segment, ranks, mask, group_id)
         result.append(args)
     return result
 

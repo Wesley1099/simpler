@@ -21,32 +21,6 @@ struct Format {
     unsigned prefix_rows;
 };
 
-inline void split_chip_args(const ChipTaskArgs &root, std::array<ChipTaskArgs, 4> &panels) {
-    constexpr unsigned PanelBlocks = 20, Header = 3, PlacementWords = 10;
-    if (root.scalar_count() != Header + PlacementWords) throw std::invalid_argument("invalid compressor root scalars");
-    const auto batches = root.scalar<unsigned>(2);
-    if (batches == 0 || batches > 2 || root.tensor_count() != 80 * (batches + 1))
-        throw std::invalid_argument("invalid compressor root Tensors");
-    for (unsigned shard = 0; shard < panels.size(); ++shard) {
-        auto &args = panels[shard];
-        std::array<uint64_t, 3> packed{};
-        for (unsigned i = 0; i < PanelBlocks; ++i) {
-            const auto rank = shard * PanelBlocks + i;
-            const auto offset = rank * (batches + 1);
-            args.add_inout(root.tensor(offset).ref());
-            for (unsigned batch = 0; batch < batches; ++batch)
-                args.add_input(root.tensor(offset + batch + 1).ref());
-            const auto core = physical_core_id(root, Header, rank, 0);
-            packed[i / 8] |= uint64_t(core) << (8 * (i % 8));
-        }
-        for (unsigned field = 0; field < Header; ++field)
-            args.add_scalar(root.scalar<uint64_t>(field));
-        args.add_scalar(shard * PanelBlocks, 0, 0);
-        for (auto word : packed)
-            args.add_scalar(word);
-    }
-}
-
 inline uint64_t activation(const Tensor &tensor, unsigned table_bytes) {
     const auto dtype = tensor.dtype;
     if (!tensor.is_contiguous ||
@@ -56,6 +30,69 @@ inline uint64_t activation(const Tensor &tensor, unsigned table_bytes) {
     return tensor.buffer.addr + tensor.start_offset * get_element_size(dtype);
 }
 
+inline orchestration::Tasks deploy_root(
+    orchestration::Composition &graph, const ChipTaskArgs &root, Format format, uint64_t home,
+    const orchestration::Tasks &incoming = {}
+) {
+    constexpr unsigned Blocks = 80, Header = 3, PlacementWords = 10;
+    static_assert(Blocks * 3 <= CHIP_MAX_TENSOR_ARGS, "direct compressor Root exceeds Tensor ABI");
+    const auto device = rt_wse_device_id();
+    if (root.scalar_count() != Header + PlacementWords)
+        throw std::invalid_argument("invalid direct compressor root scalars");
+    const auto group = root.scalar<unsigned>(0), mode = root.scalar<unsigned>(1), batches = root.scalar<unsigned>(2);
+    if (group >= WSE_GROUP_COUNT || batches == 0 || batches > 2 || root.tensor_count() != Blocks * (batches + 1))
+        throw std::invalid_argument("invalid direct compressor root");
+
+    const unsigned stride = 1 + batches;
+    std::vector<wse::GroupEndpoint> members;
+    std::vector<CoreTaskArgs> blocks(Blocks);
+    std::vector<std::array<Tensor, 2>> views(Blocks);
+    WseLaunchSpec launch;
+    launch.thread_num = 4;
+    launch.group_ids = {group};
+    bool directions_mixed = false;
+    for (unsigned rank = 0; rank < Blocks; ++rank) {
+        const auto index = stride * rank;
+        directions_mixed |= root.tensor(index + 1).ref().dtype == DataType::UINT8;
+    }
+    for (unsigned rank = 0; rank < Blocks; ++rank) {
+        const auto core = physical_core_id(root, Header, rank, 30 * (rank % 4) + rank / 4);
+        const auto index = stride * rank;
+        auto &v = views[rank];
+        v[0] = root.tensor(index).ref();
+        v[1] = root.tensor(index + 1).ref();
+        if (v[0].dtype != DataType::UINT8 || !v[0].is_contiguous)
+            throw std::invalid_argument("invalid direct compressor workspace");
+        const auto x = activation(v[1], format.source_directory_bytes);
+        const auto following =
+            batches == 2 ? activation(root.tensor(index + 2).ref(), format.source_directory_bytes) : 0;
+        if (directions_mixed && v[1].dtype == DataType::BFLOAT16) {
+            constexpr uint32_t size = 1024, step = 1;
+            v[1].copy(simpler::hbg::make_tensor_strided(reinterpret_cast<void *>(x), &size, &step, 1, DataType::UINT8));
+        }
+        v[0].manual_dep = v[1].manual_dep = true;
+        auto &block = blocks[rank];
+        block.add_inout(v[0]);
+        block.add_input(v[1]);
+        block.add_scalar(rank, device, group, mode, batches, following, 0u, home);
+        for (unsigned pe = 0; pe < 4; ++pe)
+            members.push_back({device, core, pe});
+        launch.placement.emplace_back(core);
+        launch.block_args.push_back(&block);
+    }
+    return graph.call(
+        root,
+        [&](const ChipTaskArgs &) {
+            orchestration::define_group(group, members, true);
+            CoreTaskArgs invocation;
+            invocation.launch_spec.set_block_num(Blocks);
+            invocation.launch_spec.set_require_sync_start(true);
+            orchestration::submit(format.kernel, invocation, launch);
+        },
+        incoming
+    );
+}
+
 inline uint64_t destination(const Tensor &tensor, unsigned rows) {
     if (!tensor.is_contiguous || tensor.dtype != DataType::BFLOAT16 || tensor.ndims != 2 || tensor.shapes[0] != rows ||
         tensor.shapes[1] != 64)
@@ -63,7 +100,7 @@ inline uint64_t destination(const Tensor &tensor, unsigned rows) {
     return tensor.buffer.addr + tensor.start_offset * sizeof(uint16_t);
 }
 
-inline orchestration::Tasks deploy_direct(
+inline orchestration::Tasks deploy(
     orchestration::Composition &graph, const std::array<const ChipTaskArgs *, 4> &panels, Format format, uint64_t home,
     const orchestration::Tasks &incoming = {}
 ) {
@@ -83,7 +120,7 @@ inline orchestration::Tasks deploy_direct(
             args.scalar<unsigned>(1) != mode || args.scalar<unsigned>(2) != batches ||
             args.scalar<unsigned>(3) != shard * PanelBlocks || (prefix_mask | writer_mask) >> PanelBlocks ||
             args.tensor_count() != prefix_start + __builtin_popcount(prefix_mask) || (!home && writer_mask))
-            throw std::invalid_argument("invalid direct compressor panel");
+            throw std::invalid_argument("invalid direct compressor rank segment");
         for (unsigned block = 0; block < PanelBlocks; ++block)
             directions_mixed |= args.tensor(stride * block + 1).ref().dtype == DataType::UINT8;
     }

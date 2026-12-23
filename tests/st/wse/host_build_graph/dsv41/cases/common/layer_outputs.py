@@ -91,7 +91,7 @@ def verify_retained(specs):
             direct = len({ep.device_id for ep in receivers["endpoints"]}) == 1
             for rank, endpoint in zip(sources["owners"], sources["endpoints"], strict=True):
                 assert endpoint is receivers["endpoints"][rank] and endpoint.nbytes == 8196
-                assert (endpoint.child, endpoint.core) == owner_site(rank, direct)
+                assert (endpoint.child, endpoint.core) == owner_site(rank)
                 roots[pool, rank] = endpoint
     for name, spec in specs.items():
         if name.endswith("compressed_pool"):
@@ -464,7 +464,7 @@ def verify_candidate_pool(binding):
         data = read(binding.worker, headers[root], "u1", (8196,))
         for stripe, owner in enumerate(group):
             ep = pool[owner]
-            child, core = owner_site(owner, binding.worker.level == 2)
+            child, core = owner_site(owner)
             assert ep is plan.outputs["cand_pool"][owner]
             assert (ep.child, ep.core, ep.device_id, ep.nbytes) == (child, core, binding.device_ids[child], 8196)
             assert plan.frames[t, stripe].site == (child, core)
@@ -492,7 +492,7 @@ def verify_c1_fetch(binding, layer, positions, pool, table):
             half, lane = divmod(stripe, 5)
             key = token, half, lane
             fields = fa["endpoints"][key]
-            child, core = owner_site(owner, binding.worker.level == 2)
+            child, core = owner_site(owner)
             assert fa["cores"][token // 2][10 * (token % 2) + stripe] == core
             if positions is not None:
                 source = fields["selection"]

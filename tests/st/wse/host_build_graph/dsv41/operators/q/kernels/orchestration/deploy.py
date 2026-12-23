@@ -31,16 +31,16 @@ __all__ = ["make_inputs", "core_count", "prepare", "GUARD", "NATIVE_FIELDS", "pa
 
 
 def placement_of(owner, cores):
-    """Full die is device-major. Smaller scopes stay interleaved across four Devices."""
+    """Map a logical owner to its four-region rank segment."""
     if cores == CORES:
         return divmod(owner, ROWS * COLUMNS)
     return owner % RETICLES, owner // RETICLES
 
 
-def owner_at(child, block, cores):
+def owner_at(region, block, cores):
     if cores == CORES:
-        return child * ROWS * COLUMNS + block
-    return RETICLES * block + child
+        return region * ROWS * COLUMNS + block
+    return RETICLES * block + region
 
 
 def validate_residents(cores, scope_owners, roles):
@@ -296,7 +296,7 @@ def _controls(inputs, state, offsets):
     return b"".join(projected), b"".join(posts)
 
 
-def _arguments(inputs, positions, arenas, fields, offsets, kernel_id, *, direct=False):
+def _arguments(inputs, positions, arenas, fields, offsets, kernel_id):
     p = inputs["plan"]
     projection = [[] for _ in range(4)]
     post = [[] for _ in range(4)]
@@ -320,7 +320,7 @@ def _arguments(inputs, positions, arenas, fields, offsets, kernel_id, *, direct=
             at = offsets[rank]["post"]
             config = arenas[rank].slice(at, arenas[rank].nbytes - at)
             post[shard].append((core, fields[rank, "records"].tensor(), rope.tensor(), config.tensor()))
-    return L.direct_arguments((projection, post), kernel_id)
+    return L.arguments((projection, post), kernel_id)
 
 
 def _projection_writes(inputs, fields):
@@ -427,7 +427,6 @@ def prepare(batch, inputs, *, device_ids, arena_offset=0x10000, placement=None, 
     if inputs["quant_mode"] not in (0, 1, 2):
         raise ValueError("unknown Q quantization profile")
     devices = tuple(device_ids)
-    direct = batch.worker.level == 2
     memories = (batch.worker.device_memory(),)
     cores, count, owners, logical_rank = _placement(inputs)
     rows = tuple(tuple(physical_core_id(30 * shard + i, placement) for i in range(count)) for shard in range(4))
@@ -488,7 +487,6 @@ def prepare(batch, inputs, *, device_ids, arena_offset=0x10000, placement=None, 
             fields,
             offsets,
             kernel,
-            direct=direct,
         )
         if inputs["mode"]
         else (indexer_runtime.empty(), indexer_runtime.empty())
@@ -587,8 +585,8 @@ def prepare_rows(batch, inputs, *, device_ids, qr, active, weights, post_group=N
         p: L.Frame(ranks.get(p), sites.get(p), tokens, local_weight=p == home, transform=transform)
         for p in sorted(ranks.keys() | sites.keys())
     }
-    rows = [[k for c, k in frames if c == child] for child in range(len(devices))]
-    sizes = [[frames[child, k].extent for k in row] for child, row in enumerate(rows)]
+    rows = (tuple(k for c, k in frames if c == 0),)
+    sizes = (tuple(frames[0, k].extent for k in rows[0]),)
     allocations, cleanup = allocate_frames(batch, memories, rows, sizes)
     for c, row in enumerate(rows):
         for k, address in zip(row, allocations[c], strict=True):
@@ -605,7 +603,7 @@ def prepare_rows(batch, inputs, *, device_ids, qr, active, weights, post_group=N
         readonly.append(ep)
         batch.input(_operand(batch, ep), data=payload)
 
-    projecting = [[] for _ in devices]
+    projecting = [[]]
     halves = []
     for j, (x, sx) in enumerate(qr):
         f = frames[x.child, x.core]
@@ -621,7 +619,7 @@ def prepare_rows(batch, inputs, *, device_ids, qr, active, weights, post_group=N
     tables = {}
     endpoints = {"scan_q": {}, "scan_weights": {}}
     operands = {key: {} for key in endpoints}
-    post = [[] for _ in devices]
+    post = [[]]
     for key, (c, k) in sorted(active.items()):
         t, _ = key
         f = frames[c, k]
@@ -651,7 +649,7 @@ def prepare_rows(batch, inputs, *, device_ids, qr, active, weights, post_group=N
         ctl = f.arena.slice(f.offsets["post_ctl"], L.POST.size + f.sizes.get("hadamard", 0))
         payload = f.arena.slice(f.payload_start, f.payload_size)
         post[c].append((k, payload.tensor(), table.endpoints[0], ctl.tensor()))
-    arguments = L.direct_arguments(_project_panels(projecting, post), inputs["kernel_id"])
+    arguments = L.arguments(_project_panels(projecting, post), inputs["kernel_id"])
     return Projection(
         arguments,
         tuple(f.arena for f in frames.values()),
@@ -719,7 +717,7 @@ def _packet_fields(batch, memories, devices, positions, jobs, receivers, transfo
         if rank in receivers:
             sizes.update(post=64 + (32768 if transform else 0), records=2176)
         layouts[rank] = sizes
-    ids = tuple(tuple(i for i in layouts if positions[i][0] == c) for c in range(len(devices)))
+    ids = (tuple(i for i in layouts if positions[i][0] == 0),)
     sites = tuple(tuple(positions[i][1] for i in row) for row in ids)
     sizes = tuple(tuple(sum(layouts[i].values()) for i in row) for row in ids)
     allocated, _ = allocate_frames(batch, memories, sites, sizes)
@@ -827,7 +825,7 @@ def prepare_packet(batch, inputs, *, device_ids, placement=None, kernel=0, gathe
         post[c].append((k, record.tensor(), rope.tensor(), fields[rank, "post"].tensor()))
     for ep in runtime:
         batch.output(indexer_exchange.operand(batch, ep))
-    args = L.direct_arguments(_project_panels(projection, post), kernel)
+    args = L.arguments(_project_panels(projection, post), kernel)
     qr_sites = set(positions) | {(ep.child, ep.core) for move in inputs_to_deliver for ep in move}
     transfers = (
         indexer_exchange.prepare(

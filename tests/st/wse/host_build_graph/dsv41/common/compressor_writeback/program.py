@@ -26,7 +26,7 @@ from ...operators.k import program as key
 from ...operators.retrieval import program as retrieval
 from .. import host_binding
 from ..indexer_build import qw_children
-from ..topology import direct_device_ids
+from ..topology import single_device_ids
 from .kernels.orchestration import deploy
 
 HERE = Path(__file__).parent / "kernels"
@@ -71,7 +71,7 @@ def _children(built, plan):
 
 
 def prepare(worker, inputs, built, *, device_ids, rows, scope, replicas, probe, k_members, k_owner):
-    device_ids = direct_device_ids(worker, device_ids)
+    device_ids = single_device_ids(worker, device_ids)
     with SramBinding(worker) as batch:
         plan = deploy.prepare(
             batch,

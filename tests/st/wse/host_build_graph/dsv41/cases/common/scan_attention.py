@@ -128,13 +128,13 @@ def check_root(binding, roots):
 
 
 def unpack(words, count):
-    assert len(words) == 3
+    assert len(words) == (count + 7) // 8
     result = []
     for i, word in enumerate(words):
-        live = min(12, max(0, count - 12 * i))
-        assert int(word) >> (5 * live) == 0
-        result.extend((int(word) >> (5 * j)) & 31 for j in range(live))
-    assert len(result) == len(set(result)) == count and max(result) < 30
+        live = min(8, max(0, count - 8 * i))
+        assert int(word) >> (8 * live) == 0
+        result.extend((int(word) >> (8 * j)) & 0xff for j in range(live))
+    assert len(result) == len(set(result)) == count and max(result) < 144
     return tuple(result)
 
 

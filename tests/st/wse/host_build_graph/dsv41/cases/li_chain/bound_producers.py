@@ -15,7 +15,7 @@ import numpy as np
 from simpler.task_interface import DataType
 
 from tests.st.wse.host_build_graph.dsv41.common import indexer_runtime
-from tests.st.wse.host_build_graph.dsv41.common.deployment import allocate_frames, core_lists, require_die
+from tests.st.wse.host_build_graph.dsv41.common.deployment import allocate_frames
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.common.topology import physical_core_id
 from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.qa_norm_input import pending_source
@@ -33,20 +33,17 @@ class Binding:
     image: object
 
 
-def prepare(batch, inputs, *, device_ids=(0, 1, 2, 3), placement=None):
+def prepare(batch, inputs, *, device_ids=(0,), placement=None):
     devices = tuple(device_ids)
-    direct = batch.worker.level == 2
-    if direct:
-        memories = (batch.worker.device_memory(),)
-        cores = (tuple(physical_core_id(30 * (r % 4) + r // 4, placement) for r in range(80)),)
-    else:
-        memories = require_die(batch.worker, devices)
-        cores = core_lists(placement, 20)
+    if len(devices) != 1:
+        raise ValueError("LI chain requires one Device")
+    memories = (batch.worker.device_memory(),)
+    cores = (tuple(physical_core_id(30 * (r % 4) + r // 4, placement) for r in range(80)),)
     qa = qa_norm.prepare(
         batch.worker,
         dict(qa=np.full((8, 1280), 0x3F80, "<u2"), gamma=inputs["q_inputs"]["qr"][0]),
         device_ids=devices,
-        cores=placement if direct else cores,
+        cores=placement,
         batch=batch,
         publish_bf16=False,
     )
@@ -65,7 +62,7 @@ def prepare(batch, inputs, *, device_ids=(0, 1, 2, 3), placement=None):
     norm = []
     normalized = []
     for r in range(80):
-        local, c = divmod(r, len(devices))
+        c, local = 0, r
         k = cores[c][local]
         operand, ep = field(f"norm[{r}]", buffers[c][local], c, k, inputs["weight_inputs"][r]["x"])
         norm.append(operand)

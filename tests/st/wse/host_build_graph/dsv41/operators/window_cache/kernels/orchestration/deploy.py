@@ -28,7 +28,7 @@ SPECS = {
 }
 
 
-def _sources(batch, inputs, placement, *, direct):
+def _sources(batch, inputs, placement):
     resident = {}
     sizes = ARENA_BYTES
     for name in ("kv_sum", "rotation"):
@@ -65,7 +65,6 @@ def _sources(batch, inputs, placement, *, direct):
 def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon, compute_cores=None):
     worker = batch.worker
     devices = tuple(device_ids)
-    direct = worker.level == 2
     memories = (worker.device_memory(),)
     selected = tuple(tuple(physical_core_id(30 * shard + k, cores) for k in range(30)) for shard in range(4))
     placement = tuple(row[20:28] for row in selected) if compute_cores is None else compute_cores
@@ -74,7 +73,7 @@ def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon, compute_
     epsilon = np.float32(rms_epsilon)
     if not np.isfinite(epsilon) or epsilon <= 0:
         raise ValueError("cache RMS epsilon must be finite and positive")
-    resident, sizes = _sources(batch, inputs, placement, direct=direct)
+    resident, sizes = _sources(batch, inputs, placement)
 
     def allocate(rows, size):
         flat, cleanup = allocate_frames(batch, memories, (tuple(c for row in rows for c in row),), size)

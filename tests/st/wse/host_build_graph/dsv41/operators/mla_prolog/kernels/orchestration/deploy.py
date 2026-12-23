@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from simpler.task_interface import DataType, TaskArgs, TaskHandle, TensorArgType
 from simpler.worker import RunHandle
 
-from .....common.deployment import FA_GROUPS, FrameInputs, allocate_frames, core_lists
+from .....common.deployment import FA_GROUPS, FrameInputs, allocate_frames, logical_core_rows
 from .....common.host_binding import physical_core_words, tensor_endpoint
 from .....common.orchestration.native_arguments import NativeBindings
 from .....common.peer_binding import prepare_sram_peers
@@ -103,9 +103,9 @@ def _delivery_arguments(binding, child, kind):
 
 def _front_sites(worker, device_ids, core_ids, qa_cores, query_cores, kv_cores):
     physical = tuple(physical_core_id(owner, core_ids) for owner in range(CORES))
-    qa = core_lists(qa_cores, 20)
-    query = core_lists(tuple(row[:16] for row in qa) if query_cores is None else query_cores, 16)
-    kv = core_lists(kv_cores, 10, first_core=20)
+    qa = logical_core_rows(qa_cores, 20)
+    query = logical_core_rows(tuple(row[:16] for row in qa) if query_cores is None else query_cores, 16)
+    kv = logical_core_rows(kv_cores, 10, first_core=20)
     if any(set(a) & set(k) or not set(q) <= set(a) for a, q, k in zip(qa, query, kv, strict=True)):
         raise ValueError("MLA requires Query on QA Cores and disjoint KV Cores")
     qa_cores, query_cores, kv_cores = (
@@ -116,7 +116,7 @@ def _front_sites(worker, device_ids, core_ids, qa_cores, query_cores, kv_cores):
     return physical, qa_cores, query_cores, kv_cores, child_memories
 
 
-def _bind_root(result, *, direct):
+def _bind_root(result):
     native = NativeBindings(result["worker"], result["device_ids"], core_ids=result["physical_cores"])
     for name, child_deployment, binding in (
         ("hc", hc_qa, result["hc"]),
@@ -139,7 +139,7 @@ def prepare(
     batch,
     inputs,
     *,
-    device_ids=(0, 1, 2, 3),
+    device_ids=(0,),
     group_ids=(2, 4, 7),
     rms_epsilon=1e-20,
     window_rms_epsilon=1e-20,
@@ -151,8 +151,7 @@ def prepare(
     """Prepare original MLA dependencies and native pending delivery storage."""
     worker = batch.worker
     inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
-    direct = worker.level == 2
-    query_layout = tuple(row[:16] for row in core_lists(qa_cores, 20)) if query_cores is None else query_cores
+    query_layout = tuple(row[:16] for row in logical_core_rows(qa_cores, 20)) if query_cores is None else query_cores
     kv_layout = kv_cores
     physical, qa_cores, query_cores, kv_cores, child_memories = _front_sites(
         worker, device_ids, core_ids, qa_cores, query_cores, kv_cores
@@ -360,7 +359,7 @@ def prepare(
     result["outputs"]["qa_scales"] = qa["outputs"]["qr_scales"]
     result["hc_frames"] = result["outputs"]["hc_frames"]
     result["front_offsets"] = result["outputs"]["front_offsets"]
-    _bind_root(result, direct=direct)
+    _bind_root(result)
     return result
 
 

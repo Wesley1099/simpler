@@ -27,7 +27,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     orchestration::Composition graph;
     orchestration::Tasks ready;
     if (native_bindings::pool(root)->value.tensor_count()) {
-        const auto compression = orchestration::Panels{
+        const auto compression = orchestration::RankSegments{
             {native_bindings::compressor0(root), native_bindings::compressor1(root), native_bindings::compressor2(root),
              native_bindings::compressor3(root)}
         };
@@ -36,33 +36,33 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
         if (rows != 4 && rows != 8) throw std::invalid_argument("invalid writeback compression format");
         const auto format = rows == 8 ? compressor::Format{60, 40, 8} : compressor::Format{61, 320, 4};
         const auto &home = pool->value.tensor(0).ref();
-        ready = compressor::deploy_direct(graph, compression.args(), format, home.buffer.addr + home.start_offset);
+        ready = compressor::deploy(graph, compression.args(), format, home.buffer.addr + home.start_offset);
     }
     auto key = native_bindings::key(root), probe = native_bindings::probe(root);
     ready = k::deploy(graph, key->value, ready, true);
-    ready = compressor_writeback::deploy_direct(graph, probe->value, ready);
+    ready = compressor_writeback::deploy(graph, probe->value, ready);
     if (native_bindings::next_key(root)->value.tensor_count()) {
         auto following = native_bindings::next_key(root), next = native_bindings::next_probe(root);
         ready = k::deploy(graph, following->value, ready, true);
-        ready = compressor_writeback::deploy_direct(graph, next->value, ready);
+        ready = compressor_writeback::deploy(graph, next->value, ready);
     }
     if (native_bindings::scan0(root)->value.tensor_count()) {
         auto weights = native_bindings::idx_weights(root);
-        const auto projected_w = graph.call(weights->value, weights::submit_direct);
-        const auto qb = orchestration::Panels{
+        const auto projected_w = graph.call(weights->value, weights::submit);
+        const auto qb = orchestration::RankSegments{
             {native_bindings::idx_qb0(root), native_bindings::idx_qb1(root), native_bindings::idx_qb2(root),
              native_bindings::idx_qb3(root)}
         };
-        const auto projected_q = q::deploy_direct(graph, qb.args(), {});
-        const auto post = orchestration::Panels{
+        const auto projected_q = q::deploy(graph, qb.args(), {});
+        const auto post = orchestration::RankSegments{
             {native_bindings::idx_post0(root), native_bindings::idx_post1(root), native_bindings::idx_post2(root),
              native_bindings::idx_post3(root)}
         };
-        const auto projected = q::deploy_direct(graph, post.args(), orchestration::joined(projected_q, projected_w));
-        const auto scan = orchestration::Panels{
+        const auto projected = q::deploy(graph, post.args(), orchestration::joined(projected_q, projected_w));
+        const auto scan = orchestration::RankSegments{
             {native_bindings::scan0(root), native_bindings::scan1(root), native_bindings::scan2(root),
              native_bindings::scan3(root)}
         };
-        retrieval::deploy_direct(graph, scan.args(), orchestration::joined(ready, projected));
+        retrieval::deploy(graph, scan.args(), orchestration::joined(ready, projected));
     }
 }

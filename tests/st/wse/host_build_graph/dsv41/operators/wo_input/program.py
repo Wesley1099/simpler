@@ -18,10 +18,10 @@ from simpler.wse import SramOperand
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common.host_binding import encode_bf16, join_panels, physical_core_words, preparation
+from ...common.host_binding import encode_bf16, physical_core_words, preparation
 from ...common.rotation import RotationReplica
 from ...common.tensor_transfer import Endpoint
-from ...common.topology import direct_device_ids, physical_core_id, placement_override
+from ...common.topology import single_device_ids, physical_core_id, placement_override
 from .kernels.orchestration import deploy as binder
 from .kernels.orchestration import layout as L
 
@@ -58,7 +58,7 @@ def _encode(value, name):
 
 def prepare(worker, inputs, *, device_ids=None, placement=None, batch=None, group_id=0):
     """Bind resident sources or encode the Host fields directly for their consumers."""
-    device_ids = direct_device_ids(worker, device_ids)
+    device_ids = single_device_ids(worker, device_ids)
     placement = placement_override(placement)
     attention = _encode(inputs["attention"], "attention")
     rotation = inputs["rotation"]
@@ -117,7 +117,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, attention_count=0)
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     binary = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
     return ChipCallable.build(
-        signature=([D.INOUT] * 16 + [D.IN] * (16 + attention_count)) * 4 + [D.SCALAR] * 20,
+        signature=[D.INOUT] * 64 + [D.IN] * (64 + attention_count) + [D.SCALAR] * 14,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=binary,
@@ -141,5 +141,20 @@ def resident_outputs(binding, completion=None):
 def launch_device(worker, handle, binding, config=None):
     if worker is not binding["batch"].worker:
         raise ValueError("SRAM binding belongs to another Worker")
-    panels = arguments(binding, group_id=binding["group_id"], explicit_placement=True)
-    return binding["batch"].launch(handle, join_panels(panels), config)
+    root = TaskArgs()
+    for row in binding["windows"]:
+        for address in row:
+            root.add_tensor(address.tensor((L.ARENA,), DataType.UINT8), TensorArgType.INOUT)
+    for row in binding["rotation"]:
+        for tensor in row:
+            root.add_tensor(tensor.tensor, TensorArgType.INPUT)
+    for tensor in binding["attention"]:
+        root.add_tensor(tensor.tensor, TensorArgType.INPUT)
+    root.add_scalar(binding["group_id"])
+    root.add_scalar(len(binding["attention"]))
+    for remote in binding["remote"]:
+        root.add_scalar(remote | (int(binding.get("local_packets", False)) << 16))
+    for cores in binding["cores"]:
+        for word in physical_core_words(cores[:16]):
+            root.add_scalar(word)
+    return binding["batch"].launch(handle, root, config)

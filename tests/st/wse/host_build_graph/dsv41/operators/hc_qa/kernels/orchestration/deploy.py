@@ -49,7 +49,7 @@ def _sources(batch, inputs, devices):
     sources = {}
     for name, endpoints in resident.items():
         if any(e.device_id != devices[e.child] for e in endpoints):
-            raise ValueError(f"HC {name} source Device differs from its Worker child")
+            raise ValueError(f"HC {name} source Device differs from the selected Device")
         _, dtype, shard = SPECS[name]
         sources[name] = [
             batch.input(e.tensor(shapes=shard, dtype=dtype), child=e.child, core=e.core) for e in endpoints
@@ -57,7 +57,7 @@ def _sources(batch, inputs, devices):
     return sources
 
 
-def _group(cores, rms_epsilon, group_id, inputs, pending_x, *, direct=False):
+def _group(cores, rms_epsilon, group_id, inputs, pending_x):
     if pending_x and inputs["x"] is not None:
         raise ValueError("pending HC residual cannot also name a source")
     if not np.isfinite(rms_epsilon) or rms_epsilon <= 0:
@@ -76,7 +76,7 @@ def _register_results(batch, view):
 def prepare(batch, inputs, *, device_ids, cores, rms_epsilon, group_id, pending_x=False):
     devices = tuple(device_ids)
     direct = batch.worker.level == 2
-    rows = _group(cores, rms_epsilon, group_id, inputs, pending_x, direct=direct)
+    rows = _group(cores, rms_epsilon, group_id, inputs, pending_x)
     sources = _sources(batch, inputs, devices)
     memories = (batch.worker.device_memory(),)
     flat, cleanup = allocate_frames(batch, memories, (tuple(core for row in rows for core in row),), ARENA_BYTES + 3200)

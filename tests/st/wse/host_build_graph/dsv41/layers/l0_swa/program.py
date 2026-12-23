@@ -18,7 +18,7 @@ from simpler.task_interface import CallConfig
 from ...common.host_binding import preparation, validate
 from ...common.orchestration.native_arguments import NativeBindings
 from ...common.tensor_transfer import Endpoint
-from ...common.topology import CORES, direct_device_ids, physical_core_id
+from ...common.topology import CORES, single_device_ids, physical_core_id
 from ...operators.engram import program as engram_program
 from ...operators.ffn import program as ffn_program
 from ...operators.gate import program as gate_program
@@ -112,8 +112,8 @@ def create_binding(
     extra_placements=(),
 ):
     config = config or CallConfig()
-    devices = direct_device_ids(worker, device_ids)
-    placements = validate_stage_placements(stage_placements, direct=True)
+    devices = single_device_ids(worker, device_ids)
+    placements = validate_stage_placements(stage_placements)
     default_cores = tuple(physical_core_id(o) for o in range(CORES))
     overrides = (core for row in (*placements.values(), *extra_placements) if row is not None for core in row)
     bindings = NativeBindings(worker, devices, core_ids=tuple(dict.fromkeys((*default_cores, *overrides))))

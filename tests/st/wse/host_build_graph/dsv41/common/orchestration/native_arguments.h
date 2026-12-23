@@ -116,7 +116,7 @@ struct NativeArguments {
         if (signature != expected) throw std::invalid_argument("direct native Args differ from original Host bindings");
     }
 };
-struct Panels {
+struct RankSegments {
     std::array<std::unique_ptr<NativeArguments>, 4> values;
     std::array<const ChipTaskArgs *, 4> args() const {
         return {&values[0]->value, &values[1]->value, &values[2]->value, &values[3]->value};

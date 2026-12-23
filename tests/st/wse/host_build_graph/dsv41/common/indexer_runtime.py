@@ -44,15 +44,15 @@ def read_image(batch, regions=(), *, exchanges=(), operands=(), borrowed=()):
     return image
 
 
-def empty(device_count=4):
+def empty(device_count=1):
     return tuple(TaskArgs() for _ in range(device_count))
 
 
-def arguments(exchange, device_count=4):
+def arguments(exchange, device_count=1):
     return exchange.arguments if exchange is not None else empty(device_count)
 
 
-def local(args, device_count=4):
+def local(args, device_count=1):
     return (args, *empty(device_count - 1))
 
 
@@ -94,11 +94,14 @@ class Root:
         images,
         operands=(),
         dependencies=(),
-        children=(0, 1, 2, 3),
+        children=(0,),
         core_ids=None,
         exchanges=(),
     ):
         self.batch = batch
+        if len(tuple(devices)) != 1:
+            raise ValueError("DSv4.1 Indexer roots require one Device")
+        devices = tuple(devices)
         if core_ids is not None:
             peers = (core for plan in exchanges if plan is not None for core in plan.rows[0])
             core_ids = tuple(dict.fromkeys((*core_ids, *peers)))
@@ -112,12 +115,8 @@ class Root:
         self.tasks = self.abi.seal(batch, dependencies=dependencies)
         self.kernels = tuple(kernels.items())
         self.children = tuple(children)
-        if (
-            not self.children
-            or sorted(set(self.children)) != list(self.children)
-            or not set(self.children) <= set(range(len(devices)))
-        ):
-            raise ValueError("one Indexer dispatch per participating Device required")
+        if self.children != (0,):
+            raise ValueError("DSv4.1 Indexer roots require one logical dispatch child")
         self.images = tuple(images)
         self.reader_cleanup = ExitStack()
         batch.callback(self.reader_cleanup.close)

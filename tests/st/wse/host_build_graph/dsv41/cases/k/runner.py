@@ -41,7 +41,7 @@ def compare_exact(actual, expected, *, exact=False):
     np.testing.assert_array_equal(actual, expected)
 
 
-def _binding_mode(worker, inputs, mode, memories, *, device_ids=(0, 1, 2, 3)):
+def _binding_mode(worker, inputs, mode, memories, *, device_ids=(0,)):
     """Keep the original pipeline operands; adapt only resident binding/ready edges."""
 
     prepared = dict(inputs)

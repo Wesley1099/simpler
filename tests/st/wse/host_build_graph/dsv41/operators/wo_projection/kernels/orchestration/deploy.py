@@ -60,9 +60,9 @@ def _assign(slots, pairs):
         raise ValueError("WO requires distinct producer owners")
     assigned = [None] * len(slots)
     vacant = []
-    for child in range(4):
-        # Every local pair saves the same 33,792 bytes. All 20 reduction owners are eligible.
-        local = range(child, len(slots), 4)
+    for segment in range(4):
+        # Every region-local pair saves the same 33,792 bytes. All 20 reduction owners are eligible.
+        local = range(segment, len(slots), 4)
         selected = sorted(local, key=lambda i: slots[i] not in owners)[:16]
         for slot in selected:
             if slots[slot] in owners:

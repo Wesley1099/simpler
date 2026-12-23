@@ -48,12 +48,12 @@ class Layout:
         return self.sites
 
 
-def positions(inputs, *, direct=False):
+def positions(inputs):
     opts = inputs["options"]
     start = opts["index_start"]
     if opts["index_ratio"] != 1 or type(start) is not int or not 0 <= start <= 131072 - 8:
         raise ValueError("invalid C1 history position")
-    sites = tuple(tuple(owner_site(owner, direct) for owner in group) for group in LI_GROUPS)
+    sites = tuple(tuple(owner_site(owner) for owner in group) for group in LI_GROUPS)
     rescan = opts["layer"] == 24
     rows = tuple(tuple(f.rows for f in partition(start + t + 1, rescan=rescan)) for t in range(8))
     return Layout(start, sites, rows, tuple(group[0] for group in sites), frozenset((0, i) for i in range(8)))
@@ -104,7 +104,7 @@ class Indexed:
 
 
 def start_front(binding, inputs):
-    layout = positions(inputs, direct=binding.worker.level == 2)
+    layout = positions(inputs)
     retrieval.check_scan_groups(layout.sites, layer_barrier=True)
     front = prepare_front(binding, dict(inputs, compensated_wq_b=True), scan_plan=layout)
     return layout, front

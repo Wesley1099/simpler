@@ -41,7 +41,7 @@ def _norm(batch, front, devices):
     result = []
     for i in range(80):
         panel = i % 4
-        child = 0 if len(devices) == 1 else panel
+        child = 0
         core = hc["cores"][panel][i // 4]
         address = hc["allocations"][panel][core] + FIELDS["norm"][0]
         tensor = descriptor["windows"][panel][core]

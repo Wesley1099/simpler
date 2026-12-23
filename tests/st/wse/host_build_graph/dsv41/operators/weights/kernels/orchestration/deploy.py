@@ -17,7 +17,7 @@ from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from .....common import fixed_global_regions as storage
 from .....common import host_binding, indexer_exchange, indexer_runtime, peer_binding
-from .....common.deployment import allocate_frames, pack_core_list
+from .....common.deployment import allocate_frames
 from .....common.host_binding import physical_core_words
 from .....common.tensor_transfer import Endpoint
 from .....common.topology import CORES, physical_core_id
@@ -62,7 +62,7 @@ def _resident_slots(norm):
     return tuple(chosen)
 
 
-def _locations(inputs, placement, norm, *, direct=False):
+def _locations(inputs, placement, norm):
     members, owner = mapping(inputs)
     count = inputs.get("resident_cores", 120)
     if type(count) is not int or not 80 <= count <= 120 or max(members) >= count:
@@ -84,15 +84,10 @@ def _locations(inputs, placement, norm, *, direct=False):
     return members, members.index(owner), slots, (tuple(range(L.RANKS)),)
 
 
-def _arguments(placement, ranks, arenas, operands, devices, kernel, group):
-    if len(devices) == 1:
-        cores = tuple(core for _, core in placement)
-        baseline = tuple(physical_core_id(30 * (rank % 4) + rank // 4) for rank in range(L.RANKS))
-        scalars = (kernel, group, *(() if cores == baseline else physical_core_words(cores)))
-    else:
-        scalars = [L.BLOCKS, 0, kernel, group, *devices]
-        for row in ranks:
-            scalars.extend(pack_core_list(placement[r][1] for r in row))
+def _arguments(placement, ranks, arenas, operands, kernel, group):
+    cores = tuple(core for _, core in placement)
+    baseline = tuple(physical_core_id(30 * (rank % 4) + rank // 4) for rank in range(L.RANKS))
+    scalars = (kernel, group, *(() if cores == baseline else physical_core_words(cores)))
     result = []
     for row in ranks:
         a = TaskArgs()
@@ -293,9 +288,8 @@ def prepare(
     if batch.worker is not worker or ("input_source" in inputs and source is None):
         raise ValueError("weights requires validated inputs in this Worker batch")
     norm = _normalized(worker, batch, norm_operands, projection, source)
-    direct = worker.level == 2
     memories = (worker.device_memory(),)
-    members, owner, slots, ranks = _locations(inputs, placement, norm, direct=direct)
+    members, owner, slots, ranks = _locations(inputs, placement, norm)
     fixtures = inputs["fixtures"]
     if len(fixtures) != 80:
         raise ValueError("one logical input per member required")
@@ -377,7 +371,7 @@ def prepare(
         plans,
         arenas,
         full,
-        _arguments(slots, ranks, arenas, operands, devices, kernel, group_id),
+        _arguments(slots, ranks, arenas, operands, kernel, group_id),
         tuple(targets),
         tuple(partials),
         tuple(reduced),

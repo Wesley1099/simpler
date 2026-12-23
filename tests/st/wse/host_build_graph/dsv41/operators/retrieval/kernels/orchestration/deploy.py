@@ -33,12 +33,9 @@ from .....common.index_scan_inputs import (
 from .....common.index_traffic import track_transfers
 from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
-from .....common.topology import REGION_CORES, direct_device_ids, owner_site, placement_override
+from .....common.topology import REGION_CORES, single_device_ids, owner_site, placement_override
 from . import layout as L
 from .cache import PoolUpload, bind_cache, cache_operand, plan_cache
-
-DEVICE_IDS = (0, 1, 2, 3)
-
 
 def check_scan_groups(token_sites, *, lanes=1, layer_barrier=False):
     """Account for the K138 token Groups and the optional whole-layer barrier."""
@@ -207,8 +204,8 @@ def _scan_blocks(start, ratio):
     return ((start + 8) // ratio + 7) // 8
 
 
-def _scan_placement(inputs, physical, *, direct):
-    """Preserve the projected logical order within each Device-local token group."""
+def _scan_placement(inputs, physical):
+    """Preserve projected logical order within each token's region group."""
     placement = {}
     for token, group in enumerate(LI_GROUPS):
         for stripe, owner in enumerate(group):
@@ -218,10 +215,10 @@ def _scan_placement(inputs, physical, *, direct):
                     raise ValueError("scan Q requires an actual projected Endpoint")
                 placement[token, stripe] = query.child, query.core
             else:
-                placement[token, stripe] = owner_site((owner), direct, physical)
+                placement[token, stripe] = owner_site(owner, physical)
         if len({placement[token, stripe][0] for stripe in range(15)}) != 1:
             raise ValueError("the fifteen stripes of each scan token must share one Device")
-    if set(placement.values()) != _scan_cores(physical, direct):
+    if set(placement.values()) != _scan_cores(physical):
         raise ValueError("projected Q must cover all 120 scan Cores exactly once")
     return placement
 
@@ -244,14 +241,13 @@ def _candidate_headers(cand_pool, start, ratio):
     return headers
 
 
-def _scan_cores(physical, direct):
-    return {owner_site((r), direct, physical) for r in range(CORES)}
+def _scan_cores(physical):
+    return {owner_site(r, physical) for r in range(CORES)}
 
 
 def _projected_placement(worker, inputs, physical, projection, c1):
-    direct = worker.level == 2
     if projection is None:
-        return _scan_placement(inputs, physical, direct=direct)
+        return _scan_placement(inputs, physical)
     if (
         inputs["ratio"] != (1 if c1 else 2)
         or inputs["start"] != projection.layout.start
@@ -262,7 +258,7 @@ def _projected_placement(worker, inputs, physical, projection, c1):
     projection.validate(worker, inputs)
     placement = {(t, s): x for t, row in enumerate(projection.layout.sites) for s, x in enumerate(row)}
     if set(placement) != {(t, s) for t in range(8) for s in range(L.STRIPES)} or set(placement.values()) != _scan_cores(
-        physical, direct
+        physical
     ):
         raise ValueError("in-graph Scan does not cover all physical Cores")
     if c1 and any(
@@ -295,7 +291,7 @@ def _fixed_destinations(memories, devices, workspace_offset, placement, pool_off
 
 
 def _scan_scope(worker, device_ids, inputs):
-    devices = direct_device_ids(worker, device_ids)
+    devices = single_device_ids(worker, device_ids)
     memories = (worker.device_memory(),)
     physical = placement_override(inputs.get("core_ids"))
     return devices, memories, physical
@@ -307,7 +303,6 @@ def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=None, workspace
     if type(workspace_offset) is not int or workspace_offset < 0 or workspace_offset % 4:
         raise ValueError("Scan page and header words need a nonnegative aligned base")
     devices, memories, physical = _scan_scope(worker, device_ids, inputs)
-    direct = worker.level == 2
     ratio, start = inputs["ratio"], inputs["start"]
     blocks = _scan_blocks(start, ratio)
     cand_pool = inputs.get("cand_pool")
@@ -323,8 +318,10 @@ def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=None, workspace
         not c1 or ratio != 1 or rescan or type(pool_offset) is not int or pool_offset < 0 or pool_offset % 4
     ):
         raise ValueError("candidate_offset requires a full C1 scan and an aligned SRAM destination")
-    sites = tuple(owner_site((r), direct, physical) for r in range(8))
-    if "index_cache" not in inputs and "scan_q" not in inputs and inputs.get("scope_owners") is None:
+    sites = tuple(owner_site(r, physical) for r in range(8))
+    if inputs.get("scope_owners") is not None:
+        raise ValueError("scope_owners is not supported by single-device Retrieval")
+    if "index_cache" not in inputs and "scan_q" not in inputs:
         sites = L.host_cache_sites(inputs, placement, headers=headers)
     sp, sources, live, cache_writes = plan_cache(
         worker,
@@ -741,7 +738,7 @@ def _directories(batch, plan, frames, arenas, views, addresses, immutable):
     actual = {}
     replicas = {(v.child, v.core): rank for rank, v in views["split_k"].items()}
     placement = plan.inputs.get("core_ids")
-    owners = {owner_site(owner, True, placement): owner for owner in range(CORES)}
+    owners = {owner_site(owner, placement): owner for owner in range(CORES)}
     local = {x.site for x in frames.values() if x.fragment.rows}
     # Share nonlocal reads across the replicas which have no scoring reader at their own site.
     remote = iter(sorted(rank for site, rank in replicas.items() if site not in local)) if plan.rescan else iter(())
@@ -835,7 +832,7 @@ def _collect_outputs(plan, outputs, addresses, frames, arenas):
     return ranges
 
 
-def _arguments(arenas, fields, *, direct):
+def _arguments(arenas, fields):
     tasks = []
     for panel in range(4):
         task = TaskArgs()
@@ -847,7 +844,7 @@ def _arguments(arenas, fields, *, direct):
             task.add_tensor(a.tensor(), TensorArgType.INOUT)
             for value in fields[key]:
                 task.add_tensor(value, TensorArgType.INPUT)
-        default = tuple(owner_site(o, True)[1] for row in LI_GROUPS[2 * panel : 2 * panel + 2] for o in row)
+        default = tuple(owner_site(o)[1] for row in LI_GROUPS[2 * panel : 2 * panel + 2] for o in row)
         words = () if tuple(cores) == default else host_binding.physical_core_words(cores)
         for word in words:
             task.add_scalar(word)
@@ -937,7 +934,7 @@ def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_rec
         batch,
         cleanup,
         terminals,
-        _arguments(arenas, fields, direct=batch.worker.level == 2),
+        _arguments(arenas, fields),
         outputs,
         addresses,
         ranges,

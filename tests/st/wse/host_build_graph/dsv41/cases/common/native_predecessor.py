@@ -27,7 +27,7 @@ from ...common.deployment import (
     FA_GROUPS,
     LI_GROUPS,
     SOURCE_REVISION,
-    balanced_expert_placement,
+    expert_owners,
     coordinate,
 )
 from ...common.topology import DEVICE_CORES, physical_core_id
@@ -140,7 +140,7 @@ def layer_output_owners(layer, case):
 
 def _logical_location(name, rank, experts):
     if name.startswith("slot"):
-        return experts[rank][:2]
+        return (0, experts[rank]) if isinstance(experts[rank], int) else experts[rank][:2]
     if name in ("window", "selected_positions", "candidate_blocks", "cand_pool"):
         child, row, column = coordinate(rank)
         return child, row * COLUMNS + column
@@ -155,7 +155,7 @@ def _logical_location(name, rank, experts):
 def _location(name, rank, experts, *, direct):
     child, core = _logical_location(name, rank, experts)
     if direct:
-        return 0, physical_core_id(30 * child + core)
+        return 0, core if name.startswith("slot") else physical_core_id(30 * child + core)
     return child, core
 
 
@@ -181,10 +181,8 @@ def _validate_index_records(layer, case, records, expected, topology):
     if records.keys() != owners.keys() or expected.keys() != owners.keys():
         raise ValueError("native predecessor requires every original Indexer layer observation")
     physical = {}
-    direct = len(topology) == 1
-    experts = (
-        balanced_expert_placement() if direct else balanced_expert_placement([item["device_id"] for item in topology])
-    )
+    direct = True
+    experts = expert_owners()
     for name, ranks in owners.items():
         record = records[name]
         value = expected[name]
@@ -312,8 +310,8 @@ def _preflight_l2(case, binding, fields, expected, profile, topology, target, pr
     devices = tuple(item["device_id"] for item in topology)
     if devices != tuple(binding.device_ids) or owners.keys() != fields.keys():
         raise ValueError("L2 terminal roster or topology differs")
-    direct = binding.worker.level == 2
-    experts = balanced_expert_placement() if direct else balanced_expert_placement(devices)
+    direct = True
+    experts = expert_owners()
     for name, ranks in owners.items():
         if tuple(ranks) != tuple(fields[name]["owners"]):
             raise ValueError(f"{name}: terminal owner order differs")

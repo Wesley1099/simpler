@@ -20,7 +20,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 from ...common.host_binding import encode_bf16, preparation, resident_dependencies
 from ...common.orchestration.native_arguments import NativeBindings
 from ...common.rotation import bf16_rotation
-from ...common.topology import CORES, direct_device_ids, physical_core_id, placement_override
+from ...common.topology import CORES, single_device_ids, physical_core_id, placement_override
 from .kernels.orchestration import deploy as deployment
 from .kernels.orchestration.deploy import arguments
 
@@ -50,7 +50,7 @@ def prepare(
     resident=None,
     upstream=None,
 ):
-    device_ids = direct_device_ids(worker, device_ids)
+    device_ids = single_device_ids(worker, device_ids)
     cores = placement_override(cores)
     inputs = dict(inputs)
     if "paths" in inputs:
@@ -95,7 +95,7 @@ def prepare(
         core_ids = tuple(physical_core_id(owner, cores) for owner in range(CORES))
         abi = NativeBindings(worker, device_ids, core_ids=core_ids)
         for shard in range(4):
-            abi.add(f"panel{shard}", (arguments(result, shard),))
+            abi.add(f"segment{shard}", (arguments(result, shard),))
         result["bindings"], result["root_args"] = abi, abi.seal(active, dependencies=deps)
         return result
 

@@ -9,43 +9,58 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "deploy.h"
-#include "../../../../common/orchestration/native_arguments.h"
+#include "../../../../common/core_map.h"
+
+namespace dsv41::engram {
+inline constexpr unsigned directory(unsigned rank) { return (rank < 4 ? 80 : 4) * 40; }
+}  // namespace dsv41::engram
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
     return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
-    constexpr unsigned Owners = 80, PanelBlocks = 20;
-    if (root.tensor_count() != 3 * Owners || root.scalar_count() != 1 + Owners / 8)
+    constexpr unsigned Owners = 80, Shard = 4096;
+    if ((root.tensor_count() != Owners && root.tensor_count() != 2 * Owners) || root.scalar_count() != 12)
         throw std::invalid_argument("invalid standalone Engram arguments");
-    constexpr uint32_t Shard = 4096;
-    std::array<std::unique_ptr<dsv41::orchestration::NativeArguments>, 4> panels;
-    for (unsigned segment = 0; segment < panels.size(); ++segment) {
-        auto panel = std::make_unique<dsv41::orchestration::NativeArguments>(4 * PanelBlocks);
-        for (unsigned i = 0; i < PanelBlocks; ++i) {
-            const unsigned rank = segment * PanelBlocks + i, slot = 3 * rank;
-            const auto &frame = root.tensor(slot).ref();
-            if (frame.nbytes() <= Shard || frame.nbytes() > UINT32_MAX)
-                throw std::invalid_argument("invalid standalone Engram Frame");
-            const uint32_t arena = frame.nbytes() - Shard;
-            panel->tensor(4 * i, root, slot, 0, DataType::UINT8, {arena}, {1}, TensorArgType::INOUT);
-            panel->tensor_ref(4 * i + 1, root, slot + 1, TensorArgType::INPUT);
-            panel->tensor_ref(4 * i + 2, root, slot + 2, TensorArgType::INPUT);
-            panel->tensor(4 * i + 3, root, slot, arena, DataType::UINT8, {Shard}, {1}, TensorArgType::INOUT);
-        }
-        panel->value.add_scalar(0u, root.scalar<unsigned>(0), segment * PanelBlocks);
-        for (unsigned i = 0; i < PanelBlocks; i += 8) {
-            uint64_t word = 0;
-            for (unsigned j = 0; j < 8 && i + j < PanelBlocks; ++j) {
-                const unsigned rank = segment * PanelBlocks + i + j;
-                const auto core = (root.scalar<uint64_t>(1 + rank / 8) >> (8 * (rank % 8))) & 255;
-                word |= core << (8 * j);
-            }
-            panel->value.add_scalar(word);
-        }
-        panels[segment] = std::move(panel);
+    const auto device = rt_wse_device_id();
+    const auto observe = root.scalar<unsigned>(0);
+    const auto external_x = root.scalar<unsigned>(1);
+    if (external_x != (root.tensor_count() == 2 * Owners)) throw std::invalid_argument("invalid Engram x mode");
+    std::vector<CoreTaskArgs> blocks(Owners);
+    std::vector<std::array<Tensor, 4>> views(Owners);
+    std::vector<wse::GroupEndpoint> members;
+    WseLaunchSpec launch;
+    launch.thread_num = 4;
+    launch.group_ids = {0};
+    for (unsigned rank = 0; rank < Owners; ++rank) {
+        const auto &frame = root.tensor(rank * (external_x + 1)).ref();
+        if (frame.nbytes() <= Shard || frame.nbytes() > UINT32_MAX)
+            throw std::invalid_argument("invalid standalone Engram Frame");
+        const auto directory = dsv41::engram::directory(rank);
+        const auto extra = external_x ? Shard : 2 * Shard;
+        if (frame.nbytes() <= directory + extra) throw std::invalid_argument("invalid Engram Frame extent");
+        const uint32_t arena = frame.nbytes() - directory - extra;
+        const auto core = dsv41::physical_core_id(root, 2, rank, 30 * (rank % 4) + rank / 4);
+        for (unsigned pe = 0; pe < 4; ++pe)
+            members.push_back({device, core, pe});
+        auto &v = views[rank];
+        v[0] = frame.slice(0, 0, arena);
+        v[1] = external_x ? root.tensor(2 * rank + 1).ref() : frame.slice(0, arena + Shard, Shard);
+        v[2] = frame.slice(0, frame.nbytes() - directory, directory);
+        v[3] = frame.slice(0, arena, Shard);
+        for (auto &tensor : v) tensor.manual_dep = true;
+        auto &block = blocks[rank];
+        block.add_inout(v[0]);
+        block.add_input(v[1], v[2]);
+        block.add_inout(v[3]);
+        block.add_scalar(0u, rank, device, observe);
+        launch.placement.emplace_back(core);
+        launch.block_args.push_back(&block);
     }
-    dsv41::orchestration::Composition graph;
-    dsv41::engram::deploy_direct(graph, {&panels[0]->value, &panels[1]->value, &panels[2]->value, &panels[3]->value});
+    dsv41::orchestration::define_group(0, members, true);
+    CoreTaskArgs invocation;
+    invocation.launch_spec.set_block_num(Owners);
+    invocation.launch_spec.set_require_sync_start(true);
+    dsv41::orchestration::submit(104, invocation, launch);
 }

@@ -15,8 +15,6 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ro
     return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
-    std::array<ChipTaskArgs, 4> panels;
-    dsv41::orchestration::unpack_role_arguments(root, panels);
     dsv41::orchestration::Composition graph;
-    dsv41::ffn::deploy_direct(graph, {&panels[0], &panels[1], &panels[2], &panels[3]});
+    dsv41::ffn::deploy(graph, root);
 }

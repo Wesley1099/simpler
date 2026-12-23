@@ -21,5 +21,5 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
          p2 = native_bindings::storage2(root), p3 = native_bindings::storage3(root);
     std::array<const ChipTaskArgs *, 4> parts = {&p0->value, &p1->value, &p2->value, &p3->value};
     dsv41::orchestration::Composition graph;
-    dsv41::sparse_attn::deploy_direct(graph, parts);
+    dsv41::sparse_attn::deploy(graph, parts);
 }

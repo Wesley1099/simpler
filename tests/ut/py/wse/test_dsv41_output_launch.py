@@ -40,7 +40,8 @@ from tests.st.wse.host_build_graph.dsv41.operators.wo_projection import program 
 )
 def test_invalid_group_rejected_during_argument_binding(operator, panel, options, reason):
     with pytest.raises(ValueError, match=reason):
-        operator.arguments({}, *panel, **options)
+        builder = operator._rank_segment_arguments if operator in (gate, ffn) else operator.arguments
+        builder({}, *panel, **options)
 
 
 def test_layer_rejects_old_callable_with_the_same_signature():

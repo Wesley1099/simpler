@@ -251,4 +251,4 @@ def test_remapped_multilayer_outputs(request, wse_chain_worker, st_device_ids, w
             layouts["wo_projection"][30 * (rank % 4) + rank // 4] for rank in range(80)
         )
         for stage in ("gate", "ffn"):
-            assert stages[stage]["owners"] == expert_owners(st_device_ids, placement=layouts[stage])
+            assert stages[stage]["owners"] == expert_owners(placement=layouts[stage])

@@ -21,7 +21,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 from ...common import fixed_global_regions as storage
 from ...common import indexer_exchange, indexer_runtime
 from ...common.host_binding import resident_dependencies
-from ...common.topology import CORES, direct_device_ids, physical_core_id, placement_override
+from ...common.topology import CORES, single_device_ids, physical_core_id, placement_override
 from .kernels.orchestration import deploy
 from .kernels.orchestration.deploy import index_key_arguments
 from .kernels.orchestration.latent_binding import validate_latent_k64, validate_latent_source
@@ -84,7 +84,7 @@ def prepare(
     producer=(),
 ):
     """Prepare a standalone program. External completions precede the exclusive SRAM batch."""
-    devices = direct_device_ids(worker, device_ids)
+    devices = single_device_ids(worker, device_ids)
     placement = placement_override(placement)
     physical = tuple(physical_core_id(owner, placement) for owner in range(CORES))
     if "prefix_rows" in inputs:

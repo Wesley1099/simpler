@@ -16,8 +16,8 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ro
     return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
-    auto p0 = native_bindings::panel0(root), p1 = native_bindings::panel1(root), p2 = native_bindings::panel2(root),
-         p3 = native_bindings::panel3(root);
+    auto p0 = native_bindings::segment0(root), p1 = native_bindings::segment1(root), p2 = native_bindings::segment2(root),
+         p3 = native_bindings::segment3(root);
     dsv41::orchestration::Composition graph;
-    dsv41::hc_ffn::deploy_direct(graph, {&p0->value, &p1->value, &p2->value, &p3->value});
+    dsv41::hc_ffn::deploy(graph, {&p0->value, &p1->value, &p2->value, &p3->value});
 }

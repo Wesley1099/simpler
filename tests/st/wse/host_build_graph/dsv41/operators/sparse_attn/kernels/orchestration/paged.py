@@ -69,10 +69,10 @@ def _sources(batch, front, devices, name, shape, dtype):
     ):
         raise ValueError("attention producer belongs to another Worker or mapping")
     sources = {}
-    direct = len(devices) == 1
+    direct = True
     for group in FA_GROUPS:
         for owner in group:
-            child, core = owner_site(owner, direct, front.get("physical_cores"))
+            child, core = owner_site(owner, front.get("physical_cores"))
             panel = owner // 30
             source = descriptor["operands"][panel][core]
             endpoint = front.outputs[name][owner]
@@ -115,13 +115,13 @@ def _plan(batch, inputs, devices, cores):
     visible = np.asarray(inputs["visible"])
     if visible.shape != (8, 128) or visible.dtype.kind not in "iu" or np.any(visible < -1) or np.any(visible >= 256):
         raise ValueError("Window slots must be -1 or row indices in the producer's 256 records")
-    direct = len(devices) == 1
+    direct = True
     rows, sizes = [[] for _ in cores], [[] for _ in cores]
     roles = [0] * len(cores)
     plans = {}
     for t in range(8):
         panel = t // 2
-        child = 0 if direct else panel
+        child = 0
         selection = scan.selection[t]
         f = scan.frames[t, 0]
         if set(selection) != {f.merge, f.root} or any(
@@ -137,7 +137,7 @@ def _plan(batch, inputs, devices, cores):
         for h in (0, 1):
             root = roots[h]
             roles[panel] |= root << (20 + 3 * (2 * (t % 2) + h))
-            group = tuple(owner_site(o, direct, front.get("physical_cores")) for o in FA_GROUPS[2 * t + h])
+            group = tuple(owner_site(o, front.get("physical_cores")) for o in FA_GROUPS[2 * t + h])
             for lane in range(5):
                 key = t, h, lane
                 core = assigned[5 * h + lane]
@@ -199,8 +199,8 @@ def _pages(batch, memory, cleanup, plan, child, core, table, pages, initialized)
 
 
 def allocate_fields(batch, memories, rows, sizes, roles):
-    if len(memories) > 1:
-        return allocate_frames(batch, memories, rows, sizes)
+    if len(memories) != 1:
+        raise ValueError("paged attention requires one Device memory view")
     check_groups(rows, roles)
     flat, cleanup = allocate_frames(
         batch, memories, (tuple(k for row in rows for k in row),), (tuple(n for row in sizes for n in row),)
@@ -233,7 +233,6 @@ def fields(batch, inputs, devices, cores, memories, workspace, initialized):
         raise ValueError("paged attention requires a sink per head")
     plans, rows, sizes, roles = _plan(batch, inputs, devices, cores)
     frames, cleanup = allocate_fields(batch, memories, rows, sizes, roles)
-    direct = len(devices) == 1
     workspaces = {}
     for t, h, lane in plans:
         panel, local = t // 2, 10 * (t % 2) + 5 * h + lane
@@ -241,7 +240,7 @@ def fields(batch, inputs, devices, cores, memories, workspace, initialized):
     main = inputs["main_cache"]
     for (t, h, lane), plan in plans.items():
         panel, local = t // 2, 10 * (t % 2) + 5 * h + lane
-        child = 0 if direct else panel
+        child = 0
         address = workspaces[t, h, lane]
         core = rows[panel][local]
 

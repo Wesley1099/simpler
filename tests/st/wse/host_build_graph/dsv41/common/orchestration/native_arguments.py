@@ -24,6 +24,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 
 from ..fixed_global_regions import arguments as argument_snapshot
 from ..fixed_global_regions import native_span
+from ..topology import CORES, physical_core_id
 
 _reusable_callables = WeakKeyDictionary()
 
@@ -31,27 +32,23 @@ _reusable_callables = WeakKeyDictionary()
 class NativeBindings:
     """Describe field views relative to real fixed windows without reading payloads."""
 
-    def __init__(self, worker, device_ids, core_count=30, *, core_ids=None, reader_core_ids=()):
+    def __init__(self, worker, device_ids, core_count=CORES, *, core_ids=None, reader_core_ids=()):
         self.worker = worker
         self.devices = tuple(device_ids)
-        if core_ids is None:
-            if reader_core_ids:
-                raise ValueError("read-only Core windows require a direct binding")
-            cores = range(core_count)
-            self.memories = tuple(worker.device_memory(worker_id=i) for i in range(len(self.devices)))
-        else:
-            writers = tuple(core_ids)
-            cores = (*writers, *reader_core_ids)
-            if worker.level != 2 or len(self.devices) != 1 or not writers or len(set(cores)) != len(cores):
-                raise ValueError("direct native bindings require distinct Cores on one L2 Device")
-            core_count = len(writers)
-            self.memories = (worker.device_memory(),)
+        if worker.level != 2 or len(self.devices) != 1:
+            raise ValueError("DSv4.1 native bindings require one L2 Device")
+        writers = tuple(physical_core_id(owner) for owner in range(core_count)) if core_ids is None else tuple(core_ids)
+        cores = (*writers, *reader_core_ids)
+        if not writers or len(set(cores)) != len(cores):
+            raise ValueError("native bindings require distinct physical Cores on one Device")
+        core_count = len(writers)
+        self.memories = (worker.device_memory(),)
         self.windows = tuple(
             tuple(memory.get_base_addr(deviceid=device, coreid=core) for device in self.devices for core in cores)
             for memory in self.memories
         )
         if not self.devices or len(set(self.devices)) != len(self.devices) or not 0 < len(self.windows[0]) <= 256:
-            raise ValueError("native root requires distinct Devices and a bounded root-window ABI")
+            raise ValueError("native root requires one selected Device and a bounded root-window ABI")
         self._cores = core_count
         self._core_ids = tuple(cores)
         self._batch = self._tasks = None
@@ -71,6 +68,8 @@ class NativeBindings:
         return tuple(tensor for _, tensor in self._allocations.values())
 
     def _remember(self, child, value):
+        if child != 0:
+            raise ValueError("native SRAM allocations belong to the single selected Device")
         identity = value.buffer.identity
         if identity in self._allocations and self._allocations[identity][1].buffer != value.buffer:
             raise ValueError("conflicting native SRAM allocation descriptors")
@@ -93,9 +92,9 @@ class NativeBindings:
         self._planning(batch)
         for view in operands:
             batch.indirect_input(view)
-            if self.devices[view.child] != view.device:
-                raise ValueError("native operand Device differs from its Worker child")
-            local = self.memories[view.child].get_base_addr(coreid=view.core)
+            if view.child != 0 or self.devices[0] != view.device:
+                raise ValueError("native operand must belong to the selected Device")
+            local = self.memories[0].get_base_addr(coreid=view.core)
             if view.window.identity != local.identity or view.window.base != local.base:
                 raise ValueError("native operand uses another Core window")
             if view.tensor.buffer.identity == local.identity:
@@ -108,9 +107,9 @@ class NativeBindings:
         self._planning(batch)
         homes = tuple(home_tensors)
         writers = frozenset(writer_children)
-        if self._homes or any(self.external) or len(homes) != len(self.devices):
-            raise ValueError("one native home per Device must precede retained payloads")
-        if any(type(child) is not int or child not in range(len(homes)) for child in writers):
+        if self._homes or any(self.external) or len(homes) != 1:
+            raise ValueError("one native home must precede retained payloads")
+        if any(type(child) is not int or child != 0 for child in writers):
             raise ValueError("invalid native home writers")
         for child, (memory, tensor) in enumerate(zip(self.memories, homes, strict=True)):
             home = memory.get_base_addr(memory="global")
@@ -121,12 +120,7 @@ class NativeBindings:
                 or tensor.byte_offset != homes[0].byte_offset
                 or tensor != (home + tensor.byte_offset).tensor(tensor.shapes, DataType.UINT8)
             ):
-                raise ValueError("native home must be the same bounded UINT8 pool on every Device")
-            if (
-                len(self.devices) > 1
-                and memory.get_base_addr(coreid=0).identity != self.windows[child][self._cores * child].identity
-            ):
-                raise ValueError("native Device order differs from Worker child order")
+                raise ValueError("native home must be the bounded UINT8 pool on the selected Device")
         self._homes, self._writers = homes, writers
 
     def _admit_sram(self, child, value, window, tag):
@@ -210,15 +204,15 @@ class NativeBindings:
             raise ValueError("resource window slots must be nonnegative integer ABI positions")
         if nested:
             if arguments.worker is not self.worker or arguments.devices != self.devices:
-                raise ValueError("nested bindings must share their Worker and selected Devices")
+                raise ValueError("nested bindings must share their Worker and selected Device")
             self._nested[name] = arguments
             carriers = tuple(map(len, arguments.windows))
             for child, value in arguments._allocations.values():
                 self._remember(child, value)
             arguments = arguments.arguments()
         arguments = tuple(arguments)
-        if len(arguments) != len(self.devices):
-            raise ValueError("native binding requires one argument blueprint per Device")
+        if len(arguments) != 1:
+            raise ValueError("native binding requires one argument blueprint for the selected Device")
         records = []
         for child, args in enumerate(arguments):
             if any(slot >= args.tensor_count() for slot in window_slots):
@@ -263,17 +257,16 @@ class NativeBindings:
         if any(self.external):
             raise ValueError("sealed native operands require SRAM or the declared home")
         if self._homes:
-            domain = range(len(self.devices))
-            readers = set(domain if reader_children is None else reader_children)
+            readers = {0} if reader_children is None else set(reader_children)
             if (
-                any(type(c) is not int or c not in domain for c in readers)
+                any(type(c) is not int or c != 0 for c in readers)
                 or not (readers or self._writers)
                 or self._written != self._writers
                 or self._read != readers
             ):
                 raise ValueError("native root does not cover its actual home readers and writers")
         elif reader_children is not None:
-            raise ValueError("reader children require a declared home")
+            raise ValueError("reader selection requires a declared home")
         self._check_plans()
         rows = []
         for child, windows in enumerate(self.windows):
@@ -418,15 +411,13 @@ class NativeBindings:
         layout = self._layout()
         if self._tasks is not None and (self._retired or self._manifest != self._digest(layout)):
             raise ValueError("cannot compile stale native arguments")
-        manifest = dict(layout, namespace=namespace, direct=getattr(self.worker, "level", None) == 2)
+        manifest = dict(layout, namespace=namespace)
         output = Path(build_dir) / ("bindings-" + self._digest(manifest).hex())
         output.mkdir(parents=True, exist_ok=True)
-        direct = "true" if getattr(self.worker, "level", None) == 2 else "false"
         lines = [
             "#pragma once",
             f"namespace {namespace} {{",
             "using dsv41::orchestration::NativeArguments;",
-            f"inline constexpr bool direct_l2 = {direct};",
         ]
         for name, records in self.records.items():
             lines += [

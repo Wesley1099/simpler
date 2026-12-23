@@ -11,7 +11,7 @@
 
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from .....common.deployment import FrameInputs, allocate_frames, core_lists
+from .....common.deployment import FrameInputs, allocate_frames, logical_core_rows
 from .....common.host_binding import physical_core_words
 from .....common.host_binding import tensor_endpoint as endpoint
 from .....common.peer_binding import prepare_sram_peers
@@ -35,7 +35,7 @@ def prepare(  # noqa: PLR0912
     batch,
     inputs,
     *,
-    device_ids=(0, 1, 2, 3),
+    device_ids=(0,),
     query_cores=None,
     kv_cores=None,
     group_id=5,
@@ -46,11 +46,11 @@ def prepare(  # noqa: PLR0912
     devices = tuple(device_ids)
     memories = (worker.device_memory(),)
     query = tuple(
-        tuple(physical_core_id(30 * c + k, core_ids) for k in row) for c, row in enumerate(core_lists(query_cores, 16))
+        tuple(physical_core_id(30 * c + k, core_ids) for k in row) for c, row in enumerate(logical_core_rows(query_cores, 16))
     )
     kv = tuple(
         tuple(physical_core_id(30 * c + k, core_ids) for k in row)
-        for c, row in enumerate(core_lists(kv_cores, 10, first_core=20))
+        for c, row in enumerate(logical_core_rows(kv_cores, 10, first_core=20))
     )
     if any(set(q) & set(k) for q, k in zip(query, kv, strict=True)):
         raise ValueError("Q and KV must use disjoint physical Cores")
@@ -64,6 +64,15 @@ def prepare(  # noqa: PLR0912
     frames = tuple(flat[0][i : i + 26] for i in range(0, 104, 26))
     initial = FrameInputs(batch)
     allocations = tuple(dict(zip(row, frame, strict=True)) for row, frame in zip(rows, frames, strict=True))
+    full_frames = []
+    for rank in range(104):
+        if rank < 64:
+            index, shard = rank // 4, rank % 4
+        else:
+            index, shard = rank - 64, (rank - 64) % 4
+        local = index if rank < 64 else 16 + index
+        address = flat[0][shard * 26 + local]
+        full_frames.append(address.tensor((sizes[shard * 26 + local],), DataType.UINT8))
     windows = [{} for _ in rows]
     partials, tables = [], []
     activations = {name: [] for name in ("qr_input", "qr_scales", "hidden")}
@@ -154,6 +163,7 @@ def prepare(  # noqa: PLR0912
         activations=activations,
         rotations=replicas,
         windows=windows,
+        full_frames=tuple(full_frames),
         allocations=tuple(allocations),
         outputs=outputs,
         query_cores=query,

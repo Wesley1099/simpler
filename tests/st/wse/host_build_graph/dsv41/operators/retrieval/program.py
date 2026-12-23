@@ -20,7 +20,7 @@ from ...common import fixed_global_regions as storage
 from ...common import host_binding
 from ...common.exchange.native import upload
 from ...common.orchestration.native_arguments import NativeBindings
-from ...common.topology import direct_device_ids
+from ...common.topology import single_device_ids
 from ..sparse_attn import program as attention
 from ..sparse_attn.kernels.orchestration import reuse
 from .kernels.orchestration import deploy as deployment
@@ -61,7 +61,7 @@ def _chip(work_dir, source, signature, kernels):
 def build_device_program(work_dir, *, pto_isa_root=None):
     """One Chip call covers all eight tokens on the executing Device."""
     core = _core(work_dir, pto_isa_root, "single_device.cpp", [D.INOUT, D.IN, D.IN, D.SCALAR])
-    return _chip(work_dir, "single_device.cpp", [D.INOUT] * 120 + [D.IN] * 16 + [D.SCALAR] * 15, [(138, core)])
+    return _chip(work_dir, "orchestration.cpp", [D.INOUT] * 120 + [D.IN] * 16 + [D.SCALAR] * 15, [(138, core)])
 
 
 def children(*, build_dir, pto_isa_root=None):
@@ -81,14 +81,14 @@ def _bind_direct(scan, attention_binding=None):
     )
     if scan.page_operands:
         native.bind_operands(batch, scan.page_operands)
-    for panel, args in enumerate(scan.task_args):
-        native.add(f"scan{panel}", (args,))
+    for segment, args in enumerate(scan.task_args):
+        native.add(f"scan{segment}", (args,))
     if attention_binding is not None:
         native.bind_home(batch, attention_binding["pool_tensors"], writer_children=())
         native.bind_operands(batch, attention_binding["fixed_operands"])
     panels = (TaskArgs(),) * 4 if attention_binding is None else attention_binding["tasks"]
-    for panel, args in enumerate(panels):
-        native.add(f"attention{panel}", (args,))
+    for segment, args in enumerate(panels):
+        native.add(f"attention{segment}", (args,))
     scan.bindings = native
     scan.root_args = native.seal(batch)
 
@@ -141,7 +141,7 @@ def launch(worker, handle, binding, config):
 
 def prepare_reindex(worker, inputs, *, device_ids=None, workspace_offset=0, global_offset=0):
     """Prepare a rescan and attention as one transaction including all page and pool reads."""
-    devices = direct_device_ids(worker, device_ids)
+    devices = single_device_ids(worker, device_ids)
     plan = deployment.plan_scan(
         worker,
         inputs,

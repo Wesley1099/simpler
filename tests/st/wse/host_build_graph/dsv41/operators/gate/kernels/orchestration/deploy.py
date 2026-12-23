@@ -84,7 +84,7 @@ def _dispatch(plan, slot, lane, cap, routes, q, s):
     if remote:
         for name, data in (("external_q", q), ("external_s", s)):
             plan.put(name, b"".join(data[r, t].tobytes() for r, t in remote))
-    return role | len(rows) << 26
+    return role
 
 
 def _sources(local, batch, device_ids, pending):
@@ -107,7 +107,7 @@ def _sources(local, batch, device_ids, pending):
 
 
 def prepare(batch, inputs, device_ids, placement, pending):
-    owners = expert_owners(device_ids, placement=placement)
+    owners = expert_owners(placement=placement)
     routes = inputs["options"]["slot_rows"]
     if len(routes) != 4 or sorted(map(tuple, routes[3])) != [(0, t) for t in range(8)]:
         raise ValueError("expected three routed slots and all eight shared tokens")
@@ -141,7 +141,14 @@ def prepare(batch, inputs, device_ids, placement, pending):
     result, static = reserve(batch, device_ids, owners, plans)
     _tables(plans, scores, sources)
     static.retain(result["cleanup"])
-    result.update(capacity=cap, words=words, scores=scores, external_rows=len(q), sources=sources)
+    result.update(
+        capacity=cap,
+        words=words,
+        scores=scores,
+        external_rows=len(q),
+        slot_rows=tuple(len(rows) for rows in routes[:3]),
+        sources=sources,
+    )
     return result
 
 

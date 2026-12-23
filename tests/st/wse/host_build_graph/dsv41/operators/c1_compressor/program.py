@@ -59,7 +59,7 @@ class Deployment(deploy.Binding):
         config = config or CallConfig()
 
         completion = compressor_binding.launch_direct(
-            self, entry, config, lambda: storage.begin_writes(self.worker, self.writes), kernel=60
+            self, entry, config, lambda: storage.begin_writes(self.worker, self.writes)
         )
         self._output_run = self.metadata["completion"] = completion
         self._confirmed = None

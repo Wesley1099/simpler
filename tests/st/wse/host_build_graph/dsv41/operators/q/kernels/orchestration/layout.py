@@ -13,7 +13,6 @@ import struct
 
 from simpler.task_interface import TaskArgs, TensorArgType
 
-from .....common.deployment import pack_core_list
 from .....common.host_binding import physical_core_words
 
 PROJECTION = struct.Struct("<16I")
@@ -36,29 +35,7 @@ def post(count, heads, profile, rope, record, hadamard, weight, missing, factor)
 
 
 def arguments(stages, kernel):
-    """Four child-local ordered Block lists, each naming three real Tensor descriptors."""
-    if type(kernel) is not int or not 0 <= kernel <= 0xFFFFFFFF:
-        raise ValueError("invalid Q kernel ID")
-    prepared = []
-    for stage, blocks in enumerate(stages, 1):
-        if len(blocks) != 4 or stage > 2:
-            raise ValueError("Q requires one ordered row per Device")
-        tasks = []
-        for row in blocks:
-            task = TaskArgs()
-            for _core, output, first, second in row:
-                task.add_tensor(output, TensorArgType.INOUT)
-                task.add_tensor(first, TensorArgType.INPUT)
-                task.add_tensor(second, TensorArgType.INPUT)
-            for word in (len(row), stage, kernel, *pack_core_list(r[0] for r in row)):
-                task.add_scalar(word)
-            tasks.append(task)
-        prepared.append(tuple(tasks))
-    return tuple(prepared)
-
-
-def direct_arguments(stages, kernel):
-    """Keep descriptor segments below the ABI limit of each ChipTaskArgs."""
+    """Build bounded rank segments directly from the single-device Root views."""
     groups = []
     for stage, blocks in enumerate(stages, 1):
         parts = []

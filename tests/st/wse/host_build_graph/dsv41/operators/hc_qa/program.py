@@ -17,16 +17,16 @@ from simpler.task_interface import CoreCallable, Tensor
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common.deployment import CORE_LIST_WORDS
+from ...common.deployment import PHYSICAL_CORE_WORDS
 from ...common.host_binding import encode_bf16, preparation
 from ...common.orchestration.native_arguments import NativeBindings
-from ...common.topology import CORES, direct_device_ids, physical_core_id, placement_override
+from ...common.topology import CORES, single_device_ids, physical_core_id, placement_override
 from .kernels.orchestration import deploy as deployment
 from .kernels.orchestration.deploy import arguments, bind_resident_inputs, resident_endpoints
 from .kernels.orchestration.norm import launch as launch_norm
 from .kernels.orchestration.norm import resident_norm
 
-GROUP_ID_SCALAR = 7 + 4 * CORE_LIST_WORDS
+GROUP_ID_SCALAR = 7 + 4 * PHYSICAL_CORE_WORDS
 SCALARS = GROUP_ID_SCALAR + 1
 
 
@@ -74,7 +74,7 @@ def encode_inputs(inputs, *, pending_x=False):
 
 
 def prepare(worker, inputs, *, batch=None, device_ids=None, cores=None, rms_epsilon=1e-6, group_id=0):
-    device_ids = direct_device_ids(worker, device_ids)
+    device_ids = single_device_ids(worker, device_ids)
     cores = placement_override(cores)
     encoded = encode_inputs(inputs)
     _, deps = bind_resident_inputs(encoded)
@@ -86,7 +86,7 @@ def prepare(worker, inputs, *, batch=None, device_ids=None, cores=None, rms_epsi
         core_ids = tuple(physical_core_id(owner, cores) for owner in range(CORES))
         abi = NativeBindings(worker, device_ids, core_ids=core_ids)
         for shard in range(4):
-            abi.add(f"panel{shard}", (arguments(binding, shard),))
+            abi.add(f"segment{shard}", (arguments(binding, shard),))
         binding["bindings"], binding["root_args"] = abi, abi.seal(active, dependencies=deps)
         return binding
 

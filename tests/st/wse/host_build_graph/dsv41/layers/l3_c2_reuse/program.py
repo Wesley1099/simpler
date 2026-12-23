@@ -15,7 +15,7 @@ from simpler.wse import SramBinding
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common.topology import direct_device_ids
+from ...common.topology import single_device_ids
 from ...operators.mla_prolog import program as mla
 from ...operators.sparse_attn import program as attention
 from ..l0_swa.kernels.orchestration.deploy import output_bindings
@@ -92,7 +92,7 @@ def deploy(
     pto_isa_root=None,
 ):
     values = vars(inputs) if not isinstance(inputs, dict) else inputs
-    device_ids = direct_device_ids(worker, device_ids)
+    device_ids = single_device_ids(worker, device_ids)
     native = planner.predecessor(worker, values, device_ids)
     binding = create_binding(
         worker,

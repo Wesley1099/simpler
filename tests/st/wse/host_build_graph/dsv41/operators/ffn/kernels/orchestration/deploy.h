@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <vector>
 #include "layout.h"
+#include "../../../../common/orchestration/role_arguments.h"
 #include "../../../../common/orchestration/composition.h"
 #include <algorithm>
 #include <array>
@@ -37,15 +38,16 @@ inline void bind_combine_block(
     block.add_scalar(rank, device, group);
 }
 
-inline orchestration::Tasks deploy_direct(
-    orchestration::Composition &graph, const std::array<const ChipTaskArgs *, 4> &panels,
+inline orchestration::Tasks deploy(
+    orchestration::Composition &graph, const ChipTaskArgs &root,
     const orchestration::Tasks &incoming = {}
 ) {
-    const auto device = rt_wse_device_id(), groups = panels[0]->scalar<unsigned>(0);
-    const unsigned capacity = panels[0]->scalar<unsigned>(1), extra = panels[0]->scalar<unsigned>(2);
+    constexpr unsigned Blocks = 120;
+    const auto device = rt_wse_device_id(), groups = root.scalar<unsigned>(0);
+    const unsigned capacity = root.scalar<unsigned>(1), extra = root.scalar<unsigned>(2);
 
     if (!capacity || capacity % 8 || groups >= WSE_GROUP_COUNT)
-        throw std::invalid_argument("invalid direct ffn Group or capacity");
+        throw std::invalid_argument("invalid ffn Group or capacity");
 
     std::vector<CoreTaskArgs> blocks(120);
     std::vector<std::array<Tensor, 1>> views(120);
@@ -54,36 +56,29 @@ inline orchestration::Tasks deploy_direct(
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {groups};
-    for (unsigned shard = 0; shard < panels.size(); ++shard) {
-        const auto &args = *panels[shard];
-        if (args.tensor_count() != 30 * 1 || args.scalar_count() != 33 || args.scalar<unsigned>(0) != groups ||
-            args.scalar<unsigned>(1) != capacity || args.scalar<unsigned>(2) != extra)
-            throw std::invalid_argument("invalid direct ffn frames");
-        for (unsigned local = 0; local < 30; ++local) {
-            const auto word = args.scalar<uint64_t>(3 + local);
-            const unsigned core = word & 255, rank = 30 * shard + local;
-            if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid ffn owner");
-            seen[core] = true;
-            for (unsigned pe = 0; pe < 4; ++pe) {
-                members.push_back({device, core, pe});
-            }
-            auto &v = views[rank];
-            for (unsigned f = 0; f < v.size(); ++f) {
-                v[f] = args.tensor(1 * local + f).ref();
-                v[f].manual_dep = true;
-            }
-            if (!v[0].is_contiguous || v[0].dtype != DataType::UINT8 || v[0].nbytes() < sizeof(Layout))
-                throw std::invalid_argument("invalid ffn frame");
-            auto &block = blocks[rank];
-            block.add_inout(v[0]);
-
-            block.add_scalar(capacity, extra, word, groups);
-            launch.placement.emplace_back(core);
-            launch.block_args.push_back(&block);
-        }
+    if (root.tensor_count() < Blocks || root.scalar<unsigned>(0) != groups || root.scalar<unsigned>(1) != capacity ||
+        root.scalar<unsigned>(2) != extra)
+        throw std::invalid_argument("invalid ffn root arguments");
+    for (unsigned rank = 0; rank < Blocks; ++rank) {
+        const auto word = orchestration::role_word(root, rank);
+        const unsigned core = word & 255;
+        if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid ffn owner");
+        seen[core] = true;
+        for (unsigned pe = 0; pe < 4; ++pe)
+            members.push_back({device, core, pe});
+        auto &v = views[rank];
+        v[0] = root.tensor(rank).ref();
+        v[0].manual_dep = true;
+        if (!v[0].is_contiguous || v[0].dtype != DataType::UINT8 || v[0].nbytes() < sizeof(Layout))
+            throw std::invalid_argument("invalid ffn frame");
+        auto &block = blocks[rank];
+        block.add_inout(v[0]);
+        block.add_scalar(capacity, extra, word, groups);
+        launch.placement.emplace_back(core);
+        launch.block_args.push_back(&block);
     }
     return graph.call(
-        *panels[0],
+        root,
         [&](const ChipTaskArgs &) {
             orchestration::define_group(groups, members, true);
             CoreTaskArgs invocation;
@@ -94,7 +89,55 @@ inline orchestration::Tasks deploy_direct(
         incoming
     );
 }
-inline orchestration::Tasks deploy_combine_direct(
+
+inline orchestration::Tasks deploy(
+    orchestration::Composition &graph, const std::array<const ChipTaskArgs *, 4> &parts,
+    const orchestration::Tasks &incoming = {}
+) {
+    constexpr unsigned Blocks = 120;
+    const auto device = rt_wse_device_id(), group = parts[0]->scalar<unsigned>(0);
+    const unsigned capacity = parts[0]->scalar<unsigned>(1), extra = parts[0]->scalar<unsigned>(2);
+    if (!capacity || capacity % 8 || group >= WSE_GROUP_COUNT)
+        throw std::invalid_argument("invalid ffn Group or capacity");
+    std::vector<CoreTaskArgs> blocks(Blocks);
+    std::vector<Tensor> views(Blocks);
+    std::vector<wse::GroupEndpoint> members;
+    std::array<bool, 144> seen{};
+    WseLaunchSpec launch;
+    launch.thread_num = 4;
+    launch.group_ids = {group};
+    for (unsigned shard = 0; shard < parts.size(); ++shard) {
+        const auto &args = *parts[shard];
+        if (args.tensor_count() != 30 || args.scalar_count() != 33 || args.scalar<unsigned>(0) != group)
+            throw std::invalid_argument("invalid ffn rank segment");
+        for (unsigned local = 0; local < 30; ++local) {
+            const unsigned rank = 4 * local + shard;
+            const auto word = static_cast<uint32_t>(args.scalar<unsigned>(3 + local));
+            const unsigned core = word & 255;
+            if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid ffn owner");
+            seen[core] = true;
+            for (unsigned pe = 0; pe < 4; ++pe) members.push_back({device, core, pe});
+            auto &view = views[rank] = args.tensor(local).ref();
+            view.manual_dep = true;
+            blocks[rank].add_inout(view);
+            blocks[rank].add_scalar(capacity, extra, word, group);
+            launch.placement.emplace_back(core);
+            launch.block_args.push_back(&blocks[rank]);
+        }
+    }
+    return graph.call(
+        *parts[0],
+        [&](const ChipTaskArgs &) {
+            orchestration::define_group(group, members, true);
+            CoreTaskArgs invocation;
+            invocation.launch_spec.set_block_num(blocks.size());
+            invocation.launch_spec.set_require_sync_start(true);
+            orchestration::submit(244, invocation, launch);
+        },
+        incoming
+    );
+}
+inline orchestration::Tasks deploy_combine(
     orchestration::Composition &graph, const std::array<const ChipTaskArgs *, 4> &panels,
     const orchestration::Tasks &incoming
 ) {
@@ -110,7 +153,7 @@ inline orchestration::Tasks deploy_combine_direct(
     for (unsigned panel = 0; panel < panels.size(); ++panel) {
         const auto &args = *panels[panel];
         if (args.tensor_count() != 2 * PanelBlocks || args.scalar_count() != 1 || args.scalar<unsigned>(0) != group)
-            throw std::invalid_argument("invalid direct Combine panel");
+            throw std::invalid_argument("invalid Combine rank segment");
         for (unsigned block = 0; block < PanelBlocks; ++block) {
             const auto rank = panel * PanelBlocks + block;
             const auto core = physical_core_id(30 * (rank % 4) + rank / 4);

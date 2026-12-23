@@ -18,13 +18,13 @@ from simpler.task_interface import DataType, TaskArgs, TaskHandle, TensorArgType
 from .....common import fixed_global_regions as storage
 from .....common import indexer_exchange, indexer_runtime
 from .....common.c1_cache import index_generation
-from .....common.deployment import allocate_frames, pack_core_list
+from .....common.deployment import allocate_frames
 from .....common.host_binding import encode_bf16, physical_core_words
 from .....common.index_cache_binding import index_target_spans
 from .....common.index_traffic import track_transfers
 from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
-from .....common.topology import CORES_PER_DEVICE, DEVICE_CORES, physical_core_id, placement_override
+from .....common.topology import LOGICAL_OWNERS_PER_REGION, DEVICE_CORES, physical_core_id, placement_override
 from .latent_binding import validate_latent_k64, validate_latent_source
 
 X_BYTES = 128 * 64 * 2
@@ -202,7 +202,7 @@ def placement_rows(inputs, *, placement=None):
     targets = (inputs.get("index_cache") or {}).get("split_k", {}).get("endpoints", {})
     if not targets and not any(sources):
         return (tuple(range(8)), (), (), ())
-    candidates = set(range(CORES_PER_DEVICE))
+    candidates = set(range(LOGICAL_OWNERS_PER_REGION))
     candidates.update(ep.core for group in sources for ep, _ in group if ep.child == 0)
     candidates.update(ep.core for ep in targets.values() if ep.child == 0)
     # Each mask covers one subset of assigned slices. A Core enters the sweep only once.
@@ -263,12 +263,9 @@ def _header(fields, rank, pages, start, rows):
     return struct.pack("<16I", *offsets, *words, start % 128)
 
 
-def _arg_list(frames, fields, cores, members, owner, rows, mode, inputs, pages, start, *, direct=False):  # noqa: PLR0913
-    if direct:
-        default = tuple(physical_core_id(rank) for rank in range(len(cores)))
-        placement = () if tuple(cores) == default else physical_core_words(cores)
-    else:
-        placement = pack_core_list(cores)
+def _arg_list(frames, fields, cores, members, owner, rows, mode, inputs, pages, start):  # noqa: PLR0913
+    default = tuple(physical_core_id(rank) for rank in range(len(cores)))
+    placement = () if tuple(cores) == default else physical_core_words(cores)
     args = TaskArgs()
     if not frames:
         for i, name in enumerate(POST_NAMES):
@@ -337,7 +334,7 @@ def _protected(worker, memories, devices, live_endpoints, source_records, extern
             or root.base != physical.base
             or memory.get_base_addr(coreid=0).identity != root.identity
         ):
-            raise ValueError(f"K child {child} does not own its declared physical Device")
+            raise ValueError("K endpoint does not belong to the selected Device")
     protected = [*live_endpoints, *(r["endpoint"] for r in source_records or ()), *(external or {}).values()]
     if shards is not None:
         protected.extend(shards["endpoints"].values())
@@ -346,7 +343,7 @@ def _protected(worker, memories, devices, live_endpoints, source_records, extern
             protected.extend(value.get("endpoints", {}).values())
     for ep in protected:
         if not isinstance(ep, Endpoint) or ep.device_id != devices[ep.child]:
-            raise ValueError("K endpoint physical Device differs from its child binding")
+            raise ValueError("K endpoint physical Device differs from the selected Device")
         w = memories[ep.child].get_base_addr(coreid=ep.core)
         relative = ep.address.base - w.base
         if (
@@ -603,7 +600,7 @@ def prepare(
     inputs,
     *,
     memories=None,
-    device_ids=(0, 1, 2, 3),
+    device_ids=(0,),
     workspace_offset=None,
     live_endpoints=(),
     placement=None,
@@ -678,7 +675,7 @@ def prepare(
                 batch, devices, cache, targets, output, inputs.get("gather_kernel_id", 1)
             )
     image = _read_image(batch, immutable, borrowed, latent, records, producer, delivery, writeback)
-    args = _arg_list(frames, fields, cores, members, owner, rows, mode, inputs, pages, start, direct=worker.level == 2)
+    args = _arg_list(frames, fields, cores, members, owner, rows, mode, inputs, pages, start)
     return binding_type(
         worker,
         args,

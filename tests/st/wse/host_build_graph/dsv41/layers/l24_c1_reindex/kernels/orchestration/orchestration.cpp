@@ -21,7 +21,7 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ro
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     dsv41::orchestration::Composition graph;
-    dsv41::indexed_layer::deploy_direct(graph, root, [](auto &, const auto &, const auto &) {
+    dsv41::indexed_layer::deploy(graph, root, [](auto &, const auto &, const auto &) {
         return dsv41::orchestration::Tasks{};
     });
 }

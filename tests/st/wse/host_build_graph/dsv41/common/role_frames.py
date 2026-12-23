@@ -114,9 +114,16 @@ def reserve(batch, device_ids, owners, plans):
 
 
 def root_arguments(binding, header, sources):
-    """Pack Frame views and retain the SRAM windows used by the indirect sources."""
+    """Pack one rank-ordered Root and retain only SRAM windows used by indirect sources."""
     root = TaskArgs()
-    windows = {source.core: source.window for source in sources}
+    windows = {}
+    for source in sources:
+        previous = windows.get(source.core)
+        if previous is not None and (
+            previous.identity != source.window.identity or previous.base != source.window.base
+        ):
+            raise ValueError("one logical Core cannot use multiple SRAM root windows")
+        windows[source.core] = source.window
     for core, frame, plan in zip(binding["owners"], binding["frames"], binding["plans"], strict=True):
         window = windows.pop(core, None)
         if window is not None:
@@ -128,13 +135,8 @@ def root_arguments(binding, header, sources):
     for scalar in header:
         root.add_scalar(scalar)
     words = binding["words"]
-    if sources:
-        for lo, hi in zip(words[::2], words[1::2], strict=True):
-            root.add_scalar((lo & 0xFFFFFFFF) | ((hi & 0xFFFFFFFF) << 32))
-        for rank, word in enumerate(words):
-            if word >> 32:
-                root.add_scalar(rank | ((word >> 32) << 8))
-    else:
-        for word in words:
-            root.add_scalar(word)
+    if len(words) != 120 or any(type(word) is not int or not 0 <= word < 1 << 32 for word in words):
+        raise ValueError("rank words must use the single 32-bit Root encoding")
+    for lo, hi in zip(words[::2], words[1::2], strict=True):
+        root.add_scalar((lo & 0xFFFFFFFF) | ((hi & 0xFFFFFFFF) << 32))
     return root

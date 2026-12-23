@@ -14,13 +14,13 @@ from pathlib import Path
 
 import numpy as np
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable, TaskArgs, TensorArgType
+from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.host_binding import encode_bf16, launch_registered, preparation
 from ...common.role_frames import root_arguments
-from ...common.topology import direct_device_ids, placement_override
+from ...common.topology import single_device_ids, placement_override
 from .kernels.orchestration.deploy import DOWN_GROUPS, HIDDEN_OWNERS, LOCAL_TOKENS, WIDTH, bind_combine
 from .kernels.orchestration.deploy import prepare as bind
 
@@ -141,7 +141,7 @@ def encode_weights(inputs):
 
 
 def prepare(worker, inputs, *, capacity=None, device_ids=None, placement=None, batch=None):
-    device_ids = direct_device_ids(worker, device_ids)
+    device_ids = single_device_ids(worker, device_ids)
     placement = placement_override(placement)
     gate = inputs.get("gate")
     if gate is not None:
@@ -153,30 +153,37 @@ def prepare(worker, inputs, *, capacity=None, device_ids=None, placement=None, b
         return result
 
 
-def arguments(binding, child, *, group_ids):
+def _rank_segment_arguments(binding, segment, *, group_ids):
+    """Build one bounded layer-stage segment for the existing resident ABI."""
     if len(group_ids) != 1 or group_ids[0] not in range(8):
         raise ValueError("FFN requires one group")
+    if type(segment) is not int or not 0 <= segment < 4:
+        raise ValueError("FFN segment must be one of the four logical rank ranges")
+    from simpler.task_interface import TaskArgs, TensorArgType
+
     args = TaskArgs()
-    for frame in binding["frames"][30 * child : 30 * child + 30]:
+    for frame in binding["frames"][30 * segment : 30 * segment + 30]:
         args.add_tensor(frame, TensorArgType.INOUT)
     for value in (
         group_ids[0],
         binding["capacity"],
         int(binding["keep_down_shards"]),
-        *binding["words"][30 * child : 30 * (child + 1)],
+        *binding["words"][30 * segment : 30 * (segment + 1)],
     ):
         args.add_scalar(value)
     return args
 
 
-def direct_arguments(binding, *, group_ids):
-    first = arguments(binding, 0, group_ids=group_ids)
+def arguments(binding, *, group_ids):
+    if len(group_ids) != 1 or group_ids[0] not in range(8):
+        raise ValueError("FFN requires one group")
     sources = tuple(view for row in binding["sources"] for view in row.values())
-    return root_arguments(binding, (first.scalar(i) for i in range(3)), sources)
+    header = (group_ids[0], binding["capacity"], int(binding["keep_down_shards"]))
+    return root_arguments(binding, header, sources)
 
 
 def launch(worker, program, binding, *, group_ids, config=None):
-    args = direct_arguments(binding, group_ids=group_ids)
+    args = arguments(binding, group_ids=group_ids)
     return launch_registered(worker, binding["batch"], lambda: program.register(worker, args), args, config)
 
 

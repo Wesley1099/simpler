@@ -15,13 +15,13 @@ from pathlib import Path
 
 import numpy as np
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable, Tensor
+from simpler.task_interface import ChipCallable, CoreCallable, TaskArgs, Tensor, TensorArgType
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common.host_binding import encode_bf16, join_panels, preparation
+from ...common.host_binding import encode_bf16, physical_core_words, preparation
 from ...common.rotation import bf16_rotation
-from ...common.topology import direct_device_ids, placement_override
+from ...common.topology import single_device_ids, placement_override
 from .kernels.orchestration import deploy as deployment
 from .kernels.orchestration.deploy import arguments
 
@@ -95,7 +95,7 @@ def prepare(
     group_id=5,
     compensated=False,
 ):
-    device_ids = direct_device_ids(worker, device_ids)
+    device_ids = single_device_ids(worker, device_ids)
     core_ids = placement_override(core_ids)
     if "options" in inputs:
         q, kv, rotation = capture_projection_inputs(inputs["options"])
@@ -153,7 +153,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     binary = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
     return ChipCallable.build(
-        signature=([D.INOUT] * 26 + [D.IN] * 10) * 4 + [D.SCALAR] * 24,
+        signature=[D.INOUT] * 104 + [D.SCALAR] * 15,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=binary,
@@ -164,7 +164,16 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
 def launch(worker, handle, binding, config):
     if worker is not binding["batch"].worker:
         raise ValueError("SRAM binding belongs to another Worker")
-    args = join_panels(arguments(binding, i, explicit_placement=True) for i in range(4))
+    args = TaskArgs()
+    for frame in binding["full_frames"]:
+        args.add_tensor(frame, TensorArgType.INOUT)
+    args.add_scalar(binding["group_id"])
+    args.add_scalar(int(binding["compensated"]))
+    cores = tuple(
+        binding["query_cores"][rank % 4][rank // 4] for rank in range(64)
+    ) + tuple(binding["kv_cores"][rank % 4][rank // 4] for rank in range(40))
+    for word in physical_core_words(cores):
+        args.add_scalar(word)
     return binding["batch"].launch(handle, args, config)
 
 

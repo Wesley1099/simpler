@@ -15,14 +15,13 @@ from typing import TypedDict
 
 import numpy as np
 from simpler.buffer import FixedMemoryAddress
-from simpler.task_interface import DataType, TaskArgs, TensorArgType
+from simpler.task_interface import DataType
 from simpler.worker import RunHandle, Worker
 from simpler.wse import SramBinding
 
 from .....common import compressor_binding, peer_binding
 from .....common import fixed_global_regions as storage
 from .....common.c1_cache import cache_slots, main_updates
-from .....common.deployment import pack_core_list
 from .....common.host_binding import encode_bf16
 from .....common.tensor_transfer import Endpoint
 from . import layout as L
@@ -208,9 +207,12 @@ class Binding:
         )
 
     def validate(self):
-        for args, ranks in zip(self.arguments, self.ranks, strict=True):
-            if args.scalar(5) != _writer_mask(self.roles, ranks, self.options["main"]):
-                raise ValueError("invalid C2 writer mask")
+        if len(self.arguments) == len(self.ranks):
+            for args, ranks in zip(self.arguments, self.ranks, strict=True):
+                if args.scalar(5) != _writer_mask(self.roles, ranks, self.options["main"]):
+                    raise ValueError("invalid C2 writer mask")
+        elif len(self.arguments) != 1 or self.cache is not None or any(self.source_bindings):
+            raise ValueError("invalid C2 Root argument layout")
         if self._signature() != self.original:
             raise ValueError("compressor changed its prepared operands")
         self.image.require(self.worker, 0)
@@ -243,78 +245,10 @@ class Binding:
         return value
 
 
-def _bind_prefixes(task, binding, operands, child, targets):
-    if binding.options["batches"] == 2:
-        for r in binding.ranks[child]:
-            task.add_tensor(operands[1, r], TensorArgType.INPUT)
-    if not child:
-        for target in targets[:8]:
-            task.add_tensor(target.tensor, TensorArgType.INOUT)
-        task.add_tensor(binding.cache["pool"]["home_tensors"][0], TensorArgType.INOUT)
-
-
-def _workspace(binding, r):
-    frame = binding.frames[r]
-    end = min(
-        (
-            binding.fields[r, name].address.base - frame.address.base
-            for name in ("x0", "x1", "source0", "source1")
-            if (r, name) in binding.fields
-        ),
-        default=frame.nbytes,
-    )
-    return frame.slice(0, end).tensor()
-
-
-def _arguments(binding, operands, targets, group):
-    tasks = []
-    indirect = []
-    masks = []
-    rows = [pack_core_list(binding.placement[r][1] for r in row) for row in binding.ranks]
-    for child, ranks in enumerate(binding.ranks):
-        task = TaskArgs()
-        held = TaskArgs()
-        masks.append(_writer_mask(binding.roles, ranks, binding.options["main"]))
-        for r in ranks:
-            task.add_tensor(_workspace(binding, r), TensorArgType.INOUT)
-            task.add_tensor(operands[0, r], TensorArgType.INPUT)
-        if targets:
-            _bind_prefixes(task, binding, operands, child, targets)
-        packed = [0, 0, masks[-1] << 16]
-        for i, r in enumerate(ranks):
-            packed[i // 9] |= r << (7 * (i % 9))
-        for scalar in (
-            child,
-            group,
-            binding.options["start"],
-            binding.options["batches"],
-            *binding.device_ids,
-            *(word for row in rows for word in row),
-            *packed,
-        ):
-            task.add_scalar(scalar)
-        if not targets:
-            home = 0
-            if masks[-1]:
-                tensor = binding.cache["pool"]["home_tensors"][child]
-                home = storage.native_span(tensor)[0]
-                held.add_tensor(tensor, TensorArgType.INOUT)
-            task.add_scalar(home)
-            for r in ranks:
-                following = operands.get((1, r))
-                task.add_scalar(0 if following is None else storage.native_span(following)[0])
-            if held.tensor_count():
-                indirect.append((child, held))
-        tasks.append(task)
-    binding.arguments = tuple(tasks)
-    binding.indirect = tuple(indirect)
-    binding.writer_masks = tuple(masks)
-
-
-def _direct_arguments(binding, operands, targets, group):
+def arguments(binding, operands, targets, group):
     prefixes = {r: role.latent for r, role in enumerate(binding.roles) if targets and role.latent != L.MISSING}
     writers = {r for r, role in enumerate(binding.roles) if binding.options["main"] and role.pool != L.MISSING}
-    arguments = compressor_binding.direct_arguments(
+    arguments = compressor_binding.arguments(
         binding,
         tuple(_workspace(binding, r) for r in range(80)),
         operands,
@@ -540,7 +474,7 @@ def prepare(
         norm_publications=publications,
     )
     operands = _populate(binding, plans, inputs, sources, targets, rotation, slots)
-    _direct_arguments(binding, operands, targets, group_id)
+    arguments(binding, operands, targets, group_id)
     abi = compressor_binding.direct_bindings(binding, physical, targets)
     compressor_binding.seal_direct(abi, binding)
     binding.original = binding._signature()

@@ -19,7 +19,7 @@ from simpler.task_interface import CoreCallable, TaskArgs, TensorArgType
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from . import fixed_global_regions as storage
-from .deployment import allocate_frames, core_lists
+from .deployment import allocate_frames
 from .host_binding import physical_core_words
 from .peer_binding import ENDPOINT_BYTES, prepare_sram_peers
 from .tensor_transfer import Endpoint, reject_source_destination_overlaps
@@ -44,7 +44,7 @@ def build_core(platform="wsesim", *, build_dir, pto_isa_root=None):
 def operand(batch, endpoint):
     view = batch.view(endpoint.tensor(), address=endpoint.address, child=endpoint.child, core=endpoint.core)
     if view.device != endpoint.device_id:
-        raise ValueError("Indexer endpoint Device differs from its actual child")
+        raise ValueError("Indexer endpoint Device differs from the selected Device")
     return view
 
 
@@ -86,20 +86,23 @@ def _layout(transfers, devices, members):
         raise ValueError("duplicate Indexer synchronization participant")
     if not locations <= active:
         raise ValueError("Indexer synchronization is missing a source or target")
-    rows = tuple(tuple(sorted(k for d, k in active if d == c)) for c in range(len(devices)))
+    if len(devices) != 1:
+        raise ValueError("Indexer exchange requires one Device")
+    if any(d != 0 for d, _ in active):
+        raise ValueError("Indexer synchronization must use the selected Device")
+    rows = (tuple(sorted(k for d, k in active if d == 0)),)
     if sum(map(len, rows)) != len(active):
-        raise ValueError("invalid Indexer synchronization child")
-    if len(devices) == 1:
-        if any(type(core) is not int or not 0 <= core < DEVICE_CORES for core in rows[0]):
-            raise ValueError("Indexer exchange requires physical Core IDs within the Device")
-    else:
-        rows = core_lists(rows, tuple(map(len, rows)))
+        raise ValueError("invalid Indexer synchronization placement")
+    if any(type(core) is not int or not 0 <= core < DEVICE_CORES for core in rows[0]):
+        raise ValueError("Indexer exchange requires physical Core IDs within the Device")
     return rows, receivers, tuple(targets)
 
 
 def prepare(batch, moves, *, device_ids, kernel, group, members=None):
     """Each record has a source and one or two equally sized, exact receiver slices."""
     devices = tuple(device_ids)
+    if len(devices) != 1:
+        raise ValueError("Indexer exchange requires one Device")
     transfers = tuple(tuple(record) for record in moves)
     if not transfers:
         return None

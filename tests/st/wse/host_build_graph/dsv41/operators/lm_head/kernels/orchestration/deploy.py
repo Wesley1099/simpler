@@ -94,7 +94,7 @@ def _weights(batch, memories, sites, data, owner):
 def prepare(batch, memories, sites, x, data, source):
     """Register writes and runtime outputs in the caller's single SRAM transaction."""
     weights = _weights(batch, memories, sites, data, source)
-    # Keep the original four-Tensor device ABI. Only the local panel source
+    # Keep the original four logical rank segments. Only the local panel source
     # appears in each 40-byte table, including on a remapped owner.
     sizes = tuple(X_BYTES + 16 * width + 40 for width in WIDTHS)
     frames, _ = _frames(batch, memories, sites, sizes)
@@ -115,17 +115,17 @@ def prepare(batch, memories, sites, x, data, source):
     batch.callback(image.close)
     image.retain(batch.worker, batch)
     calls = []
-    for child in range(4):
+    for segment in range(4):
         args = TaskArgs()
-        ranks = range(child, CORES, 4)
+        ranks = range(segment, CORES, 4)
         for rank in ranks:
             for name in ("source", "partial", "w", "directory"):
                 tag = TensorArgType.INOUT if name == "partial" else TensorArgType.INPUT
                 args.add_tensor(fields[rank, name].tensor(), tag)
         args.add_scalar(30)
-        args.add_scalar(child)
+        args.add_scalar(segment)
         cores = tuple(sites[rank][1] for rank in ranks)
-        default = tuple(physical_core_id(30 * child + i) for i in range(30))
+        default = tuple(physical_core_id(30 * segment + i) for i in range(30))
         words = () if cores == default else physical_core_words(cores)
         for word in words:
             args.add_scalar(word)

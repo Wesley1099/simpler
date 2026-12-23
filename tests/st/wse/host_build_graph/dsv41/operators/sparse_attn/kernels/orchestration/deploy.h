@@ -68,7 +68,7 @@ inline void bind_paged_fields(
     }
 }
 
-inline orchestration::Tasks deploy_direct(
+inline orchestration::Tasks deploy(
     orchestration::Composition &graph, const std::array<const ChipTaskArgs *, 4> &parts,
     const orchestration::Tasks &incoming = {}
 ) {

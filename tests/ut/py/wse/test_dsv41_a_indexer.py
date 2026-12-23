@@ -35,7 +35,7 @@ from tests.st.wse.host_build_graph.dsv41.operators.q import program as query
 from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration import qa_norm_input
 from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration import deploy as weights
 
-DEVICES = (3, 1, 0, 2)
+DEVICES = (3,)
 
 
 class _Graph(TypedDict):
@@ -116,7 +116,7 @@ def _endpoint(child, core, base):
 
 
 def test_indexer_directory_rejects_swapped_local_shards():
-    items = (_endpoint(1, 17, 1024), _endpoint(1, 17, 2048))
+    items = (_endpoint(0, 17, 1024), _endpoint(0, 17, 2048))
     records = [ENDPOINT.pack(e.address.base, 0, e.nbytes, e.device_id, e.core, 1, 0) for e in items]
     check_directory(b"".join(records), items)
     with pytest.raises(AssertionError, match="shard order"):
@@ -124,19 +124,20 @@ def test_indexer_directory_rejects_swapped_local_shards():
 
 
 def test_indexer_transfer_requires_exact_receivers_and_members():
-    src = _endpoint(0, 29, 4096)
-    dst = _endpoint(2, 6, 8192)
-    twin = _endpoint(2, 6, 8704)
-    members = ((0, 29), (2, 6), (3, 20))
-    rows, receivers, targets = indexer_exchange._layout(((src, dst, twin),), DEVICES, members)
-    assert rows == ((29,), (), (6,), (20,)) and tuple(receivers) == ((2, 6),)
+    devices = (0,)
+    src = Endpoint(SimpleNamespace(base=4096, nbytes=128), 128, 0, 29, 0)
+    dst = Endpoint(SimpleNamespace(base=8192, nbytes=128), 128, 0, 36, 0)
+    twin = Endpoint(SimpleNamespace(base=8704, nbytes=128), 128, 0, 36, 0)
+    members = ((0, 29), (0, 36), (0, 40))
+    rows, receivers, targets = indexer_exchange._layout(((src, dst, twin),), devices, members)
+    assert rows == ((29, 36, 40),) and tuple(receivers) == ((0, 36),)
     assert targets == (dst, twin)
     with pytest.raises(ValueError, match="share the receiving Core"):
-        indexer_exchange._layout(((src, dst, _endpoint(2, 7, 8704)),), DEVICES, members)
+        indexer_exchange._layout(((src, dst, Endpoint(SimpleNamespace(base=8704, nbytes=128), 128, 0, 37, 0)),), devices, members)
     with pytest.raises(ValueError, match="missing a source"):
-        indexer_exchange._layout(((src, dst, twin),), DEVICES, members[1:])
+        indexer_exchange._layout(((src, dst, twin),), devices, members[1:])
     with pytest.raises(ValueError, match="ranges overlap"):
-        indexer_exchange._layout(((src, src),), DEVICES, members)
+        indexer_exchange._layout(((src, src),), devices, members)
 
 
 @dataclass(frozen=True)
@@ -165,7 +166,7 @@ def test_external_k_tile_consumption(rows):
     assert all(ep.nbytes == 16384 for ep in live)
     sources[17] = _external(width=rows * 128, core=29)
     sources[9] = _external(width=16383, core=1)
-    sources[22] = _external(child=3, core=7)
+    sources[22] = _external(core=36)
     sources[8] = _external(core=16)
     sources[1] = _external(width=16448, core=24)
     direct, live = key._external_x(sources, members, cores, rows)

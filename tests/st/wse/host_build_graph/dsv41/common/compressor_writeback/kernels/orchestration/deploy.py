@@ -46,9 +46,10 @@ class Probe:
 
 def _address(batch, memories, devices, site, size):
     child, core = site
-    rows = tuple((core,) if i == child else () for i in range(len(devices)))
-    allocations, _ = allocate_frames(batch, memories, rows, size)
-    return Endpoint(allocations[child][0], size, child, core, devices[child])
+    if child != 0 or len(memories) != 1 or len(devices) != 1:
+        raise ValueError("single-device writeback address requires the selected Device")
+    allocations, _ = allocate_frames(batch, memories, ((core,),), size)
+    return Endpoint(allocations[0][0], size, 0, core, devices[0])
 
 
 def _view(batch, endpoint):
@@ -109,33 +110,16 @@ def _probe(batch, memories, cache, producer, start, site):
         _pages(index["combined_table"], start, rows),
     )
     tasks = []
-    if len(devices) == 1:
-        task = TaskArgs()
-        entries = []
-        if not producer.targets:
-            for here in sorted(by_site, key=lambda site_: (site_ == site, site_)):
-                entries.append(here[1] | (int(writer(here, task)) << 8))
-        task.add_tensor(directory.tensor(), TensorArgType.INPUT)
-        task.add_tensor(result.tensor(), TensorArgType.INOUT)
-        for value in (*scalars, site[1], *entries):
-            task.add_scalar(value)
-        tasks.append(task)
-    else:
-        for child in range(4):
-            task = TaskArgs()
-            mask = local = 0
-            for core in range(30):
-                here = child, core
-                if here in by_site and not producer.targets:
-                    mask |= 1 << core
-                    if writer(here, task):
-                        local |= 1 << core
-                if here == site:
-                    task.add_tensor(directory.tensor(), TensorArgType.INPUT)
-                    task.add_tensor(result.tensor(), TensorArgType.INOUT)
-            for value in (child, *devices, *scalars, mask, local, site[1] if child == site[0] else 30):
-                task.add_scalar(value)
-            tasks.append(task)
+    task = TaskArgs()
+    entries = []
+    if not producer.targets:
+        for here in sorted(by_site, key=lambda site_: (site_ == site, site_)):
+            entries.append(here[1] | (int(writer(here, task)) << 8))
+    task.add_tensor(directory.tensor(), TensorArgType.INPUT)
+    task.add_tensor(result.tensor(), TensorArgType.INOUT)
+    for value in (*scalars, site[1], *entries):
+        task.add_scalar(value)
+    tasks.append(task)
     image = indexer_runtime.read_image(batch, operands=tables)
     return Probe(start, rows, spans, writers, directory, result, tuple(tasks), image)
 
@@ -144,8 +128,7 @@ def _prepare_scan(batch, inputs, scope, cache):
     devices = cache.devices
     start = inputs["batches"][0]["start"]
     qw = indexer_qw.prepare_host(batch, inputs["query"], device_ids=devices, scope_owners=scope, group_ids=(3, 4))
-    direct = batch.worker.level == 2
-    slots = tuple(tuple(owner_site(scope[owner], direct) for owner in group) for group in LI_GROUPS)
+    slots = tuple(tuple(owner_site(scope[owner]) for owner in group) for group in LI_GROUPS)
     rows = tuple(tuple(f.rows for f in partition((start + t + 1) // 2)) for t in range(8))
     layout = SimpleNamespace(
         start=start,
@@ -326,7 +309,6 @@ class Binding:
 
 def prepare(batch, inputs, *, device_ids, rows, scope, replicas, probe, k_members, k_owner):
     devices = tuple(device_ids)
-    direct = batch.worker.level == 2
     memories = (batch.worker.device_memory(),)
     if (
         rows not in (4, 8)
@@ -340,7 +322,7 @@ def prepare(batch, inputs, *, device_ids, rows, scope, replicas, probe, k_member
     start = inputs["batches"][0]["start"]
     if any(batch_input["start"] != start + 8 * i for i, batch_input in enumerate(inputs["batches"])):
         raise ValueError("cache updates must describe successive token positions")
-    sites = {block: owner_site(scope[block], direct) for block in replicas}
+    sites = {block: owner_site(scope[block]) for block in replicas}
     cores = list(range(8))
     if rows == 8:
         # A local replica can read the original K records on their own producer Core.
@@ -364,7 +346,7 @@ def prepare(batch, inputs, *, device_ids, rows, scope, replicas, probe, k_member
     compressor = _compress(batch, inputs, cache, rows, scope, keys)
     _check_compression(compressor, keys, memories, devices)
     probes = tuple(
-        _probe(batch, memories, cache, stage, data["start"] // (8 // rows), owner_site(scope[probe], direct))
+        _probe(batch, memories, cache, stage, data["start"] // (8 // rows), owner_site(scope[probe]))
         for stage, data in zip(keys, inputs["batches"], strict=True)
     )
     cache.declare(compressor, probes)

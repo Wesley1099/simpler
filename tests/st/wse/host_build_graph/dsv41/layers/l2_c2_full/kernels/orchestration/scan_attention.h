@@ -20,11 +20,11 @@ inline orchestration::Tasks deploy_scan_attention(
     const orchestration::Tasks &post, const orchestration::Tasks &visible, const orchestration::Tasks &window
 ) {
     using orchestration::joined;
-    using orchestration::Panels;
+    using orchestration::RankSegments;
     namespace b = indexed_bindings;
-    const Panels scan{{b::scan0(root), b::scan1(root), b::scan2(root), b::scan3(root)}};
-    const auto selected = retrieval::deploy_direct(graph, scan.args(), joined(stored, post), true);
-    const Panels attention{{b::attention0(root), b::attention1(root), b::attention2(root), b::attention3(root)}};
-    return sparse_attn::deploy_direct(graph, attention.args(), joined(selected, joined(visible, window)));
+    const RankSegments scan{{b::scan0(root), b::scan1(root), b::scan2(root), b::scan3(root)}};
+    const auto selected = retrieval::deploy(graph, scan.args(), joined(stored, post), true);
+    const RankSegments attention{{b::attention0(root), b::attention1(root), b::attention2(root), b::attention3(root)}};
+    return sparse_attn::deploy(graph, attention.args(), joined(selected, joined(visible, window)));
 }
 }  // namespace dsv41::indexed_layer

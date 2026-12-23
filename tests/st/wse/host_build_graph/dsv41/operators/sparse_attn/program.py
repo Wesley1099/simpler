@@ -17,15 +17,15 @@ from simpler.task_interface import CoreCallable
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common import host_binding
-from ...common.deployment import CORE_LIST_WORDS
+from ...common.deployment import PHYSICAL_CORE_WORDS
 from ...common.exchange.native import upload
 from ...common.orchestration.native_arguments import NativeBindings
-from ...common.topology import CORES, direct_device_ids, physical_core_id, placement_override
+from ...common.topology import CORES, single_device_ids, physical_core_id, placement_override
 from .kernels.orchestration import deploy as deployment
 from .kernels.orchestration.layout import FIELDS, PAGED_FIELDS
 
 HERE = Path(__file__).parent
-BOUND_SCALARS = 6 + 4 * CORE_LIST_WORDS
+BOUND_SCALARS = 6 + 4 * PHYSICAL_CORE_WORDS
 PAGED_SCALARS = BOUND_SCALARS + 1
 CORE_FIELDS = [D.INOUT] + [D.IN] * (len(FIELDS) - 1)
 PAGED_SIGNATURE = ([D.INOUT] + [D.IN] * (len(PAGED_FIELDS) - 1)) * 20 + [D.IN]
@@ -64,7 +64,7 @@ def publish_pool(binding):
 
 
 def prepare(worker, inputs, *, device_ids=None, group_id=2, placement=None, batch=None):
-    devices = direct_device_ids(worker, device_ids)
+    devices = single_device_ids(worker, device_ids)
     placement = placement_override(placement)
     values = {name: value.data if hasattr(value, "axes") else value for name, value in inputs.items()}
     values.setdefault("query", values.get("q"))

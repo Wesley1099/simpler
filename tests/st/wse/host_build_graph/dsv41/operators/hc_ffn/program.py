@@ -20,7 +20,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 from ...common.host_binding import preparation
 from ...common.orchestration.native_arguments import NativeBindings
 from ...common.tensor_transfer import Endpoint
-from ...common.topology import CORES, direct_device_ids, physical_core_id, placement_override
+from ...common.topology import CORES, single_device_ids, physical_core_id, placement_override
 from .kernels.orchestration.deploy import prepare as prepare_binding
 
 
@@ -100,7 +100,7 @@ def encode(inputs):
 def prepare(
     worker, inputs, *, device_ids=None, owners=None, placement=None, front_offsets=None, batch=None, group_id=0
 ):
-    device_ids = direct_device_ids(worker, device_ids)
+    device_ids = single_device_ids(worker, device_ids)
     placement = placement_override(placement)
     values = dict(inputs)
     if "front_frames" in values:
@@ -130,7 +130,7 @@ def prepare(
             source_cores = (view.core for views in result["resident"].values() for view in views)
             abi = NativeBindings(worker, device_ids, core_ids=tuple(dict.fromkeys((*physical, *source_cores))))
             for segment in range(4):
-                abi.add(f"panel{segment}", (arguments(result, segment, group_id=group_id),))
+                abi.add(f"segment{segment}", (arguments(result, segment, group_id=group_id),))
             result["bindings"], result["root_args"] = abi, abi.seal(active)
         return result
 

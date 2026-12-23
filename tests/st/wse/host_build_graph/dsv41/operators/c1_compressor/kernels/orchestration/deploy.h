@@ -12,10 +12,17 @@
 #include "../../../../common/compressor_direct.h"
 
 namespace dsv41::c1_compressor {
+inline orchestration::Tasks deploy_root(
+    orchestration::Composition &graph, const ChipTaskArgs &root, uint64_t home,
+    const orchestration::Tasks &incoming = {}
+) {
+    return compressor::deploy_root(graph, root, {60, 40, 8}, home, incoming);
+}
+
 inline orchestration::Tasks deploy(
     orchestration::Composition &graph, const std::array<const ChipTaskArgs *, 4> &panels, uint64_t home,
     const orchestration::Tasks &incoming = {}
 ) {
-    return compressor::deploy_direct(graph, panels, {60, 40, 8}, home, incoming);
+    return compressor::deploy(graph, panels, {60, 40, 8}, home, incoming);
 }
 }  // namespace dsv41::c1_compressor

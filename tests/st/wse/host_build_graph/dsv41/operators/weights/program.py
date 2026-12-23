@@ -17,7 +17,7 @@ from simpler.task_interface import CoreCallable
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common import host_binding, indexer_exchange, indexer_runtime
-from ...common.topology import CORES, direct_device_ids, physical_core_id, placement_override
+from ...common.topology import CORES, single_device_ids, physical_core_id, placement_override
 from .kernels.orchestration import deploy
 from .kernels.orchestration.upstream_input import validate_source
 
@@ -61,7 +61,7 @@ class Deployment(deploy.Prepared):
 
 
 def prepare(worker, inputs, *, device_ids=None, placement=None, arena_offset=16 * 1024 * 1024, upstream=None):
-    device_ids = direct_device_ids(worker, device_ids)
+    device_ids = single_device_ids(worker, device_ids)
     placement = placement_override(placement)
     physical = tuple(physical_core_id(owner, placement) for owner in range(CORES))
     source = validate_source(worker, inputs["input_source"]) if "input_source" in inputs else None

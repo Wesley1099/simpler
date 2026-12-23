@@ -20,10 +20,10 @@ inline void deploy(const ChipTaskArgs &root) {
     namespace b = paged_bindings;
     orchestration::Composition graph;
     const auto front = l0_swa::deploy_input_window(graph, root);
-    const orchestration::Panels attention{
+    const orchestration::RankSegments attention{
         {b::attention0(root), b::attention1(root), b::attention2(root), b::attention3(root)}
     };
-    const auto attended = sparse_attn::deploy_direct(graph, attention.args(), front);
+    const auto attended = sparse_attn::deploy(graph, attention.args(), front);
     l0_swa::deploy_output_ffn_direct(graph, root, attended);
 }
 }  // namespace dsv41::l3_c2_reuse

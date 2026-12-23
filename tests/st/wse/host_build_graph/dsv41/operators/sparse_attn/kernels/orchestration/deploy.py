@@ -16,15 +16,13 @@ from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 from tests.st.wse.host_build_graph.dsv41.common.deployment import (
     allocate_frames,
-    core_lists,
 )
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import physical_core_words
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.common.topology import (
-    CORES_PER_DEVICE,
     FA_GROUPS,
     physical_core_id,
-    scope_placement,
+    placement_override,
 )
 
 from .layout import (
@@ -39,18 +37,6 @@ from .layout import (
     SINK_BYTES,
     WORKSPACE_BYTES,
 )
-
-DEVICE_IDS = (0, 1, 2, 3)
-
-
-def placement(token, half, lane, device_ids=DEVICE_IDS, scope_owners=None):
-    if not (0 <= token < 8 and 0 <= half < 2 and 0 <= lane < 5):
-        raise ValueError("invalid sparse attention owner")
-    logical = FA_GROUPS[2 * token + half][lane]
-    owner = logical if scope_owners is None else scope_owners[logical]
-    child, core = divmod(owner, CORES_PER_DEVICE)
-    return device_ids[child], core
-
 
 @dataclass
 class Deployment:
@@ -118,18 +104,6 @@ def _validate_group(group_id):
         raise ValueError("attention Group ID must be in [0,8)")
 
 
-def placement_rows(scope_owners=None, placement=None):
-    if placement is not None:
-        if scope_owners is not None:
-            raise ValueError("sparse attention requires either placement or scope_owners")
-        return core_lists(placement, 20)
-    physical = scope_placement(scope_owners)
-    return tuple(
-        tuple(physical[owner] % CORES_PER_DEVICE for group in FA_GROUPS[4 * child : 4 * child + 4] for owner in group)
-        for child in range(4)
-    )
-
-
 class Binding(dict):
     @property
     def task_args_by_device(self):
@@ -148,13 +122,12 @@ class Binding(dict):
 def _resident(batch, source, devices, owner, shape, dtype):
     if not isinstance(source, dict):
         return None
-    shard, core = divmod(owner, 30)
-    if len(devices) == 1:
-        core = physical_core_id(owner, source.get("physical_cores"))
+    shard = owner // 30
+    core = physical_core_id(owner, source.get("physical_cores"))
     if source["layout"] != "fa_source_owner_order" or tuple(source["device_ids"]) != devices:
         raise ValueError("attention requires actual FA producer owners")
     view = source["operands"][shard][core]
-    child = 0 if len(devices) == 1 else shard
+    child = 0
     if (
         (view.child, view.core) != (child, core)
         or not view.contiguous
@@ -308,7 +281,7 @@ def prepare(batch, inputs, *, device_ids, group_id, placement):
             memory.get_base_addr(coreid=0).identity
             != memory.get_base_addr(coreid=0, deviceid=device_ids[child]).identity
         ):
-            raise ValueError("attention Device order differs from Worker")
+            raise ValueError("attention Device differs from the Worker selection")
     if "scan" in inputs or any(k in inputs for k in ("selection_fa", "selection_sources", "ids")):
         return _prepare_paged(batch, inputs, device_ids, cores, memories, group_id, placement, initialized)
     plans, sizes, query, cache, sink = _plan(batch, inputs, device_ids, cores)

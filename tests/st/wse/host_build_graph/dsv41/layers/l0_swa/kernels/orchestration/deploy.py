@@ -34,7 +34,7 @@ def index_projection(inputs):
     )
 
 
-def validate_stage_placements(stage_placements, *, direct=False):
+def validate_stage_placements(stage_placements):
     """Normalize per-child output layouts before any operator writes SRAM."""
     counts = {"wo_input": 30, "wo_projection": 20, "hc_ffn": 20, "gate": 30, "ffn": 30}
     rows = {}
@@ -82,7 +82,7 @@ def bind_output_ffn(binding, *, projection_group=5, hc_group=6, score_group=3, l
         ("gate", gate, dict(group_ids=(score_group, FRONT_GROUPS[1]))),
         ("ffn", ffn, dict(group_ids=(FRONT_GROUPS[1],))),
     ):
-        bind(name, [module.arguments(stages[name], child, **groups) for child in range(4)])
+        bind(name, [module._rank_segment_arguments(stages[name], segment, **groups) for segment in range(4)])
     return stages["ffn"]
 
 

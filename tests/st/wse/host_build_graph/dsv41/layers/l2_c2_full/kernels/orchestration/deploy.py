@@ -128,7 +128,7 @@ def plan_layout(options, placements):
     for t, owners in enumerate(LI_GROUPS):
         panel, token = divmod(t, 2)
         child = 0
-        original = tuple(owner_site(r, True, q) for r in owners)
+        original = tuple(owner_site(r, q) for r in owners)
         fragments = layout.partition((start + t + 1) // 2)
         positions, merge = layout.choose_sites(
             original,

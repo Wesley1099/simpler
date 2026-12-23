@@ -17,7 +17,7 @@ namespace dsv41::hc_ffn {
 #include "layout.h"
 inline constexpr unsigned Tensors = 20 + 60;
 
-inline orchestration::Tasks deploy_direct(
+inline orchestration::Tasks deploy(
     orchestration::Composition &graph, const std::array<const ChipTaskArgs *, 4> &panels,
     const orchestration::Tasks &incoming = {}
 ) {

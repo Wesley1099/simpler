@@ -17,7 +17,7 @@
 
 namespace dsv41::qa_norm {
 inline constexpr unsigned Kernel = 14;
-inline void deploy_direct(const ChipTaskArgs &args) {
+inline void deploy(const ChipTaskArgs &args) {
     const unsigned tokens = args.scalar<unsigned>(1), count = tokens * 10;
     if (!tokens || tokens > 8) throw std::invalid_argument("invalid QA Norm token count");
     const auto scalars = unsigned(args.scalar_count());

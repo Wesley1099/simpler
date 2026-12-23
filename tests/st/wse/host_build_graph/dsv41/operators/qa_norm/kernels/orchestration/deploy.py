@@ -46,7 +46,7 @@ def _placement(qa, devices, cores, token_count):
     return (row,), source_windows
 
 
-def prepare(batch, inputs, *, device_ids=(0, 1, 2, 3), cores=None, token_count=8, publish_bf16=True):
+def prepare(batch, inputs, *, device_ids=(0,), cores=None, token_count=8, publish_bf16=True):
     """Bind a complete QA or a physical directory of pending QA replicas."""
     if type(token_count) is not int or not 1 <= token_count <= 8:
         raise ValueError("QA normalization requires one to eight tokens")
@@ -62,7 +62,7 @@ def prepare(batch, inputs, *, device_ids=(0, 1, 2, 3), cores=None, token_count=8
         actual = memory.get_base_addr(coreid=0)
         declared = memory.get_base_addr(coreid=0, deviceid=devices[child])
         if actual.identity != declared.identity or actual.base != declared.base:
-            raise ValueError("physical Device IDs differ from the Worker's actual child windows")
+            raise ValueError("physical Device ID differs from the Worker's selected Device")
     length = ARENA_BYTES if publish_bf16 else CODES_BYTES
     host_offset = (length + 63) // 64 * 64
     allocations, cleanup = allocate_frames(batch, memories, placement, length if distributed else host_offset + 20480)

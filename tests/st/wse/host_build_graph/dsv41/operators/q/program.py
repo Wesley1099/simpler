@@ -18,7 +18,7 @@ from simpler.wse import SramBinding
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common import indexer_exchange, indexer_runtime
-from ...common.topology import CORES, direct_device_ids, physical_core_id, placement_override
+from ...common.topology import CORES, single_device_ids, physical_core_id, placement_override
 from ..qa_norm import program as qa_norm
 from .kernels.orchestration import deploy
 from .kernels.orchestration.qa_norm_input import pending_source, wait_for_source
@@ -75,7 +75,7 @@ def prepare(
     source = inputs.get("qr_source")
     if source is not None:
         wait_for_source(source)
-    devices = direct_device_ids(worker, device_ids)
+    devices = single_device_ids(worker, device_ids)
     placement = placement_override(placement)
     physical = tuple(physical_core_id(owner, placement) for owner in range(CORES))
     with SramBinding(worker) as batch:
@@ -123,18 +123,18 @@ def prepare(
         if fixture is not None:
             kernels["producer"] = fixture.kernel
         stages = binding.stages()
-        stages["producer"] = indexer_runtime.arguments(fixture, len(devices))
+        stages["producer"] = indexer_runtime.arguments(fixture, 1)
         stages["qa"] = (
-            tuple(qa_norm.arguments(qa, c) for c in range(len(devices)))
+            (qa_norm.arguments(qa, 0),)
             if qa is not None
-            else indexer_runtime.empty(len(devices))
+            else indexer_runtime.empty(1)
         )
         binding.root = indexer_runtime.Root(
             batch,
             devices,
             stages,
             kernels,
-            children=tuple(range(len(devices))),
+            children=(0,),
             core_ids=physical,
             exchanges=(fixture, *binding.transfers),
             images=(binding.image,),

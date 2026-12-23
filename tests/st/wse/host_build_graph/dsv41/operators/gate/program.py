@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable, TaskArgs, TensorArgType
+from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
@@ -22,7 +22,7 @@ from ...common.deployment import EXPERT_UP
 from ...common.host_binding import encode_bf16, launch_registered, preparation
 from ...common.role_frames import root_arguments
 from ...common.tensor_transfer import Endpoint
-from ...common.topology import direct_device_ids, placement_override
+from ...common.topology import single_device_ids, placement_override
 from .kernels.orchestration.deploy import prepare as bind
 
 
@@ -85,7 +85,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_dispatch=T
 
 
 def prepare(worker, inputs, *, device_ids=None, placement=None, batch=None):
-    device_ids = direct_device_ids(worker, device_ids)
+    device_ids = single_device_ids(worker, device_ids)
     placement = placement_override(placement)
     producer = inputs.get("hc_binding")
     local = inputs.get("xffn", inputs.get("local"))
@@ -108,30 +108,52 @@ def prepare(worker, inputs, *, device_ids=None, placement=None, batch=None):
         return result
 
 
-def arguments(binding, child, *, group_ids):
+def _rank_segment_arguments(binding, segment, *, group_ids):
+    """Build one bounded layer-stage segment for the existing resident ABI."""
     if len(group_ids) != 2 or len(set(group_ids)) != 2 or any(g not in range(8) for g in group_ids):
         raise ValueError("Gate requires two distinct groups")
+    if type(segment) is not int or not 0 <= segment < 4:
+        raise ValueError("Gate segment must be one of the four logical rank ranges")
+    from simpler.task_interface import TaskArgs, TensorArgType
+
     args = TaskArgs()
-    for frame in binding["frames"][30 * child : 30 * child + 30]:
+    for frame in binding["frames"][30 * segment : 30 * segment + 30]:
         args.add_tensor(frame, TensorArgType.INOUT)
-    for value in (
+    values = [
         group_ids[0] + 256 * group_ids[1],
         binding["capacity"],
         binding["external_rows"],
-        *binding["words"][30 * child : 30 * (child + 1)],
-    ):
+        *binding["words"][30 * segment : 30 * (segment + 1)],
+    ]
+    rows = binding.get("slot_rows", ())
+    if len(rows) == 3:
+        for index in range(30):
+            word = values[3 + index]
+            slot = (word >> 16) & 7
+            if 1 <= slot <= 3:
+                values[3 + index] = word | (rows[slot - 1] << 26)
+    for value in values:
         args.add_scalar(value)
     return args
 
 
-def direct_arguments(binding, *, group_ids):
-    first = arguments(binding, 0, group_ids=group_ids)
-    sources = binding["sources"]
-    return root_arguments(binding, (first.scalar(i) for i in range(3)), sources)
+def arguments(binding, *, group_ids):
+    if len(group_ids) != 2 or len(set(group_ids)) != 2 or any(g not in range(8) for g in group_ids):
+        raise ValueError("Gate requires two distinct groups")
+    rows = binding.get("slot_rows", ())
+    if len(rows) != 3 or any(type(row) is not int or not 0 <= row < 64 for row in rows):
+        raise ValueError("Gate requires three bounded routed slot lengths")
+    header = (
+        group_ids[0] + 256 * group_ids[1],
+        binding["capacity"],
+        binding["external_rows"],
+        rows[0] | rows[1] << 16 | rows[2] << 32,
+    )
+    return root_arguments(binding, header, binding["sources"])
 
 
 def launch(worker, program, binding, *, group_ids, config=None):
-    args = direct_arguments(binding, group_ids=group_ids)
+    args = arguments(binding, group_ids=group_ids)
     return launch_registered(worker, binding["batch"], lambda: program.register(worker, args), args, config)
 
 

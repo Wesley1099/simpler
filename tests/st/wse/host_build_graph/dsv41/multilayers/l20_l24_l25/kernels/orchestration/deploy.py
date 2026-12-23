@@ -21,7 +21,7 @@ from .....common import host_binding
 from .....common.fixed_global_regions import reclamation_pending
 from .....common.index_traffic import trace_handoff
 from .....common.tensor_transfer import Endpoint
-from .....common.topology import FA_GROUPS, direct_device_ids, owner_site
+from .....common.topology import FA_GROUPS, single_device_ids, owner_site
 from .....layers.l0_swa.kernels.orchestration.deploy import validate_stage_placements
 from .....layers.l20_c1_full import program as l20_program
 from .....layers.l24_c1_reindex import program as l24_program
@@ -89,7 +89,7 @@ def _preflight(worker, device_ids, ledger):
     writes = []
     for entry in ledger:
         for owner in entry["owners"]:
-            child, core = owner_site(owner, worker.level == 2)
+            child, core = owner_site(owner)
             window = memories[child].get_base_addr(coreid=core)
             writes.append(
                 (
@@ -122,7 +122,7 @@ def _compressed_pages(binding, table):
     return pages
 
 
-def _layer_placements(stage_placements, *, direct):
+def _layer_placements(stage_placements):
     placements = {}
     if stage_placements is None:
         stage_placements = {}
@@ -133,7 +133,7 @@ def _layer_placements(stage_placements, *, direct):
             raise ValueError(f"unsupported layer placement: {layer}")
         if not isinstance(stages, dict):
             raise ValueError(f"layer {layer} requires a dictionary of stage placements")
-        placements[layer] = validate_stage_placements(stages, direct=direct)
+        placements[layer] = validate_stage_placements(stages)
     return placements
 
 
@@ -151,9 +151,8 @@ def deploy(
 ):
     if tuple(sorted(inputs)) != (20, 24, 25):
         raise ValueError("the resident case requires original layers 20, 24 and 25")
-    direct = worker.level == 2
-    devices = direct_device_ids(worker, device_ids)
-    placements = _layer_placements(stage_placements, direct=direct)
+    devices = single_device_ids(worker, device_ids)
+    placements = _layer_placements(stage_placements)
     values = {layer: dict(sample if isinstance(sample, dict) else vars(sample)) for layer, sample in inputs.items()}
     for layer, sample in values.items():
         if (

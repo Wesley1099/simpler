@@ -25,7 +25,7 @@ def wait_for_source(source):
         ready.wait()
 
 
-def validate_source(memories, source, query_count, *, members, device_ids=(0, 1, 2, 3)):  # noqa: PLR0912
+def validate_source(memories, source, query_count, *, members, device_ids=(0,)):  # noqa: PLR0912
     if not isinstance(source, dict):
         raise ValueError("Q requires an explicit QR source")
     shape = source.get("shape")

@@ -21,7 +21,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 from ...common import fixed_global_regions as storage
 from ...common import host_binding
 from ...common.tensor_transfer import Endpoint
-from ...common.topology import direct_device_ids, placement_override
+from ...common.topology import single_device_ids, placement_override
 from .kernels.orchestration import deploy as stages
 from .kernels.orchestration import layout as L
 
@@ -165,7 +165,7 @@ def deploy(
     lookup_outputs=False,
 ):
     dependencies = host_binding.resident_dependencies(stages.producer_inputs(inputs))
-    device_ids = direct_device_ids(worker, device_ids)
+    device_ids = single_device_ids(worker, device_ids)
     placement = placement_override(placement)
     if arena_offset < 0 or arena_offset % 64:
         raise ValueError("Engram arena must be 64-byte aligned")
@@ -184,12 +184,18 @@ def deploy(
             live=live,
         )
         args = TaskArgs()
-        for rank, (frame, arena, x) in enumerate(zip(stage.frames, stage.arenas, stage.residual, strict=True)):
-            args.add_tensor(frame.slice(0, arena.nbytes + L.SHARD).tensor(), TensorArgType.INOUT)
-            args.add_tensor(x.tensor(), TensorArgType.INPUT)
-            directory = L.directory(rank)
-            args.add_tensor(frame.slice(frame.nbytes - directory, directory).tensor(), TensorArgType.INPUT)
+        external_x = any(
+            x.address.identity != frame.address.identity
+            or x.address.base < frame.address.base
+            or x.address.base + x.nbytes > frame.address.base + frame.nbytes
+            for frame, x in zip(stage.frames, stage.residual, strict=True)
+        )
+        for frame, x in zip(stage.frames, stage.residual, strict=True):
+            args.add_tensor(frame.tensor(), TensorArgType.INOUT)
+            if external_x:
+                args.add_tensor(x.tensor(), TensorArgType.INPUT)
         args.add_scalar(int(lookup_outputs))
+        args.add_scalar(int(external_x))
         for word in host_binding.physical_core_words(frame.core for frame in stage.frames):
             args.add_scalar(word)
         if dependencies:
@@ -217,7 +223,8 @@ def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
 def build(binding, *, build_dir, pto_isa_root=None):
     source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
     core = build_core(build_dir=build_dir, pto_isa_root=pto_isa_root)
-    signature = [D.INOUT, D.IN, D.IN] * stages.OWNERS + [D.SCALAR] * (1 + stages.OWNERS // 8)
+    external_x = binding.root_args.tensor_count() == 2 * stages.OWNERS
+    signature = ([D.INOUT, D.IN] * stages.OWNERS if external_x else [D.INOUT] * stages.OWNERS) + [D.SCALAR] * 12
     entry = ChipCallable.build(
         signature=signature,
         func_name="aicpu_orchestration_entry",

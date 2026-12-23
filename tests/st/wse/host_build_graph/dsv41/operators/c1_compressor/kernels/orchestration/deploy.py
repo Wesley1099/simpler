@@ -13,12 +13,11 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 
 import numpy as np
-from simpler.task_interface import DataType, TaskArgs, TensorArgType
+from simpler.task_interface import DataType
 
 from .....common import compressor_binding, host_binding
 from .....common import fixed_global_regions as storage
 from .....common.c1_cache import cache_slots, main_updates
-from .....common.deployment import pack_core_list
 from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
 from . import layout as L
@@ -42,40 +41,6 @@ def inputs_for_batches(inputs):
     if "following" in inputs:
         sources.append(inputs["following"])
     return L.CACHE if "main_cache" in inputs else L.PROJECT, tuple(sources), ()
-
-
-def _arguments(plan, operands, targets, group):
-    rows = [pack_core_list(plan.placement[r][1] for r in row) for row in plan.ranks]
-    result = []
-    for child, ranks in enumerate(plan.ranks):
-        task = TaskArgs()
-        packed = [0, 0, 0]
-        for i, rank in enumerate(ranks):
-            packed[i // 9] |= rank << (7 * (i % 9))
-            task.add_tensor(plan.frames[rank].slice(0, plan.layouts[rank].workspace).tensor(), TensorArgType.INOUT)
-            task.add_tensor(operands[0, rank], TensorArgType.INPUT)
-        if plan.batches == 2:
-            for rank in ranks:
-                task.add_tensor(operands[1, rank], TensorArgType.INPUT)
-        if targets and child == 0:
-            for i, rank in enumerate(ranks):
-                row = plan.layouts[rank].row
-                if row != L.MISSING:
-                    packed[2] |= 1 << (16 + i)
-                    task.add_tensor(targets[row].tensor, TensorArgType.INOUT)
-            task.add_tensor(plan.cache["pool"]["home_tensors"][child], TensorArgType.INOUT)
-        for value in (
-            child,
-            group,
-            plan.mode,
-            plan.batches,
-            *plan.device_ids,
-            *(v for row in rows for v in row),
-            *packed,
-        ):
-            task.add_scalar(value)
-        result.append(task)
-    return tuple(result)
 
 
 @dataclass
@@ -319,7 +284,7 @@ def prepare(
     operands, static = _bind(result, sources, queries, weight, gamma, rotation, slots, targets)
     frames = tuple(frame.slice(0, layout.workspace).tensor() for frame, layout in zip(frames, layouts, strict=True))
     prefixes = {rank: row for row, rank in enumerate(roots)} if targets else {}
-    result.arguments = compressor_binding.direct_arguments(
+    result.arguments = compressor_binding.arguments(
         result, frames, operands, targets, group_id, mode, count, prefixes, prefixes
     )
     abi = compressor_binding.direct_bindings(result, physical, targets)

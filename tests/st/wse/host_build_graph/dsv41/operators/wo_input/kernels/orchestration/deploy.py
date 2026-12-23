@@ -49,7 +49,7 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
     physical = tuple((0, core, memories[0].get_base_addr(coreid=core)) for core in cores)
     for child, core, window in physical:
         if memories[child].get_base_addr(coreid=core, deviceid=device_ids[child]).identity != window.identity:
-            raise ValueError("physical Device list differs from Worker child order")
+            raise ValueError("physical Device differs from the Worker's selected Device")
     if len(sources) not in (0, 1, 16) or (not replicas and coefficients is None):
         raise ValueError("expected complete attention or 16 roots and at least one rotation source")
     shape = (16, 32, 512) if len(sources) == 1 else (32, 512)

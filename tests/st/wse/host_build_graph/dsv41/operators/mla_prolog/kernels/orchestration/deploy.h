@@ -70,7 +70,7 @@ inline orchestration::Tasks direct_delivery(
     );
 }
 
-inline orchestration::Tasks deploy_direct(
+inline orchestration::Tasks deploy(
     orchestration::Composition &graph, const DirectParts &hc, const ChipTaskArgs &qa, const DirectParts &qkv,
     const DirectParts &cache, const DirectParts &hidden, const DirectParts &qr, const DirectParts &query,
     const orchestration::Tasks &incoming = {}
@@ -78,7 +78,7 @@ inline orchestration::Tasks deploy_direct(
     const auto norm = hc_qa::direct_phase(graph, hc, true, incoming);
     const auto delivered = direct_delivery(graph, hidden, 229, norm);
     const auto front = hc_qa::direct_phase(graph, hc, false, delivered);
-    const auto normalized = graph.call(qa, qa_norm::deploy_direct, front);
+    const auto normalized = graph.call(qa, qa_norm::deploy, front);
     const auto kv = window_qkv::direct_phase(graph, qkv, false, delivered);
     const auto cached = window_cache::direct_phase(graph, cache, false, kv);
     const auto qr_ready = direct_delivery(graph, qr, 226, normalized);
