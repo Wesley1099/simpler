@@ -9,10 +9,11 @@
 """Check Sparse Attention on one Device."""
 
 import json
+from contextlib import ExitStack
 
 import pytest
 from simpler import Worker
-from simpler.task_interface import CallConfig
+from simpler.task_interface import CallConfig, DataType
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn import golden

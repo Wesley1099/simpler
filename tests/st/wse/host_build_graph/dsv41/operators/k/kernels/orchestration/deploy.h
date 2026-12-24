@@ -42,19 +42,20 @@ inline void submit_post(const Args &args) {
 template <class Args>
 inline void submit_pipeline(const Args &args) {
     const auto count = unsigned(args.scalar_count());
-    if ((count != 8 && count != 9) || args.template scalar<unsigned>(0) != 8)
+    if ((count != 9 && count != 10) || args.template scalar<unsigned>(0) != 8)
         throw std::invalid_argument("invalid K pipeline arity");
     const unsigned rows = args.template scalar<unsigned>(1), mode = args.template scalar<unsigned>(2),
                    owner = args.template scalar<unsigned>(3);
     const auto group = args.template scalar<unsigned>(4), kernel = args.template scalar<unsigned>(5),
                cache = args.template scalar<unsigned>(6);
-    if (!rows || rows > 8 || owner >= 8 || mode > 2 || group >= 8 || cache > 1 ||
-        args.template scalar<uint64_t>(7) > 131072 - rows || args.tensor_count() != unsigned(16 + 24 * cache) ||
+    const auto delay = args.template scalar<uint64_t>(8);
+    if (delay > 16777216 || (delay && !cache) || !rows || rows > 8 || owner >= 8 || mode > 2 || group >= 8 ||
+        cache > 1 || args.template scalar<uint64_t>(7) > 131072 - rows || args.tensor_count() != unsigned(16 + 24 * cache) ||
         (cache && ((rows != 4 && rows != 8) || kernel != Kernel)))
         throw std::invalid_argument("invalid K pipeline placement or writeback");
     const auto device = rt_wse_device_id();
     auto core_at_rank = [&](unsigned rank) {
-        return physical_core_id(args, 8, rank, rank);
+        return physical_core_id(args, 9, rank, rank);
     };
     std::vector<wse::GroupEndpoint> members;
     for (unsigned rank = 0; rank < 8; ++rank)
@@ -90,6 +91,7 @@ inline void submit_pipeline(const Args &args) {
             }
             b.add_scalar(base);
         }
+        b.add_scalar(delay);
         launch.placement.emplace_back(core_at_rank(rank));
         launch.block_args.push_back(&b);
     }

@@ -12,6 +12,7 @@
 #include "host_build_graph/host/orchestration/orchestration_base.h"
 #include "host_build_graph/host/orchestration/calendar_graph_submit.h"
 #include "launch_spec.h"
+#include <stdexcept>
 
 static inline TaskOutputTensors
 rt_submit_wse_task(int32_t kernel_id, const CoreTaskArgs &args, const WseLaunchSpec &launch) {
@@ -19,6 +20,27 @@ rt_submit_wse_task(int32_t kernel_id, const CoreTaskArgs &args, const WseLaunchS
     if (ctx->ops->is_fatal(ctx)) return {};
     return static_cast<const WseOrchOps *>(ctx->ops)->submit_wse(ctx, kernel_id, args, launch);
 }
+// Only the number of external tensors belongs to the orchestration. The Host
+// binds all deployment-owned storage operands in one pass, independently of Core order.
+static inline void rt_wse_bind_sram(int32_t external_tensors) {
+    auto *ctx = current_orch_context();
+    if (!ctx->ops->is_fatal(ctx)) static_cast<const WseOrchOps *>(ctx->ops)->bind_sram(ctx, external_tensors);
+}
+
+// Views derived from the returned logical root retain its identity until binding.
+static inline simpler::hbg::Tensor rt_wse_tensor(uint32_t core, const TensorCreateInfo &info) {
+    auto *ctx = current_orch_context();
+    if (ctx->ops->is_fatal(ctx)) return {};
+    return static_cast<const WseOrchOps *>(ctx->ops)->tensor(ctx, core, info);
+}
+
+// One input and one destination view, plus optional control dependencies.
+static inline TaskOutputTensors rt_submit_wse_comm_task(const CoreTaskArgs &args, const WseCommSpec &spec = {}) {
+    auto *ctx = current_orch_context();
+    if (ctx->ops->is_fatal(ctx)) return {};
+    return static_cast<const WseOrchOps *>(ctx->ops)->submit_comm(ctx, args, spec);
+}
+
 // Resolve a contiguous GM range in the address space of the Device executing this orchestration.
 static inline simpler::hbg::Tensor
 rt_global_tensor(uint32_t domain_id, uint64_t byte_offset, const uint32_t *shape, uint32_t ndims, DataType dtype) {
@@ -35,6 +57,14 @@ static inline uint64_t rt_wse_kernel_sync_address(uint32_t device, uint64_t byte
 static inline uint32_t rt_wse_device_id() {
     return static_cast<const WseOrchOps *>(current_orch_context()->ops)->device_id;
 }
+// The local Device's application windows precede peer mappings in physical Core order.
+static inline wse::MemoryWindow rt_wse_local_sram(uint32_t core) {
+    const auto *ops = static_cast<const WseOrchOps *>(current_orch_context()->ops);
+    if (!ops->sram || core >= ops->sram->size()) throw std::out_of_range("Missing local SRAM window");
+    const auto &window = ops->sram->at(core);
+    if (window.device_id != ops->device_id || window.owner != core) throw std::out_of_range("Invalid local SRAM Core");
+    return {window.base, window.bytes};
+}
 static inline void rt_define_wse_group(uint32_t id, const std::vector<wse::GroupMember> &members) {
     auto *ctx = current_orch_context();
     if (ctx->ops->is_fatal(ctx)) return;
@@ -44,6 +74,12 @@ static inline void rt_define_wse_group(uint32_t id, const std::vector<wse::Group
     for (const auto &member : members)
         endpoints.push_back({ops->device_id, member.core_id, member.pe_id});
     ops->define_group(ctx, id, std::move(endpoints));
+}
+// All participating Devices declare the same ordered physical endpoints.
+static inline void rt_define_wse_domain_group(uint32_t id, std::vector<wse::GroupEndpoint> members) {
+    auto *ctx = current_orch_context();
+    if (ctx->ops->is_fatal(ctx)) return;
+    static_cast<const WseOrchOps *>(ctx->ops)->define_group(ctx, id, std::move(members));
 }
 static inline int32_t rt_available_core_count() { return rt_available_cluster_count(); }
 

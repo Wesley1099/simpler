@@ -127,7 +127,9 @@ def _probe(batch, memories, cache, producer, start, site):
 def _prepare_scan(batch, inputs, scope, cache):
     devices = cache.devices
     start = inputs["batches"][0]["start"]
-    qw = indexer_qw.prepare_host(batch, inputs["query"], device_ids=devices, scope_owners=scope, group_ids=(3, 4))
+    qw = indexer_qw.prepare_host(
+        batch, inputs["query"], fused_q=True, device_ids=devices, scope_owners=scope, group_ids=(3, 4)
+    )
     slots = tuple(tuple((0, physical_core_id(scope[owner])) for owner in group) for group in LI_GROUPS)
     rows = tuple(tuple(f.rows for f in partition((start + t + 1) // 2)) for t in range(8))
     layout = SimpleNamespace(
@@ -177,6 +179,7 @@ def _keys(batch, inputs, cache, rows, members, owner, cores):
             values["prefix_rows"] = rows
         if in_place:
             values["index_cache"] = cache.index
+            values["publish_delay_iters"] = inputs.get("publish_delay_iters", 0)
         start = data["start"] // (8 // rows)
         values.update(start=start, kernel_id=132, group_id=0, k_members=members, k_owner=owner, observe_input=True)
         selected = (*cores, *(physical_core_id(i) for i in range(CORES) if physical_core_id(i) not in cores))
@@ -190,12 +193,13 @@ def _compress(batch, inputs, cache, rows, scope, keys):
     batches = inputs["batches"]
     rotation = np.concatenate([b["rotation"] for b in batches])
     targets = tuple(v for k in keys for v in k.prefix)
-    values = dict(x=batches[0]["x"], start=batches[0]["start"], main_cache=cache.main)
+    values = dict(start=batches[0]["start"], main_cache=cache.main)
+    if rows == 8:
+        values.update(batches=tuple(b["x"] for b in batches), wk=inputs["wk"], gamma=inputs["gamma"], rotation=rotation)
+        return c1.prepare(batch, values, device_ids=cache.devices, targets=targets)
+    values["x"] = batches[0]["x"]
     if len(batches) == 2:
         values["following"] = batches[1]["x"]
-    if rows == 8:
-        values.update(wk=inputs["wk"], gamma=inputs["gamma"], rotation=rotation)
-        return c1.prepare(batch, values, device_ids=cache.devices, targets=targets)
     slots = {owner: i for i, owner in enumerate(sorted(scope[:80]))}
     members = tuple(slots[owner] for owner in scope[:80])
     values.update(inputs["compressor"], main_rotation=rotation)
@@ -219,8 +223,9 @@ def _check_compression(compressor, keys, memories, devices):
         return
     compressor.validate()
     for n, stage in enumerate(keys):
+        prefix = f"k_prefix{n}" if stage.rows == 8 else ("latent", "following")[n]
         for r, target in enumerate(stage.prefix):
-            src = compressor.fields[r, "following" if n else "latent"]
+            src = compressor.fields[r, prefix]
             if (
                 (src.child, src.core, src.device_id, src.nbytes)
                 != (target.child, target.core, target.device, target.nbytes)

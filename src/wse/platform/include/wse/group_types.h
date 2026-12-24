@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <type_traits>
 namespace wse {
+inline constexpr uint32_t GROUP_WAIT_SECONDS = 15;
 inline constexpr uint32_t GROUP_REGION_CORES = 36;
 inline constexpr uint32_t LOCAL_GROUPS_PER_REGION = 16;
 inline constexpr uint32_t CROSS_GROUP_COUNT = 8;
@@ -48,7 +49,7 @@ struct GroupPort {
     void *context{};
     uint32_t (*rank)(void *, uint64_t task, uint32_t, uint32_t, uint32_t){};
     uint32_t (*size)(void *, uint64_t task, uint32_t){};
-    GroupMember (*member)(void *, uint64_t task, uint32_t, uint32_t){};
+    GroupEndpoint (*member)(void *, uint64_t task, uint32_t, uint32_t){};
     void (*sync)(void *, uint64_t task, uint32_t, uint32_t, uint32_t){};
     void (*abort)(void *, const char *){};
     void (*depart)(void *, uint64_t task, uint32_t core, uint32_t pe){};

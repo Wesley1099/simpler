@@ -31,7 +31,14 @@ In standalone runs, D80 HC Pre also uses `1e-20`. D81 RMSNorm uses `1e-6`, which
 
 ## Simpler deployment
 
-Logical rank `r` uses child `r % 4` and physical Core `cores[r % 4][r // 4]`. The default lists contain Cores 0–19 on each Device. Deployment uses the same ordered Core list for SRAM binding, task placement and Group members. Each Device schedules two 20-Block tasks. `deploy_norm()` submits kernel 201 for local preparation, statistics reduction and gather, normalization and quantization. `deploy_projection()` submits kernel 1 for QA projection, reduction, gather and finalization. MLA gathers the normalized shards between these tasks so the KV branch can start independently of QA projection. Both reductions use the shared in-place AllReduce on the 80 SRAM endpoints registered during Host preparation.
+Logical rank `r` uses child `r % 4` and physical Core `cores[r % 4][r // 4]`. The default lists contain Cores 0–19 on each Device. Deployment uses the same ordered Core list for SRAM binding, task placement and Group members. Each Device schedules two 20-Block tasks. `deploy_norm()` submits kernel 201 for local preparation, statistics reduction and gather, normalization and quantization. `deploy_projection()` submits kernel 1 for QA projection, reduction, gather and finalization. After HC Norm, MLA schedules QA Projection and Hidden Gather in parallel:
+
+```text
+K201 → K1
+     ↘ K229 → K18
+```
+
+K1 occupies the 20 QA Cores and K229 occupies the disjoint 10 KV Cores on each Device. KV Projection waits for Hidden Gather. K201 closes its 80-Core Group so every remote BF16 NORM shard is visible before K229 reads it. Both reductions use the shared in-place AllReduce on the 80 SRAM endpoints registered during Host preparation.
 
 [Native arena layout](../../operators/hc_qa/kernels/orchestration/layout.py) · [Native deployment](../../operators/hc_qa/kernels/orchestration/deploy.py)
 
@@ -58,3 +65,6 @@ The complete layer directly binds HC norm, residuals and coefficients. QA source
 ## Standalone cases
 
 `sharded` validates numerical results on 80 Cores with fixed inputs. `boundary` adds zero rows, MX32 rounding and scale boundaries, and effective K columns on the last Core. Both cases check `y`, `norm`, `coefficients` and `qa`, recompute `q` and `qscale` from the independent CPU reference's BF16 `norm`, and compare them byte for byte. Observed views of codes and scales use U8; `cube_a` and `cube_as` are exported as U8 `[1,17408]` and `[1,32]`, respectively, to check valid activations and K128 padding.
+
+The CPU QA reference accumulates decoded MX dot products in FP64 and
+rounds once to FP32 before BF16 conversion, as in the WO reference.

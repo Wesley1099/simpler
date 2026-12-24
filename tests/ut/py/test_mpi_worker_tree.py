@@ -23,7 +23,6 @@ from simpler.mpi_direct_topology import MpiDirectTopology, load_runtime_manifest
 from simpler.startup_artifacts import StartupArtifactSpec
 from simpler.startup_preparation import NodeStartupHook
 from simpler.task_interface import TaskArgs
-from simpler.worker import RemoteCallable
 
 from tests.ut.py.test_worker._harness import requires_sim_binaries
 
@@ -70,7 +69,8 @@ def test_recursive_runtime_manifest_preserves_names_and_logical_ids():
     assert (cpu.kind, cpu.level, cpu.worker_id) == ("sub", 4, 7)
 
 
-def test_compact_l3_subworker_ids_follow_local_devices():
+@pytest.mark.parametrize("first, second", [(25, 7), (1, 0)])
+def test_compact_l3_subworker_ids_follow_local_devices(first, second):
     topology = MpiDirectTopology.from_dict(
         {
             "executor_ranks": [
@@ -81,10 +81,29 @@ def test_compact_l3_subworker_ids_follow_local_devices():
                     "platform": "a2a3sim",
                     "device_ids": [3, 1],
                     "num_sub_workers": 2,
-                }
+                    "logical_id": first,
+                    "declaration_index": 1,
+                },
+                {
+                    "rank": 2,
+                    "worker_id": 1,
+                    "host": "localhost",
+                    "platform": "a2a3sim",
+                    "device_ids": [2],
+                    "logical_id": second,
+                    "declaration_index": 0,
+                },
             ]
         }
     )
+    tree = topology.worker_topology()
+    assert [child.worker_id for child in tree.workers] == [second, first]
+    plan = WorkerPlan.from_topology(tree, {})
+    assert [child.child_id for child in plan.workers] == [first, second]
+    with Worker(level=4) as worker:
+        worker._set_worker_plan(plan)
+        assert worker._next_level_slot(second) == worker._next_level_slot(tree.workers[0]) == 1
+        assert worker._next_level_slot(first) == worker._next_level_slot(tree.workers[1]) == 0
     assert [child.worker_id for child in topology.worker_topology(1).subworkers] == [2, 3]
 
 
@@ -257,7 +276,7 @@ def test_close_drains_mpi_task_before_scheduler_hook(tmp_path, monkeypatch, requ
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         listener.settimeout(10)
-        handle = worker.register(RemoteCallable("tree_hooks.entry:blocked_task"), workers=[0])
+        handle = worker.register("tree_hooks.entry:blocked_task", kind="orch", level=3)
         worker.init()
 
         def dispatch(orch, _args, config):
@@ -273,7 +292,7 @@ def test_close_drains_mpi_task_before_scheduler_hook(tmp_path, monkeypatch, requ
             peer.sendall(b"x")
             assert peer.recv(1) == b"y"
 
-        run = worker.submit(dispatch)
+        run = worker.submit(worker.register(dispatch, kind="orch"))
         with listener.accept()[0] as peer, ThreadPoolExecutor(max_workers=1) as pool:
             released = pool.submit(release_on_close, peer)
             worker.close()

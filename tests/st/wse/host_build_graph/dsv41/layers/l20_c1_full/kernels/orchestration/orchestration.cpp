@@ -8,7 +8,6 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-
 #include "../../../../common/orchestration/native_arguments.h"
 #include "bindings.h"
 namespace l0_bindings = paged_bindings;

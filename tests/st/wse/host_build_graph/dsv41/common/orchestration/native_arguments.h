@@ -105,8 +105,51 @@ public:
         tensors_(tensor_count),
         scalars_(scalars),
         scalar_count_(scalar_count) {
-        for (uint32_t index = 0; index < tensor_count; ++index) {
-            const auto &desc = descs[index];
+        init_views(root);
+    }
+
+    template <class Args>
+    RootViewArguments(
+        const Args &root, std::vector<ViewDesc> owned_descs, const uint64_t *scalars, uint32_t scalar_count
+    ) :
+        root_(&extract_root(root)),
+        owned_descs_(std::move(owned_descs)),
+        descs_(owned_descs_.data()),
+        tensors_(owned_descs_.size()),
+        scalars_(scalars),
+        scalar_count_(scalar_count) {
+        init_views(root);
+    }
+
+    struct TensorSlot {
+        const simpler::hbg::Tensor &tensor;
+        const simpler::hbg::Tensor &ref() const { return tensor; }
+    };
+
+    TensorSlot tensor(uint32_t index) const {
+        if (index >= tensors_.size()) throw std::invalid_argument("generated native view index out of range");
+        return TensorSlot{tensors_[index]};
+    }
+    const ViewDesc &desc(uint32_t index) const {
+        if (!descs_ || index >= tensors_.size())
+            throw std::invalid_argument("generated native view descriptor out of range");
+        return descs_[index];
+    }
+    TensorArgType tag(uint32_t index) const { return desc(index).tag; }
+    uint32_t tensor_count() const { return static_cast<uint32_t>(tensors_.size()); }
+    uint32_t scalar_count() const { return scalar_count_; }
+    template <class T>
+    T scalar(uint32_t index) const {
+        if (index >= scalar_count_) throw std::invalid_argument("generated native scalar index out of range");
+        return static_cast<T>(scalars_[index]);
+    }
+    const ChipTaskArgs &root() const { return *root_; }
+
+private:
+    template <class Args>
+    void init_views(const Args &root) {
+        for (uint32_t index = 0; index < tensors_.size(); ++index) {
+            const auto &desc = descs_[index];
             if (desc.window >= uint32_t(root.tensor_count()) || !desc.ndims || desc.ndims > 5)
                 throw std::invalid_argument("invalid generated native view descriptor");
             if (desc.source_kind == 1) {
@@ -138,35 +181,11 @@ public:
         }
     }
 
-    struct TensorSlot {
-        const simpler::hbg::Tensor &tensor;
-        const simpler::hbg::Tensor &ref() const { return tensor; }
-    };
-
-    TensorSlot tensor(uint32_t index) const {
-        if (index >= tensors_.size()) throw std::invalid_argument("generated native view index out of range");
-        return TensorSlot{tensors_[index]};
-    }
-    const ViewDesc &desc(uint32_t index) const {
-        if (!descs_ || index >= tensors_.size())
-            throw std::invalid_argument("generated native view descriptor out of range");
-        return descs_[index];
-    }
-    TensorArgType tag(uint32_t index) const { return desc(index).tag; }
-    uint32_t tensor_count() const { return static_cast<uint32_t>(tensors_.size()); }
-    uint32_t scalar_count() const { return scalar_count_; }
-    template <class T>
-    T scalar(uint32_t index) const {
-        if (index >= scalar_count_) throw std::invalid_argument("generated native scalar index out of range");
-        return static_cast<T>(scalars_[index]);
-    }
-    const ChipTaskArgs &root() const { return *root_; }
-
-private:
     static const ChipTaskArgs &extract_root(const ChipTaskArgs &root) { return root; }
     static const ChipTaskArgs &extract_root(const RootViewArguments &views) { return views.root(); }
 
     const ChipTaskArgs *root_;
+    std::vector<ViewDesc> owned_descs_;
     const ViewDesc *descs_;
     std::vector<simpler::hbg::Tensor> tensors_;
     const uint64_t *scalars_;

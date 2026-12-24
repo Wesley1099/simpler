@@ -6,10 +6,11 @@ through Block placement on that runtime. The
 [DSv4.1 Retrieval test](../host_build_graph/dsv41/README.md#single-device-retrieval)
 uses this standard configuration.
 
-The existing `l25_c1_reuse_30core.json` model supports tests that require
-four L2 Devices in one GM domain, including the original DSv4.1 deployment.
-Each Device in that model has 30 Cores. Both models provide 100 MiB of
-SRAM per Core with 256 KiB reserved for the runtime.
+The standard model has 100 MiB of SRAM per Core with 256 KiB reserved for
+the runtime. Tests that require four 30-Core Devices in one GM domain
+share `l25_c1_reuse_30core.json`. It provides 160 MiB per Core, including
+a 2 MiB runtime reserve for the descriptors needed by the
+[DSv4.1 40-layer case](../host_build_graph/dsv41/cases/multilayers/l0_l39/tensor-shapes.md).
 
 The configuration is a CMake input selected explicitly through
 `SIMPLER_WSE_CONFIG_FILE`, not a setting modified while Workers are running.

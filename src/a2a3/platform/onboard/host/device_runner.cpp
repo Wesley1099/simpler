@@ -25,11 +25,8 @@
 
 #include <dlfcn.h>
 
-#include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <string>
-#include <thread>
 #include <vector>
 #include "acl/acl.h"
 #include "acl/error_codes/rt_error_codes.h"
@@ -953,22 +950,16 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
                 return launch_rc;
             }
             sink.mark_submitted();
-            // The AICPU kernel spins in the handshake until the AICore workers
-            // publish, but it returns on its own schedule: the AICore kernel may
-            // still be in its tail. Queueing this run's own AICore boundary ahead
-            // of the AICPU boundary record is what makes that record cover both
-            // kernels, and it is the only thing a successor can safely be
-            // ordered behind.
-            //
-            // A caller-bound run requires this reference; reservation failure
-            // fails its launch. Without a caller, an optional successor boundary
-            // can degrade to non-joinable. Once the wait is attempted, failure
-            // is Partial because the stream may already hold the reference.
+            // AICPU can return while AICore is still writing. Caller exit and
+            // output DMA require this join. A successor-only boundary can lose
+            // joinability if reservation fails. A failed enqueue is always
+            // Partial because the stream may already hold the reference.
             void *core_done = nullptr;
             bool whole_operator = false;
-            const bool needs_join = prepared.joinable_boundary || prepared.caller_stream != nullptr;
+            const bool required_join = prepared.caller_stream != nullptr || prepared.output_staging != nullptr;
+            const bool needs_join = prepared.joinable_boundary || required_join;
             const int own_rc = needs_join ? open_own_boundary_wait(prepared, &core_done) : 0;
-            if (prepared.caller_stream != nullptr && own_rc != 0) return own_rc;
+            if (required_join && own_rc != 0) return own_rc;
             if (needs_join && own_rc == 0) {
                 int wait_rc = queue_own_boundary_wait(prepared, streams.aicpu, core_done);
                 if (wait_rc != 0) return wait_rc;
@@ -980,6 +971,8 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
                 if (!prepared.caller_owns_submission)
                     (void)mark_run_boundary(RunBoundaryMarks::Position::WholeOperatorEnd, prepared, streams.aicpu);
             }
+            const int output_rc = queue_program_outputs(prepared, streams.aicpu);
+            if (output_rc != 0) return output_rc;
             const int boundary_rc =
                 record_run_boundary(prepared, RunCompletionFence::StreamRole::Aicpu, -1, whole_operator);
             if (boundary_rc != 0) return boundary_rc;
@@ -1479,24 +1472,6 @@ int DeviceRunner::finalize_impl() {
         dep_gen_collector_.stop_for_device_failure();
 
         const bool sdma_provisioned = dma_workspace_handle_ != nullptr;
-
-        // CANN exposes no retirement fence for its CP-process SDMA streams.
-        // On CANN 9.0.0 with driver 26.0.rc1, hardware runs established
-        // this handoff delay as a containment workaround, not a portable
-        // runtime guarantee. Do not delay ordinary (non-SDMA) failures.
-        if (sdma_provisioned) {
-            constexpr uint64_t kCANN900FatalHandoffMs = 10000;
-            constexpr uint64_t kDeviceDownSettleMarginMs = 5000;
-            const uint64_t op_timeout_ms = (timeout_config_.op_execute_timeout_us + 999) / 1000;
-            const uint64_t configured_handoff_ms = op_timeout_ms + kDeviceDownSettleMarginMs;
-            const uint64_t reset_delay_ms = std::max(kCANN900FatalHandoffMs, configured_handoff_ms);
-            LOG_WARN(
-                "SDMA fatal teardown workaround (CANN 9.0.0/driver 26.0.rc1): "
-                "waiting %llu ms before force reset; no runtime retirement fence is available",
-                static_cast<unsigned long long>(reset_delay_ms)
-            );
-            std::this_thread::sleep_for(std::chrono::milliseconds(reset_delay_ms));
-        }
 
         // force_reset_device() drains before it resets and returns 0 only when
         // its post-reset probe confirms the card, so a second pass runs against

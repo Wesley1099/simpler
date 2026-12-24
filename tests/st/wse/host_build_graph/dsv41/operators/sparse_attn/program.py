@@ -17,6 +17,7 @@ from simpler.task_interface import CoreCallable
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common import host_binding
+from ...common.compiler import compiler_with_flags
 from ...common.deployment import PHYSICAL_CORE_WORDS
 from ...common.exchange.native import upload
 from ...common.orchestration.native_arguments import NativeBindings
@@ -31,9 +32,9 @@ CORE_FIELDS = [D.INOUT] + [D.IN] * (len(FIELDS) - 1)
 PAGED_SIGNATURE = ([D.INOUT] + [D.IN] * (len(PAGED_FIELDS) - 1)) * 20 + [D.IN]
 
 
-def children(platform="wsesim", *, build_dir, pto_isa_root=None):
+def children(platform="wsesim", *, build_dir, pto_isa_root=None, c2_reuse_mla=False):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
-    compiler = KernelCompiler(platform)
+    compiler = compiler_with_flags(platform, *(["-DDSV41_C2_REUSE_MLA"] if c2_reuse_mla else []))
     incore = compiler.compile_incore(
         str(HERE / "kernels/incore/kernel.cpp"),
         core_type="",
@@ -98,12 +99,12 @@ def prepare(worker, inputs, *, device_ids=None, group_id=2, placement=None, batc
     return binding
 
 
-def build_device(binding, work_dir, *, pto_isa_root=None):
+def build_device(binding, work_dir, *, pto_isa_root=None, c2_reuse_mla=False):
     return binding["bindings"].compile_callable(
         "wsesim",
         HERE / "kernels/orchestration/orchestration.cpp",
         work_dir,
-        children(build_dir=work_dir, pto_isa_root=pto_isa_root),
+        children(build_dir=work_dir, pto_isa_root=pto_isa_root, c2_reuse_mla=c2_reuse_mla),
         reusable_for=__name__,
     )
 

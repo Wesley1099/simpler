@@ -188,6 +188,8 @@ def test_nested_deferred_notify_classifies_host_soc(tmp_path, monkeypatch, model
         ("a2a3sim", "host_build_graph", "sim"),
         ("a5", "tensormap_and_ringbuffer", "a5-fabric-v1"),
         ("a5sim", "tensormap_and_ringbuffer", "sim"),
+        ("a5", "host_build_graph", "a5-fabric-v1"),
+        ("a5sim", "host_build_graph", "sim"),
     ],
 )
 def test_l4_deployment_declares_callable_targets_before_init(platform, runtime, profile):
@@ -259,8 +261,8 @@ def test_l4_mpi_places_l2_children_across_hosts(platform):
 @pytest.mark.parametrize(
     ("parent", "children", "message"),
     [
-        ("a5", [{"device_ids": [0], "runtime": "host_build_graph"}], "tensormap_and_ringbuffer"),
-        ("a5sim", [{"device_ids": [0], "runtime": "host_build_graph"}], "tensormap_and_ringbuffer"),
+        ("a5", [{"device_ids": [0], "runtime": "invalid"}], "runtime"),
+        ("a5sim", [{"device_ids": [0], "runtime": "invalid"}], "runtime"),
         ("a5", [{"device_ids": [0], "platform": "a2a3"}], "platform"),
         ("a5", [{"device_ids": [0]}, {"role": "subworker", "platform": "a2a3"}], "platform"),
         (None, [{"device_ids": [0], "platform": "a5"}, {"device_ids": [1]}], "platform"),
@@ -276,8 +278,8 @@ def test_l4_mpi_rejects_unsupported_a5_placements(parent, children, message):
 @pytest.mark.parametrize("parent", ["a5", None])
 def test_l4_mpi_rejects_unsupported_a5_controller_runtime(parent):
     deployment = {"children": [{"device_ids": [0], "platform": "a5"}]}
-    with pytest.raises(ValueError, match="tensormap_and_ringbuffer"):
-        Worker(level=4, platform=parent, deployment=deployment, runtime="host_build_graph")
+    with pytest.raises(ValueError, match="runtime"):
+        Worker(level=4, platform=parent, deployment=deployment, runtime="invalid")
 
 
 def test_direct_mpi_profiles_without_native_extension():
@@ -1536,20 +1538,20 @@ def test_worker_init_rejects_open_mpi_before_starting_executors(monkeypatch, cpu
 @pytest.mark.parametrize(
     ("scheduler_ms", "op_us", "sync_ms", "session_s", "expected"),
     [
-        (None, "45000000", "50000", 30, 130),
-        (None, "75000001", "80000", 30, 190.001),
-        ("2000", "3000000", "6000", 30, 46),
+        (None, "45000000", "50000", 30, 80),
+        (None, "75000001", "80000", 30, 110),
+        ("2000", "3000000", "6000", 30, 36),
         ("2000", "3000000", "6000", 200, 200),
-        (None, "invalid", "2147483648", 30, 130),
+        (None, "invalid", "2147483648", 30, 80),
         # Invalid ordering discards all overrides on the device.
-        (None, "3000000", "6000", 30, 130),
-        ("3000", "3000000", "6000", 30, 130),
-        ("2000", "6000000", "6000", 30, 130),
-        ("2000", "3000000", "3500", 30, 130),
-        ("2000", "3000000", "3501", 30, 43.501),
-        ("2000", str(2**64 - 1), "6000", 30, 130),
-        ("invalid", "3000000", "6000", 30, 130),
-        ("2000", "\u00a03000000", "6000", 30, 130),
+        (None, "3000000", "6000", 30, 80),
+        ("3000", "3000000", "6000", 30, 80),
+        ("2000", "6000000", "6000", 30, 80),
+        ("2000", "3000000", "3500", 30, 80),
+        ("2000", "3000000", "3501", 30, 33.501),
+        ("2000", str(2**64 - 1), "6000", 30, 80),
+        ("invalid", "3000000", "6000", 30, 80),
+        ("2000", "\u00a03000000", "6000", 30, 80),
     ],
 )
 def test_supervisor_reserves_device_cleanup_time(
@@ -1609,7 +1611,7 @@ def test_worker_waits_for_supervisor_cleanup_after_admitting_devices(admitted, p
     if admitted:
         assert timeout is not None
         if platform == "a2a3":
-            assert timeout > 100  # 50 s SDMA handoff and up to 50 s device drain before reset
+            assert 80 < timeout <= 80 + worker_launch_mod.SUPERVISOR_EXIT_GRACE_S
         else:
             assert 0 < timeout <= launch.topology.session_timeout_s
     else:
@@ -1644,10 +1646,98 @@ def test_standalone_worker_forwards_rank_python_to_supervisor(monkeypatch):
 
 
 @pytest.mark.parametrize("platform", ["a5", "a5sim"])
-def test_a5_tmr_keeps_mailbox_by_default(platform):
-    with Worker(level=3, platform=platform, device_ids=[0]) as worker:
+@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+def test_a5_keeps_mailbox_by_default(platform, runtime):
+    with Worker(level=3, platform=platform, device_ids=[0], runtime=runtime) as worker:
         assert not worker._use_default_l3_mpi
         assert worker._owned_mpi_launch is None
+
+
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+def test_l4_runtime_defaults_preserve_per_child_overrides(platform):
+    tmr = "tensormap_and_ringbuffer"
+    deployment = {"children": [{"device_ids": [0], "runtime": tmr}, {"device_ids": [1]}]}
+    with Worker(level=4, platform=platform, runtime="host_build_graph", deployment=deployment) as worker:
+        assert worker._owned_mpi_launch is not None
+        topology = worker._owned_mpi_launch.topology
+        first, second = topology.children_of(0)
+        assert first.runtime == tmr
+        assert second.runtime == ("host_build_graph" if platform == "a5sim" else tmr)
+        for child in (first, second):
+            (chip,) = topology.children_of(child.rank)
+            assert chip.runtime == child.runtime
+        if platform == "a5sim":
+            chip_fn = ChipCallable.build(signature=[], func_name="dispatch", binary=b"\0", children=[])
+            with pytest.raises(RuntimeError, match="heterogeneous chip child contexts"):
+                worker.register(chip_fn)
+
+
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+def test_a5_direct_hbg_tree(platform):
+    local, peer = "192.0.2.1", "192.0.2.2"
+    with Worker(
+        level=4,
+        platform=platform,
+        runtime="host_build_graph",
+        deployment={
+            "controller_host": local,
+            "children": [
+                {"host": peer, "device_ids": [3, 1]},
+                {"device_ids": [3]},
+                {"role": "subworker", "host": peer},
+            ],
+        },
+        num_sub_workers=1,
+    ) as worker:
+        assert worker._owned_mpi_launch is not None
+        topology = worker._owned_mpi_launch.topology
+        assert load_runtime_manifest_data(topology.runtime_manifest(7)) == (topology, 7)
+        profile = "a5-fabric-v1" if platform == "a5" else "sim"
+        assert (topology.controller_runtime, topology.controller_comm_profile) == ("host_build_graph", profile)
+        remote, here, host, extra = topology.children_of(0)
+        assert not topology.controller_disable_pgo
+        manifest = topology.runtime_manifest(7)
+        manifest["executor_ranks"][topology.children_of(remote.rank)[0].rank - 1]["disable_pgo"] = True
+        with pytest.raises(ValueError, match="disable_pgo"):
+            load_runtime_manifest_data(manifest)
+        assert remote.rank > here.rank
+        assert topology.device_members(remote) == ((3, peer, 0), (1, peer, 1))
+        assert topology.device_members(here) == ((3, local, 2),)
+        assert [(s.worker_id, s.host) for s in (host, extra)] == [(2, peer), (3, local)]
+        assert all(s.platform == platform for s in topology.executors)
+        for spec in topology.executors:
+            if spec.level:
+                assert (spec.runtime, spec.comm_profile) == ("host_build_graph", profile)
+            else:
+                assert spec.runtime == "python" and not spec.device_ids
+
+
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+def test_a5_hbg_mpi_forwards_pgo_only_to_chips(platform):
+    with Worker(
+        level=3,
+        platform=platform,
+        runtime="host_build_graph",
+        device_ids=[4, 0],
+        disable_pgo=True,
+        l2_transport="mpi",
+        subworker_ids=[17],
+    ) as worker:
+        assert worker._owned_mpi_launch is not None
+        chips = worker._mpi_direct_worker_specs
+        assert [(s.worker_id, s.device_ids) for s in chips] == [(0, (4,)), (1, (0,))]
+        topology = worker._owned_mpi_launch.topology
+        manifest = topology.runtime_manifest(7)
+        parsed, _ = load_runtime_manifest_data(manifest)
+        assert parsed.controller_disable_pgo
+        for chip in chips:
+            with runtime_mod._create_rank_worker(parsed, chip) as child:
+                assert child._disable_pgo
+        (host,) = worker._mpi_subworker_specs
+        assert host.public_worker_id == 17
+        manifest["executor_ranks"][0]["disable_pgo"] = False
+        with pytest.raises(ValueError, match="disable_pgo"):
+            load_runtime_manifest_data(manifest)
 
 
 @pytest.mark.parametrize("platform", ["a5", "a5sim"])
@@ -1702,8 +1792,8 @@ def test_a5_mpi_placement_keeps_device_identity_local_to_each_host(platform):
 @pytest.mark.parametrize(
     ("options", "message"),
     [
-        ({"runtime": "host_build_graph"}, "tensormap_and_ringbuffer"),
-        ({"runtime": "host_build_graph", "num_sub_workers": 1}, "tensormap_and_ringbuffer"),
+        ({"runtime": "invalid"}, "runtime"),
+        ({"runtime": "invalid", "num_sub_workers": 1}, "runtime"),
     ],
 )
 def test_a5_mpi_rejects_unsupported_options_before_launch(platform, options, message):
@@ -1996,7 +2086,7 @@ def test_rejected_next_level_submission_releases_only_unused_host_buffers(groupe
                 else:
                     orch.submit_next_level(target, first, cfg, worker=1)
 
-        run = worker.submit(graph)
+        run = worker.submit(worker.register(graph, kind="orch"))
         try:
             native.submit_next_level.assert_called_once()
             native.submit_next_level_group.assert_not_called()
@@ -2038,7 +2128,7 @@ def test_mpi_buffer_rejects_forged_or_retargeted_allocation(monkeypatch):
         buf = worker.remote_malloc(worker=0, nbytes=8)
         with pytest.raises(ValueError):
             worker.remote_free(copy.copy(buf))
-        for field in ("_worker_id", "_buffer_id", "_generation"):
+        for field in ("_worker_slot", "_owner_slot", "_worker_id", "_owner_worker_id", "_buffer_id", "_generation"):
             with monkeypatch.context() as patch:
                 patch.setattr(buf, field, getattr(buf, field) + 1)
                 with pytest.raises(ValueError):
@@ -2282,11 +2372,12 @@ def _cpu_subworker_transport_case(*, automatic, platform, transport, mpi):
             def submit(orch, run_args, _cfg):
                 orch.submit_sub(handle, run_args)
 
+            submit_entry = worker.register(submit, kind="orch")
             if mpi:
                 with pytest.raises(ValueError, match='1 MiB per-task.*l2_transport="mailbox"'):
-                    worker.run(submit, args=args)
+                    worker.run(submit_entry, args=args)
             else:
-                worker.run(submit, args=args)
+                worker.run(submit_entry, args=args)
             with large.host_view() as view:
                 assert struct.unpack_from("<q", view, limit) == (31 if mpi else 33,)
 
@@ -2294,7 +2385,7 @@ def _cpu_subworker_transport_case(*, automatic, platform, transport, mpi):
                 struct.pack_into("<q", view, 0, 17)
             small_args = TaskArgs()
             small_args.add_tensor(small.tensor((1,), DataType.INT64), TensorArgType.INOUT)
-            worker.run(submit, args=small_args)
+            worker.run(submit_entry, args=small_args)
             with small.host_view() as view:
                 assert struct.unpack_from("<q", view) == (19,)
         finally:
@@ -2341,7 +2432,9 @@ def _subworker_host_copy_case(*, nested, platform, automatic=False):
             oversized_args = TaskArgs()
             oversized_args.add_tensor(oversize.tensor((1,), DataType.INT64, byte_offset=wire.MAX_INLINE_PAYLOAD_BYTES))
             with pytest.raises(ValueError, match="1 MiB per-task"):
-                worker.run(lambda orch, _args, _cfg: orch.submit_sub(update, oversized_args))
+                worker.run(
+                    worker.register(lambda orch, _args, _cfg: orch.submit_sub(update, oversized_args), kind="orch")
+                )
             with host.host_view() as data:
                 struct.pack_into("<5q", data, 0, 3, 5, -7, 19, -11)
 
@@ -2366,10 +2459,10 @@ def _subworker_host_copy_case(*, nested, platform, automatic=False):
                     orch.submit_next_level(forward, child, cfg, worker=0)
 
             with pytest.raises(RuntimeError, match="injected SUB error"):
-                worker.run(lambda orch, _args, cfg: graph(orch, 1, cfg))
+                worker.run(worker.register(lambda orch, _args, cfg: graph(orch, 1, cfg), kind="orch"))
             with host.host_view() as data:
                 assert struct.unpack_from("<5q", data) == (3, 5, -7, 19, -11)
-            run = worker.submit(lambda orch, _args, cfg: graph(orch, 0, cfg))
+            run = worker.submit(worker.register(lambda orch, _args, cfg: graph(orch, 0, cfg), kind="orch"))
             try:
                 if nested:
                     worker.unregister(direct_only)
@@ -2412,7 +2505,7 @@ def _a5_subworker_pool_case(directory):
                 release.write(b"x")
             assert blocked.wait(5)
 
-        worker.run(graph)
+        worker.run(worker.register(graph, kind="orch"))
         assert (root / "fast").read_text() == "7"
         assert (root / "slow").read_text() == "3"
 
@@ -2438,7 +2531,9 @@ def _subworker_disconnect_case():
             args = TaskArgs()
             args.add_tensor(host.tensor((1,), DataType.INT64), TensorArgType.INOUT)
             with pytest.raises(RuntimeError):
-                worker.run(lambda orch, _args, _cfg: orch.submit_sub(target, args, worker=3))
+                worker.run(
+                    worker.register(lambda orch, _args, _cfg: orch.submit_sub(target, args, worker=3), kind="orch")
+                )
             disconnected = True
             with host.host_view() as data:
                 assert struct.unpack_from("<q", data) == (41,)
@@ -2595,7 +2690,7 @@ def _rejected_sub_submission_case(directory, grouped):
                 else:
                     orch.submit_sub(handle, first)
 
-        run = worker.submit(graph)
+        run = worker.submit(worker.register(graph, kind="orch"))
         try:
             worker.release_buffer(unused)
             worker.release_buffer(large)
@@ -3232,7 +3327,7 @@ def test_forward_windows_of_one_allocation_to_subworker(require_mpi, owner_id, d
             task.add_scalar(dst_start)
             orch.submit_next_level(forward, task, config, worker=1)
 
-        worker.run(dispatch)
+        worker.run(worker.register(dispatch, kind="orch"))
         worker.remote_release_import(src)
         worker.remote_release_import(dst)
         worker.remote_copy_from(owner, data, 10)
@@ -3275,24 +3370,44 @@ def _check_read_only_window(_orch, args, _config):
 def test_two_live_mpi_trees_reject_foreign_allocations_and_imports(require_mpi):
     require_mpi(native=True, default_mpich=True)
 
+    sub = WorkerSpec(kind="sub")
+    tree = WorkerSpec(
+        4,
+        children=[
+            WorkerSpec(3, name="prefill", worker_id=25, children=[sub]),
+            WorkerSpec(3, name="decode", worker_id=7, children=[sub]),
+        ],
+    )
+
     def controller():
-        children = [{"num_sub_workers": 1}, {"num_sub_workers": 1}]
-        return Worker(level=4, platform="a2a3sim", deployment={"children": children})
+        return Worker(tree, platform="a2a3sim", transport="mpi")
 
     with controller() as left, controller() as right:
-        target = right.register(RemoteCallable("tests.ut.py.test_mpi_direct:_check_read_only_window"), workers=[0, 1])
+        target = right.register(_check_read_only_window, kind="orch", children=right.topology.workers)
         left.init()
         right.init()
-        first, second = (w.remote_malloc(worker=0, nbytes=8) for w in (left, right))
+        with pytest.raises(ValueError, match="direct"):
+            right.remote_malloc(worker=left.topology["prefill"], nbytes=8)
+        with pytest.raises(ValueError, match="unknown"):
+            right.remote_malloc(worker=0, nbytes=8)
+        first = left.remote_malloc(worker=25, nbytes=8)
+        second = right.remote_malloc(worker=right.topology["prefill"], nbytes=8)
+        assert first.owner_worker_id == second.worker_id == second.owner_worker_id == 25
         assert (first._buffer_id, first._generation) == (second._buffer_id, second._generation)
         pairs = ((left, first, 41), (right, second, 42))
         for worker, buf, value in pairs:
             worker.remote_copy_to(buf, (ctypes.c_ubyte * 8)(0, 1, 42, value, 44, 45, 6, 7), 8)
         exports = [w.remote_export(buf, offset=2, nbytes=4, access="read") for w, buf, _ in pairs]
-        a, b = left.remote_import(exports[0], worker=1), right.remote_import(exports[1], worker=1)
+        assert exports[0].owner_worker_id == exports[1].owner_worker_id == 25
+        with pytest.raises(ValueError, match="direct"):
+            right.remote_import(exports[1], worker=left.topology["decode"])
+        a = left.remote_import(exports[0], worker=7)
+        b = right.remote_import(exports[1], worker=right.topology["decode"])
+        assert (b.worker_id, b.owner_worker_id) == (7, 25)
+        same_node = right.remote_import(exports[1], worker=b.owner_worker_id)
         assert a.import_id == b.import_id
         with pytest.raises(ValueError, match="different Worker"):
-            right.remote_import(exports[0], worker=1)
+            right.remote_import(exports[0], worker=7)
         with pytest.raises(ValueError, match="different Worker"):
             right.remote_release_import(a)
         for worker, foreign in ((left, second), (right, first)):
@@ -3313,15 +3428,19 @@ def test_two_live_mpi_trees_reject_foreign_allocations_and_imports(require_mpi):
 
         def dispatch(orch, _args, cfg):
             with pytest.raises(ValueError, match="different Worker"):
-                orch.submit_next_level(target, arguments(a), cfg, worker=1)
+                orch.submit_next_level(target, arguments(a), cfg, worker=7)
             with pytest.raises(ValueError, match="different Worker"):
-                orch.submit_next_level_group(target, [TaskArgs(), arguments(a)], cfg, workers=[0, 1])
-            orch.submit_next_level(target, arguments(b), cfg, worker=1)
+                orch.submit_next_level_group(target, [TaskArgs(), arguments(a)], cfg, workers=[25, 7])
+            with pytest.raises(ValueError, match="no eligible remote worker for target 25"):
+                orch.submit_next_level(target, arguments(b), cfg, worker=b.owner_worker_id)
+            orch.submit_next_level(target, arguments(b), cfg, worker=b.worker_id)
+            orch.submit_next_level_group(target, [arguments(same_node), arguments(b)], cfg, workers=[25, 7])
 
-        right.run(dispatch)
+        right.run(right.register(dispatch, kind="orch"))
         assert not a.released and not b.released
         left.remote_release_import(a)
         right.remote_release_import(b)
+        right.remote_release_import(same_node)
         for worker, buf, value in pairs:
             result = (ctypes.c_ubyte * 8)()
             worker.remote_copy_from(buf, result, 8)
@@ -3355,14 +3474,15 @@ def test_direct_mpi_read_only_window_survives_owner_free_until_last_run(require_
 
         first = TaskArgs()
         first.add_scalar(43)
-        worker.run(dispatch, args=first)
+        dispatch_entry = worker.register(dispatch, kind="orch")
+        worker.run(dispatch_entry, args=first)
         worker.remote_copy_to(owner, ctypes.c_ubyte(71), 1, offset=3)
         worker.remote_free(owner)
         assert owner.released and worker._pending_remote_buffer_frees == [owner]
 
         second = TaskArgs()
         second.add_scalar(71)
-        run = worker.submit(dispatch, args=second)
+        run = worker.submit(dispatch_entry, args=second)
         worker.remote_release_import(peer)
         assert peer.released and worker._pending_remote_import_releases == [peer]
         assert worker._pending_remote_buffer_frees == [owner]
@@ -3411,7 +3531,7 @@ def test_direct_mpi_forwarded_window_honors_narrower_import_access(require_mpi):
                 task.add_scalar(int.from_bytes(write.digest[offset : offset + 8], "little"))
             orch.submit_next_level(forward, task, config, worker=1)
 
-        worker.run(dispatch)
+        worker.run(worker.register(dispatch, kind="orch"))
         worker.remote_release_import(peer)
         result = (ctypes.c_ubyte * 8)()
         worker.remote_copy_from(owner, result, 8)
@@ -3451,7 +3571,7 @@ def mpi_direct_cpu_controller(context, *, task_delay=0):
             args.add_scalar(task_delay)
             orch.submit_next_level(handle, args, config, worker=spec.worker_id)
 
-    worker.run(parent)
+    worker.run(worker.register(parent, kind="orch"))
 
 
 def _interrupt_idle_mpi_job(proc, mode, controller_path, supervisor_ready):

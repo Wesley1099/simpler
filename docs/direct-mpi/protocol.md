@@ -109,7 +109,7 @@ A remote TASK argument is a `TensorWire`, defined with the rest of the TASK
 payload below.
 
 The session runner decodes these wire records into a local `CallConfig` and a
-wire `TaskArgs` before calling `inner_worker.run()`. Each tensor becomes a
+wire `TaskArgs` before starting the inner Worker run. Each tensor becomes a
 `Tensor` over the allocation or import window selected by the validated
 descriptor. Its `byte_offset` is relative to that allocation or window.
 An imported buffer keeps the window origin, length and access granted
@@ -191,7 +191,7 @@ their direct parent. They own no devices and do not participate in Fabric domain
 For a nested L3, `RemoteL3Endpoint` builds the payload from `TaskSlotState`
 and sends it through `MpiDirectTransport`. The receiving dispatcher resolves
 the digest in its registry, materializes the tensor views from their sidecar
-descriptors and calls `inner_worker.run()`.
+descriptors and starts the inner Worker run with the resolved program.
 
 `RemoteTaskArgsWire` contains the following fields.
 
@@ -366,7 +366,7 @@ Rules:
 
 - `ChipTensor` remains the L2 ABI. The session runner rebuilds each incoming
   `TensorWire`'s view over the local backing its descriptor names, immediately
-  before `inner_worker.run()`; the L2 leaf under it materializes those into
+  before the inner Worker run. The L2 leaf materializes those views into
   `ChipTensor` as it does on every path.
 - The incoming `TensorWire` carries no address and no local backing. The
   session runner derives the executable local address only from the validated
@@ -397,7 +397,7 @@ Rules:
   that bits 2–3 carry `TensorTransfer` (`NONE` or `H2D`) and bits 4–6 carry
   `TensorArgType`. The receiving L3 advertises this support in HELLO and
   restores both values before invoking its orchestration.
-  A Direct MPI A2/A3 `host_build_graph` L2 also accepts this metadata with
+  A Direct MPI `host_build_graph` L2 on A2/A3 or A5 also accepts this metadata with
   `NONE` so its Host graph can read a staged control tensor. The CHIP
   signature supplies the copy direction and the corresponding wire tag.
   TMR device orchestration requires an uploaded or mapped view.
@@ -631,10 +631,11 @@ target_registry:
   REMOTE_TASK_DISPATCHER
   INNER_L3_WORKER
   REMOTE_CHIP_WORKER
+  WORKER_SUBTREE
 callable_kind:
   PYTHON_IMPORT
   CHIP_CALLABLE
-  PYTHON_SERIALIZED  # optional negotiated extension
+  PYTHON_SERIALIZED
 callable_hash_digest: uint8[32]
 payload_version: uint32
 payload bytes
@@ -651,6 +652,7 @@ Callable registration supports the following target and kind combinations.
 | `INNER_L3_WORKER` | `PYTHON_SERIALIZED` | Optional negotiated extension. |
 | `INNER_L3_WORKER` | `CHIP_CALLABLE` | Required for inner chip callables. |
 | `REMOTE_CHIP_WORKER` | `CHIP_CALLABLE` | Used by the L2 executor. |
+| `WORKER_SUBTREE` (4) | `PYTHON_SERIALIZED` | Scoped registration below an L3 or higher scheduler. |
 
 Unsupported target/kind combinations are rejected during prepare and must not
 create a prepared hashid entry.
@@ -666,10 +668,18 @@ Rules:
   `CHIP_CALLABLE` follows the existing prepare/register path for chip workers.
   A successful inner registration never makes the hashid valid for parent TASK
   frames.
-- Remote orchestration code resolves committed inner handles through the
-  session-runner-local `simpler.remote_l3_session.get_inner_handle(hashid)`
-  helper. The returned handle is owned by `inner_worker` and is valid only
-  inside that session process.
+- `WORKER_SUBTREE` forwards a registration to selected descendants of
+  the receiving scheduler. Its version 1 payload carries a fresh token,
+  paths relative to that scheduler and the program to install. Prepare
+  checks `sha256(payload)` against `callable_hash_digest` and stages the
+  envelope. Commit installs the program recursively and records the handle
+  under the envelope digest. A parent can then pass that digest as a
+  `TaskArgs` reference. The receiver exposes the borrowed handle through
+  `args.handle(i)` for that invocation only. The envelope digest cannot
+  select the scheduler itself as a TASK target.
+- The session-local `simpler.remote_l3_session.get_inner_handle(hashid)`
+  helper resolves committed `INNER_L3_WORKER` programs by their callable
+  hashid. Scoped registrations are excluded from this lookup.
 - `PYTHON_IMPORT` payloads carry a bounded UTF-8 `module:qualname` string.
   The payload parser trims surrounding ASCII whitespace, splits on exactly one
   colon, rejects empty parts, rejects relative module names, and rejects
@@ -692,7 +702,7 @@ Rules:
   The parent and endpoint rebuild the same descriptor, compute
   `sha256(descriptor)`, and compare it with `callable_hash_digest` before
   staging the import.
-- `PYTHON_SERIALIZED` payloads follow
+- `INNER_L3_WORKER` payloads of kind `PYTHON_SERIALIZED` follow
   [../python-callable-serialization.md](../python-callable-serialization.md).
   The inner L3 registry rejects them unless the parent and session explicitly
   negotiate serializer version, payload limits, Python ABI/runtime
@@ -701,9 +711,9 @@ Rules:
   staged entry is published.
 - A session that does not advertise a requested callable kind rejects the
   control request before installing the hashid.
-- The endpoint recomputes the canonical descriptor hashid from the staged
-  descriptor/payload and rejects the control if it does not match
-  `callable_hash_digest`.
+- For direct registrations the endpoint recomputes the canonical descriptor
+  hashid from the staged descriptor or payload and rejects the control if it
+  does not match `callable_hash_digest`.
 - `CHIP_CALLABLE` targets `INNER_L3_WORKER` or `REMOTE_CHIP_WORKER`. The frame never
   embeds a local POSIX shm name from the parent process. The endpoint validates
   the payload against the `CHIP_CALLABLE` canonical descriptor before
@@ -775,15 +785,18 @@ installs successful entries into `inner_worker` before `HELLO READY`.
 Unsupported negotiated extensions, including `PYTHON_SERIALIZED` and
 `STAGED_BLOB`, are rejected rather than partially installed.
 
-Multi-endpoint parent registration uses two-phase visibility:
+Each parent applies two-phase registration to the new MPI registry entries
+for one registration. An existing direct installation only acquires another
+local reference. Each scheduler repeats the procedure for its own children
+when committing a subtree.
 
 1. The parent sends `PREPARE_REGISTER_CALLABLE` to every selected worker.
    Each endpoint validates the descriptor/payload, checks feature gates, stages
    any callable bytes, and records the hashid as prepared but not visible to
    TASK.
 2. If every prepare succeeds, the parent sends `COMMIT_REGISTER_CALLABLE` to
-   every selected worker. A successful commit makes the hashid visible to
-   later TASK frames on that endpoint.
+   every selected worker. A successful commit makes the registration available
+   to later TASK frames in the requested scope.
 3. If any prepare or commit fails, the parent withholds the handle. It uses
    `ABORT_REGISTER_CALLABLE` to discard staged entries and
    `UNREGISTER_CALLABLE` to release installed references. Aborting a staged
@@ -793,6 +806,16 @@ The parent serializes registration and release of the same digest through
 the last control reply and any rollback. After a successful final release,
 a new registration installs the callable again. It never revives an old
 handle.
+
+For `WORKER_SUBTREE`, each acquisition has a separate envelope digest.
+The parent aborts a prepare if it never attempted commit. Once it attempts
+commit, it sends unregister on rollback, including after a lost reply.
+The receiving scheduler releases the handle installed for that envelope
+or discards the staged envelope if commit did not finish. If recursive
+installation failed and rollback was unconfirmed, the scheduler reports
+that failure on unregister even when it has no handle. The parent blocks
+the program digest and isolates that scheduler. Registrations of the same
+program in overlapping subtrees have independent release obligations.
 
 Chip rollback depends on which registry owns the reference.
 
@@ -938,9 +961,8 @@ the same endpoint. Reply frames carry the answered request sequence and become
 visible only after the corresponding request side effects.
 
 The baseline endpoint admits at most one TASK in flight. State-changing CONTROL
-frames serialize with that TASK and are not applied concurrently with
-`inner_worker.run()`. This serializes callable registration, buffer release
-and domain lifetime changes with task execution.
+frames serialize with that TASK. Callable registration, buffer release and
+domain lifetime changes wait for the inner Worker run to finish.
 
 A Direct MPI controller can send a header-only `PEER_CANCEL` with the in-flight
 L2 task's sequence on the `COMMAND_REQUEST` tag. Before submission or ordered

@@ -31,7 +31,7 @@ inline void bind_combine_block(
     if (args.tag(index) != TensorArgType::INOUT || args.tag(index + 1) != TensorArgType::INPUT || frame.ndims != 1 ||
         table.ndims != 1 || !frame.is_contiguous || !table.is_contiguous || frame.dtype != DataType::UINT8 ||
         table.dtype != DataType::UINT8 || table.nbytes() != sizeof(CombineSources) ||
-        (frame.nbytes() != OutputBytes && frame.nbytes() != OutputBytes + CoefficientScratch))
+        (frame.nbytes() != CombineFrameBytes && frame.nbytes() != CombineFrameBytes + CoefficientScratch))
         throw std::invalid_argument("Combine frame or source table");
     frame.manual_dep = table.manual_dep = true;
     block.add_inout(frame);

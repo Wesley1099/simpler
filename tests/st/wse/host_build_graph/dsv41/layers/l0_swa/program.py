@@ -67,6 +67,7 @@ class Binding:
     runs: list = field(default_factory=list)
     capture_prefix: str = ""
     stage_placements: dict = field(default_factory=dict)
+    workspace_bytes_per_stage: int | None = None
 
     calls: Calls = field(init=False, repr=False)
 
@@ -154,8 +155,11 @@ def build_backbone(
     build_dir,
     pto_isa_root=None,
     publish_layer_output=False,
+    flash_norm=False,
+    c2_reuse_mla=False,
     recipes_dispatch=False,
     recipes_bf16=False,
+    compensated_wo_a=False,
     compensated_projection=False,
 ):
     """Describe the shared subgraphs and prepare the optional Combine program."""
@@ -164,8 +168,11 @@ def build_backbone(
         build_dir=build_dir,
         pto_isa_root=pto_isa_root,
         publish_layer_output=publish_layer_output,
+        flash_norm=flash_norm,
+        c2_reuse_mla=c2_reuse_mla,
         recipes_dispatch=recipes_dispatch,
         recipes_bf16=recipes_bf16,
+        compensated_wo_a=compensated_wo_a,
         compensated_projection=compensated_projection,
     )
     return {"_layer": descriptor}
@@ -354,10 +361,23 @@ def compile_children(built, *, include_front):
     options = dict(platform=built.platform, pto_isa_root=built.pto_isa_root)
     root, children = built.build_dir, []
     if include_front:
-        for name, module in (("front", mla_program), ("swa", attention)):
-            children.extend(module.children(build_dir=root / name, **options))
+        children.extend(
+            mla_program.children(build_dir=root / "front", flash_norm=built.options.get("flash_norm", False), **options)
+        )
+        children.extend(
+            attention.children(build_dir=root / "swa", c2_reuse_mla=built.options.get("c2_reuse_mla", False), **options)
+        )
     children.append((26, input_program.build_core(build_dir=root / "wo_input", **options)))
-    children.append((101, projection_program.build_core(build_dir=root / "wo_projection", **options)))
+    children.append(
+        (
+            101,
+            projection_program.build_core(
+                build_dir=root / "wo_projection",
+                compensated_wo_a=built.options.get("compensated_wo_a", False),
+                **options,
+            ),
+        )
+    )
     for name, module, flags in (
         ("hc_ffn", hc_program, {}),
         ("gate", gate_program, {"recipes_dispatch": built.options.get("recipes_dispatch", False)}),
@@ -493,14 +513,18 @@ def complete(binding, run, *, registrations=(), retry_timeout=False):
     except TimeoutError:
         if not retry_timeout or run.finalized:
             raise
-        binding.batch.wait(run)
+        binding.batch.wait(run, timeout=1200)
     binding.calls.completed = (*binding.calls.completed, run)
     binding.calls.retire(*registrations)
     return run
 
 
 def stage_config(binding, name):
-    config = binding.config
+    # Native CallConfig exposes writable properties but has no Python copy constructor.
+    config = CallConfig()
+    for attribute, prop in vars(CallConfig).items():
+        if isinstance(prop, property) and prop.fset is not None:
+            setattr(config, attribute, getattr(binding.config, attribute))
     if binding.capture_prefix:
         config.output_prefix = binding.capture_prefix if name is None else f"{binding.capture_prefix}-{name}"
     return config

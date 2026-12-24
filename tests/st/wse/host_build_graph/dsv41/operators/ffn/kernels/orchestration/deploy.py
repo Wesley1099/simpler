@@ -177,6 +177,8 @@ X_BYTES = LOCAL_TOKENS * 4 * WIDTH * 2
 MIX_BYTES = LOCAL_TOKENS * 4 * 4
 REMOTE_BYTES = LOCAL_TOKENS * 3 * WIDTH * 2
 COEFFICIENT_SCRATCH = 4 * 24 * 4
+SHARED_SCRATCH = LOCAL_TOKENS * WIDTH * 2
+COMBINE_FRAME_BYTES = X_BYTES + MIX_BYTES + SHARED_SCRATCH
 TABLE_BYTES = (4 + LOCAL_TOKENS + 3) * ENDPOINT_BYTES
 
 
@@ -286,7 +288,7 @@ def bind_combine(batch, experts, routes, mixed, remote, device_ids, group_id):
     sources = _combine_sources(experts, routes, mixed, devices, sites)
     ep_inputs = _ep_inputs(batch, remote, devices)
     lengths = [
-        X_BYTES + MIX_BYTES + (0 if (fields[-1].child, fields[-1].core) == site else COEFFICIENT_SCRATCH)
+        COMBINE_FRAME_BYTES + (0 if (fields[-1].child, fields[-1].core) == site else COEFFICIENT_SCRATCH)
         for fields, site in zip(sources, sites, strict=True)
     ]
     sizes = [n + TABLE_BYTES + (REMOTE_BYTES if ep_inputs is None else 0) for n in lengths]

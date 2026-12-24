@@ -26,6 +26,10 @@ def _members(devices, cores):
     return {(device, core, pe) for device in devices for core in cores for pe in range(4)}
 
 
+def _ffn_group_round_count(keep_down_shards):
+    return 5 + int(keep_down_shards)
+
+
 def _bounds(records):
     return min(start["monotonic_ns"] for start, _ in records), max(end["monotonic_ns"] for _, end in records)
 
@@ -44,6 +48,37 @@ def check_projection(path, devices, *, binding, entry):
     return inspect_projection(path, devices, binding, entry)
 
 
+def check_index_publication(kernels, rounds, roles, key, physical_cores):
+    """Check the in-place writer and the first die-wide Scan rendezvous in one Run."""
+
+    def role(event):
+        return roles[str(event["task_id"])][0]
+
+    device = key.device_ids[0]
+    writer = device, key.cores[7]
+    records = key.outputs["records"]
+    assert (records.device_id, records.core) != writer
+    assert len(key.targets) == 4
+    for row in key.targets:
+        assert len(row) == 32 and all((ep.device_id, ep.core) == writer for ep in row[-4:])
+    markers, publication, releases = [], [], []
+    for barrier in rounds:
+        first = barrier["arrivals"][0]
+        if first["kind"] == "block" and role(first) == 132 and (first["device_id"], first["core_id"]) == writer:
+            markers.append(first["monotonic_ns"])
+        if first["kind"] == "group" and role(first) == 132:
+            publication.append(barrier["last"]["monotonic_ns"])
+        if first["kind"] == "group" and role(first) == 138 and first["group_id"] == 24:
+            assert {endpoint(e) for e in barrier["arrivals"].values()} == _members(key.device_ids, physical_cores)
+            releases.append(min(e["monotonic_ns"] for e in barrier["releases"].values()))
+    # K shares the records at its fourth Group round and retires all replica writes at its fifth.
+    assert len(publication) == 5 and len(releases) == 2
+    shared, retired = sorted(publication)[-2:]
+    assert sum(shared <= marker <= retired for marker in markers) == 1, "missing delayed K writer rendezvous"
+    latest = max(end["monotonic_ns"] for begin, end in kernels.values() if role(begin) == 132)
+    assert latest <= min(releases), "Scan passed its entry barrier before K finished publishing"
+
+
 def _host_orders(binding, layer, combine):
     """Return the planned physical Core of every Block in submission order."""
     stages = binding.stages
@@ -55,7 +90,7 @@ def _host_orders(binding, layer, combine):
     qa = front["qa"]
     orders = {
         201: dense_rank_order,
-        229: tuple(chain.from_iterable(hc + kv[shard::4] for shard, hc in enumerate(dense))),
+        229: tuple(kv),
         18: tuple(kv),
         20: tuple(chain.from_iterable(cache["cores"])),
         1: dense_rank_order,
@@ -109,9 +144,9 @@ def _layer_groups(binding, orders):
         return binding.bindings.records[name][0]["scalars"][i]
 
     hc, die, kv = front["group_ids"]
-    add(201, hc, 3 + 2 * bool(front["hc"]["mask"]))
+    add(201, hc, 4 + 2 * bool(front["hc"]["mask"]))
     add(1, hc, 3)
-    add(229, die, 2)
+    add(229, kv, 2)
     add(18, kv, 3)
     add(61, 3, 4)
     add(132, 0, 5)
@@ -134,15 +169,15 @@ def _layer_groups(binding, orders):
     packet_group = scalar("wo_input")
     if scalar("wo_input", 2):
         for panel in range(4):
-            add(26, packet_group + panel, 3, orders[26][16 * panel : 16 * (panel + 1)])
+            add(26, packet_group + panel, 1, orders[26][16 * panel : 16 * (panel + 1)])
     else:
-        add(26, packet_group, 3)
+        add(26, packet_group, 1)
     add(101, scalar("wo"), 2 + 2 * stages["wo_projection"]["exchange"])
-    add(234, scalar("hc_ffn"), 9)
+    add(234, scalar("hc_ffn"), 2)
     gate = stages["gate"]
     add(238, scalar("gate") & 255, 7, tuple(gate["owners"][rank] for rank in gate["scores"]))
     add(238, scalar("gate") >> 8, 5)
-    add(244, scalar("ffn"), 5 + stages["ffn"]["keep_down_shards"])
+    add(244, scalar("ffn"), _ffn_group_round_count(stages["ffn"]["keep_down_shards"]))
     if 104 in orders:
         add(104, scalar("engram"), 4)
     if 136 in orders:
@@ -174,7 +209,7 @@ def _paged_graph(layer, folder, expected):
             ids[k] = tid
     required = [
         (201, 229),
-        (229, 1),
+        (201, 1),
         (1, 14),
         (14, 226),
         (226, 17),
@@ -242,6 +277,10 @@ def _check_dispatch(binding, layer, path, expected):
         actual[task, begin["core_id"], begin["pe_id"]] += 1
         records[task].append((begin, end))
     assert actual == Counter((task, core, pe) for task, cores in tasks.values() for core in cores for pe in range(4))
+    if layer in (2, 14) and binding.stages["key"].arguments.scalar(8):
+        check_index_publication(
+            kernels, rounds, tasks, binding.stages["key"], binding.stages["front"]["physical_cores"]
+        )
     groups = _layer_groups(binding, expected) if layer in (2, 14) else None
     epochs = defaultdict(set)
     for barrier in rounds:

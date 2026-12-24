@@ -38,8 +38,8 @@ public:
         context.func_id_to_addr_count_ = 1;
         for (int owner = 0; owner < 2; ++owner) {
             auto &tracker = context.core_trackers_[owner];
-            tracker.init(1);
             tracker.set_cluster(0, owner * 3, owner * 3 + 1, owner * 3 + 2);
+            tracker.init(1);
         }
         for (int core = 0; core < 6; ++core) {
             auto &state = context.core_exec_states_[core];
@@ -82,10 +82,21 @@ public:
         return testing::internal::GetCapturedStderr();
     }
 
-    static std::string shutdown_dump(SchedulerContext &context) {
+    static std::string shutdown_dump(SchedulerContext &context, int owner) {
         testing::internal::CaptureStderr();
-        context.log_shutdown_stall_snapshot(0, 42, 0, "scheduler_timeout");
+        context.log_shutdown_stall_snapshot(owner, 42, 0, "scheduler_timeout");
         return testing::internal::GetCapturedStderr();
+    }
+
+    template <typename Context>
+    static auto retirement_state_at(const Context &context, int core, int)
+        -> decltype(context.core_exec_states_[core].retirement_state) {
+        return context.core_exec_states_[core].retirement_state;
+    }
+
+    template <typename Context>
+    static uint8_t retirement_state_at(const Context &context, int core, long) {
+        return context.retirement_state_[core];
     }
 
     static std::string timeout_dump(SchedulerContext &context, SharedMemoryHeader *header) {
@@ -96,7 +107,7 @@ public:
         EXPECT_TRUE(context.fatal_shutdown_started_.load());
         EXPECT_TRUE(context.is_completed());
         for (int core = 0; core < context.cores_total_num_; ++core)
-            EXPECT_EQ(context.retirement_state_[core], SchedulerContext::RETIREMENT_REQUESTED);
+            EXPECT_EQ(retirement_state_at(context, core, 0), SchedulerContext::RETIREMENT_REQUESTED);
         return testing::internal::GetCapturedStderr();
     }
 
@@ -128,7 +139,7 @@ public:
         EXPECT_TRUE(context.fatal_shutdown_started_.load());
         EXPECT_TRUE(context.is_completed());
         for (int core = 0; core < context.cores_total_num_; ++core)
-            EXPECT_EQ(context.retirement_state_[core], SchedulerContext::RETIREMENT_REQUESTED);
+            EXPECT_EQ(retirement_state_at(context, core, 0), SchedulerContext::RETIREMENT_REQUESTED);
     }
 
     static void seed_other_owner(SchedulerContext &context) {
@@ -347,12 +358,22 @@ TEST_F(SchedulerDispatchDiagnostics, OwnerRecordsDoNotReadOtherOwnersOrTaskPoint
     EXPECT_EQ(MixAdmissionTestPeer::owned_dump(*context, 2, StallDumpReport::Shutdown), "");
 }
 
-TEST_F(SchedulerDispatchDiagnostics, CrossOwnerShutdownScanDoesNotEmitOwnerLocalRecords) {
+TEST_F(SchedulerDispatchDiagnostics, ShutdownSnapshotOnlyInspectsTheReportingScheduler) {
+    orch->begin_scope();
+    const TaskId running = submit();
+    MixAdmissionTestPeer::dispatch(*context);
+    ASSERT_EQ(core().running_slot_state, slot(running));
     MixAdmissionTestPeer::seed_other_owner(*context);
-    const std::string records = MixAdmissionTestPeer::shutdown_dump(*context);
-    EXPECT_NE(records.find("thread=1"), std::string::npos);
+    const std::string records = MixAdmissionTestPeer::shutdown_dump(*context, 0);
+    EXPECT_NE(records.find("scan_running=1"), std::string::npos);
+    EXPECT_EQ(records.find("thread=1"), std::string::npos);
     EXPECT_EQ(records.find("publication_records=owner_local"), std::string::npos);
     EXPECT_EQ(records.find("SLOT core="), std::string::npos);
+    const std::string other = MixAdmissionTestPeer::shutdown_dump(*context, 1);
+    EXPECT_NE(other.find("scan_running=0"), std::string::npos);
+    EXPECT_EQ(other.find("thread=0"), std::string::npos);
+    finish();
+    orch->end_scope();
 }
 
 TEST_F(SchedulerDispatchDiagnostics, TimeoutWinnerPublishesOwnerRecordsAndLatchesErrorOnce) {

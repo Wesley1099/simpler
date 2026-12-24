@@ -134,12 +134,13 @@ accepted handles within one cleanup budget before tearing down the worker
 tree. If that budget expires, teardown remains unattempted and the closed
 worker retains the handles/tree for a later `close()` retry.
 
-`Worker.run` remains source-compatible and blocking:
+Register the root orchestration once. `Worker.run` waits for the submitted
+run to finish. The next example runs two batches with the same entry.
 
 ```python
-worker.run(orchestration, args, config)
-# Equivalent to:
-worker.submit(orchestration, args, config).wait()
+entry = worker.register(orchestration, kind="orch")
+worker.run(entry, first_args, config)
+worker.submit(entry, second_args, config).wait()
 ```
 
 L2 `submit()` returns a `RunHandle` for the run admitted by its native
@@ -356,7 +357,8 @@ Each worker gets its own `TaskArgs`; the node only reaches COMPLETED when all
 N finish.
 
 The Python facade also accepts a single [`SpmdTaskArgs` template](user/reference/python-api.md#spmdtaskargs)
-for a local or standalone Direct MPI L3-to-L2 CHIP group. Tensors can be shared, selected by position
+for a local or Direct MPI L3-to-L2 CHIP group, including an L3 under L4.
+Tensors can be shared, selected by position
 or sliced with an affine offset. Scalars can be broadcast or supplied as a
 list or tuple in worker order. The caller chooses the position and values of
 any logical shard indices and counts in the CHIP signature. The parent
@@ -386,9 +388,20 @@ carries the same bytes as an explicit list of members.
 Each live domain keeps the most recent window views per slot, keyed by worker
 order, shape and dtype. Both input forms check the expanded descriptors
 against the owning Worker's Host buffer registry, live HeapRing scopes and
-device allocations. After every member passes, the Worker can
-reuse the previous group's immutable set of identities if the entire identity
-sequence matches. Each run retains its own references until its fence retires.
+device allocations. The Worker checks each current operand against its target
+and descriptor, including repeated uses of a backing. It collects identities
+that the run has not yet retained. The Worker checks all owned domains named
+by tensor operands, context arguments and CCU bindings on every submission.
+Resolving a context during argument binding or template expansion does not
+register a use. Only after every member and domain passes validation does
+the Worker record the Group's domains and Buffer identities before dispatch.
+A rejected submission releases its new Direct MPI Host views and registers
+no new local TMR Host mappings or child cleanup obligations. Earlier accepted
+submissions and outer arguments keep their original lifetimes. Once validation
+succeeds, the run takes ownership before native dispatch because a submit may
+raise after publishing work. An explicit `orch.get_domain()` still records
+the caller's own use immediately. Physical retention of native
+windows across the run is independent of these access checks.
 
 Callers submit tasks that wait for same-level peers as one complete group.
 Submitting those members as independent singles can start one member before

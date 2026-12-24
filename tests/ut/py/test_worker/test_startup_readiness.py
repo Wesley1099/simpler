@@ -43,6 +43,7 @@ from typing import Protocol
 
 import pytest
 import simpler.worker as worker_mod
+from simpler import WorkerSpec
 from simpler.task_interface import CallConfig, TaskArgs
 from simpler.worker import RemoteCallable, RunHandle, Worker
 
@@ -538,7 +539,7 @@ class TestReadyBarrierHappyPath:
             def l4_orch(orch, args, config):
                 orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
 
-            w4.run(l4_orch)
+            w4.run(w4.register(l4_orch, kind="orch"))
             assert _read_counter(counter_buf) == 1
         finally:
             if w4 is not None:
@@ -580,7 +581,7 @@ class TestReadyBarrierHappyPath:
                 orch.submit_next_level(ha, TaskArgs(), CallConfig(), worker=l3a_worker_id)
                 orch.submit_next_level(hb, TaskArgs(), CallConfig(), worker=l3b_worker_id)
 
-            w4.run(l4_orch)
+            w4.run(w4.register(l4_orch, kind="orch"))
             assert _read_counter(a_buf) == 1
             assert _read_counter(b_buf) == 1
         finally:
@@ -632,11 +633,12 @@ class TestEagerInitContract:
             def orch(o, a, c):
                 o.submit_sub(sub)
 
+            root_entry = hw.register(orch, kind="orch")
             for expected_count in (1, 2):
                 hw._start_hierarchical()
                 assert tuple(hw._sub_pids) == child_pids
                 assert hw._hierarchical_started is True
-                hw.run(orch)
+                hw.run(root_entry)
                 assert _read_counter(counter_buf) == expected_count
         finally:
             hw.close()
@@ -679,7 +681,7 @@ class TestEagerInitContract:
             def orch(o, a, c):
                 o.submit_sub(sub)
 
-            hw.run(orch)
+            hw.run(hw.register(orch, kind="orch"))
             assert calls["n"] == 0
             assert _read_counter(counter_buf) == 1
         finally:
@@ -950,11 +952,11 @@ class _ReentryProbe:
         return None
 
     def __del__(self):
-        _REENTRY_STATE["count"] += 1
         worker = _REENTRY_STATE["worker"]
         if worker is not None:
             try:
                 worker.close()
+                _REENTRY_STATE["count"] += 1
             except BaseException:  # noqa: BLE001
                 pass
 
@@ -1167,22 +1169,32 @@ class TestLevel2Lifecycle:
         assert w._identity_registry == {}
         assert w._live_handles == {}
 
-    def test_close_tolerates_callable_del_reentry(self):
+    @pytest.mark.parametrize("declared", [False, True])
+    def test_close_tolerates_callable_del_reentry(self, declared):
         # A registered callable whose __del__ reenters close() must not deadlock:
         # the registry refs are released AFTER the attempt is completed and
         # OUTSIDE _registry_lock, so the reentrant close() resolves against the
         # done attempt instead of waiting on itself.
         import simpler.worker as worker_mod  # noqa: PLC0415
 
-        w = Worker(level=3, num_sub_workers=1)
+        if declared:
+            w = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]), transport="mailbox")
+        else:
+            w = Worker(level=3, num_sub_workers=1)
         _REENTRY_STATE["worker"] = w
         _REENTRY_STATE["count"] = 0
         try:
-            w.register(_ReentryProbe())  # only the registry holds the callable
+            if declared:
+                # Only the scoped registration retains the second, equivalent object.
+                first = w.register(_ReentryProbe(), kind="sub")
+                second = w.register(_ReentryProbe(), kind="sub")
+                assert first.digest == second.digest
+            else:
+                w.register(_ReentryProbe())
             with _hard_timeout(_TEST_WALL_BUDGET_S):
                 w.close()  # dropping the registry ref runs __del__ -> reentrant close()
             assert w._lifecycle is worker_mod._Lifecycle.CLOSED
-            assert _REENTRY_STATE["count"] >= 1  # __del__ actually fired during close()
+            assert _REENTRY_STATE["count"] == (2 if declared else 1)
         finally:
             _REENTRY_STATE["worker"] = None
 
@@ -1435,7 +1447,7 @@ class TestLevel2Lifecycle:
         assert captured["remaining"] == pytest.approx(1.0)
         assert captured["core_swimlane_remaining"] == pytest.approx(worker_mod._CLOSE_A5_CORE_SWIMLANE_REAP_TIMEOUT_S)
 
-    def test_a2a3_chip_can_report_after_handoff_and_drain(self, monkeypatch):
+    def test_a2a3_chip_can_report_after_configured_drain(self, monkeypatch):
         clock = _install_manual_worker_clock(monkeypatch)
         monkeypatch.setattr(worker_mod, "_STARTUP_POLL_INTERVAL_S", 1.0)
         monkeypatch.delenv("SIMPLER_SCHEDULER_TIMEOUT_MS", raising=False)
@@ -1448,10 +1460,10 @@ class TestLevel2Lifecycle:
         # The child inherited the original timeouts at launch.
         monkeypatch.delenv("SIMPLER_OP_EXECUTE_TIMEOUT_US")
         monkeypatch.delenv("SIMPLER_STREAM_SYNC_TIMEOUT_MS")
-        monkeypatch.setattr(worker_mod.os, "waitpid", lambda pid, flags: (pid if clock.now >= 170 else 0, 0))
+        monkeypatch.setattr(worker_mod.os, "waitpid", lambda pid, flags: (pid if clock.now >= 90 else 0, 0))
         try:
             worker._reclaim_child_groups(None)
-            assert clock.now == 170
+            assert clock.now == 90
             assert 8001 in worker._teardown_reports
         finally:
             shm.close()
@@ -1508,7 +1520,7 @@ class TestLevel2Lifecycle:
 
         def handle_two_tasks(_buf, _addr, *, handle_task, **_kwargs):
             # Core Swimlane is enabled only on the outer worker. Then reverse them and fail after the leaf dispatch.
-            monkeypatch.setattr(inner, "run", lambda *args: None)
+            monkeypatch.setattr(inner, "_run_dispatched", lambda *args: None)
             assert handle_task(parent_buf, parent_buf) == (0, "")
             parent_addr = worker_mod._buffer_field_addr(parent_buf, worker_mod._OFF_A5_CORE_SWIMLANE_USED)
             assert worker_mod._mailbox_load_i32(parent_addr) == 0
@@ -1520,7 +1532,7 @@ class TestLevel2Lifecycle:
                 )
                 raise ValueError("after Core Swimlane")
 
-            monkeypatch.setattr(inner, "run", run_then_fail)
+            monkeypatch.setattr(inner, "_run_dispatched", run_then_fail)
             code, message = handle_task(parent_buf, parent_buf)
             assert code and "after Core Swimlane" in message
             assert worker_mod._mailbox_load_i32(parent_addr) == 1
@@ -1671,8 +1683,9 @@ class TestLevel2Lifecycle:
         monkeypatch.setattr(Worker, "_submit_locked", paused_run)
         w = self._make_l2(monkeypatch)  # owner = this (main) thread
         with _hard_timeout(_TEST_WALL_BUDGET_S):
+            handle = w.register(chip_callable())
             w.init()
-            rt = threading.Thread(target=lambda: w.run(lambda *_a: None))
+            rt = threading.Thread(target=lambda: w.run(handle))
             rt.start()
             try:
                 assert entered.wait(3.0)  # run() admitted, holding a lease
@@ -1712,8 +1725,9 @@ class TestLevel2Lifecycle:
         monkeypatch.setattr(Worker, "_submit_locked", reentrant_run)
         w = self._make_l2(monkeypatch)  # owner = main
         with _hard_timeout(_TEST_WALL_BUDGET_S):
+            handle = w.register(chip_callable())
             w.init()
-            w.run(lambda *_a: None)  # inside, calls w.close() -> rejected
+            w.run(handle)  # inside, calls w.close() -> rejected
             assert isinstance(result["close_err"], RuntimeError)
             assert "within a run" in str(result["close_err"])
             w.close()  # after the op returns, close succeeds
@@ -1738,8 +1752,9 @@ class TestLevel2Lifecycle:
         monkeypatch.setattr(Worker, "_submit_locked", paused_run)
         w = self._make_l2(monkeypatch)  # owner = main
         with _hard_timeout(_TEST_WALL_BUDGET_S):
+            handle = w.register(chip_callable())
             w.init()
-            rt = threading.Thread(target=lambda: _run_catch(lambda: w.run(lambda *_a: None)))
+            rt = threading.Thread(target=lambda: _run_catch(lambda: w.run(handle)))
             rt.start()
             try:
                 assert entered.wait(3.0)
@@ -1776,8 +1791,9 @@ class TestLevel2Lifecycle:
         monkeypatch.setattr(Worker, "_submit_locked", paused_run)
         w = self._make_l2(monkeypatch)  # owner = main
         with _hard_timeout(_TEST_WALL_BUDGET_S):
+            handle = w.register(chip_callable())
             w.init()
-            rt = threading.Thread(target=lambda: _run_catch(lambda: w.run(lambda *_a: None)))
+            rt = threading.Thread(target=lambda: _run_catch(lambda: w.run(handle)))
             rt.start()
             try:
                 assert entered.wait(3.0)

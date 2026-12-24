@@ -6,11 +6,13 @@ backend can achieve.
 
 ## What a new submission executes
 
-At L3 and above, `Worker.submit()` invokes the user's orchestration callback
-to build this run's DAG. At L2, a direct submission or a task dispatched by
-a parent invokes a registered chip callable. For host-built graphs (HBG),
-each new invocation that reaches graph construction runs its Host
-orchestration entry with the current arguments.
+Both `Worker.run()` and `Worker.submit()` take a [registered program handle](callable-identity-registration.md#running-a-registered-program-at-the-root)
+that targets this root. At L3 and above, each submission invokes the
+registered Python callback to build this run's DAG. At L2, a direct
+submission or a task dispatched by a parent invokes a registered chip
+callable. For host-built graphs (HBG), each new invocation that reaches
+graph construction runs its Host orchestration entry with the current
+arguments.
 
 Simpler must not skip either callback by restoring a previous run's task
 list, dependencies or arguments. Identical addresses, shapes, scalar values
@@ -52,6 +54,20 @@ available resources and required ordering.
 | Device completion | That device has finished its work. Validation and output copies can still be pending. |
 | Successful result | The run has completed its required finalization, including any runtime copyback and completion callback. |
 | Resource retirement | Each resource can be reused after its last use is established. A slot may become available before the caller collects its result. |
+
+## Program Host outputs
+
+Submitting a Program call borrows each Host output or input/output range
+(`OUT` or `INOUT`), including its aliases. Keep the storage alive and
+exclusive until the run releases it. The runtime may write these bytes
+before finalization. Do not read, modify, free or reuse them while borrowed,
+even if the device has finished or the handle reports `done`.
+
+Use the values after `run()`, `wait()` or `result()` succeeds. A failed run
+leaves output contents unspecified. After release, restore any required
+`INOUT` inputs before resubmitting. A wait timeout leaves the borrow in place.
+If cleanup cannot confirm release, retain the storage through successful
+Worker teardown.
 
 ## Who establishes ordering
 

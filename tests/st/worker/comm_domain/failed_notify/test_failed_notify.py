@@ -196,18 +196,19 @@ def run_case(st_platform, st_device_ids, tmp_path, mode):
         print("PEER_COUNTER_STAGE run", time.monotonic(), flush=True)
         (tmp_path / "probe.ready").touch()
         started = time.monotonic()
+        run_entry = worker.register(run, kind="orch")
         if mode:
+            probe = worker.register(lambda *_: None, kind="orch")
             with pytest.raises(RuntimeError) as failure:
-                worker.run(run, config=config)
+                worker.run(run_entry, config=config)
             assert domains, str(failure.value)
             assert not domains[0].freed
-            assert struct.unpack_from("I", outputs[0].shm.buf)[0] == 0x55555555
-            assert struct.unpack_from("I", outputs[1].shm.buf)[0] == (0x55555555 if mode == 3 else 37)
+            # A failed parent run does not grant access to either rank's output.
             with pytest.raises(RuntimeError):
-                worker.run(lambda *_: None)
+                worker.run(probe)
             assert not domains[0].freed
         else:
-            worker.run(run, config=config)
+            worker.run(run_entry, config=config)
             assert [struct.unpack_from("I", output.shm.buf)[0] for output in outputs] == [37, 37]
             assert domains[0].freed
         # Failed native runs remain quarantined. A rank that already completed
@@ -244,8 +245,8 @@ def assert_failure_evidence(st_platform, mode, evidence):
             assert "PEER_NOTIFY_CONSUMER_ENTERED" not in evidence
         else:
             # Failed L3 children can retain native owners before CANN flushes
-            # their device logs. Hardware checks the stream failure and peer
-            # output; the executor handshake and simulation check drain fields.
+            # their device logs. Hardware checks the stream failure. The
+            # executor handshake and simulation check the drain fields.
             assert "507018" in evidence, evidence
             return
         records = re.findall(

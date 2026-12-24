@@ -667,13 +667,13 @@ def test_full_assignment_rejects_cheaper_unselected_slot_and_cycles():
 
 
 def _layer_capture(child=0, active=2, query_kernel=17) -> tuple[dict, dict, dict]:
-    """Four-PE launch rows and direct task edges from the 22/436 and 21/428 dispatches."""
+    """Four-PE launch rows and direct task edges from the 22/416 and 21/408 dispatches."""
     full = tuple(range(30))
     dense, kv = full[:20], full[20:]
     query = (0, 3, 6, 9, 12, 15, 18, 8, 1, 4, 7, 10, 13, 16, 19, 17)
     orders = {
         201: dense,
-        229: full,
+        229: kv,
         18: kv,
         20: kv[:8],
         61: dense,
@@ -699,10 +699,9 @@ def _layer_capture(child=0, active=2, query_kernel=17) -> tuple[dict, dict, dict
         (229, 18),
         (18, 20),
         (201, 61),
-        (229, 61),
         (201, 131),
         (61, 131),
-        (229, 1),
+        (201, 1),
         (131, 1),
         (1, 14),
         (14, 226),
@@ -737,7 +736,9 @@ def _layer_capture(child=0, active=2, query_kernel=17) -> tuple[dict, dict, dict
     ]
     if child == 0:
         orders[132] = dense[:8]
-        edges.extend([(61, 132), (132, 131), (132, 138)])
+        edges.extend([(61, 132), ("post", 132), (132, 138)])
+        if not set(orders[132]) <= set(orders["post"]):
+            edges.append((221, 132))
     else:
         edges.append((61, 138))
     if active < 30:
@@ -762,7 +763,7 @@ def _link(graph, ids, source, target):
 def test_layer_roles(child, active):
     layer, ids, orders = _layer_capture(child, active, 137 if child % 2 else 17)
     assert len(layer["tasks"]) == (21 if child else 22)
-    assert sum(t["block_num"] for t in layer["tasks"]) == (426 if child else 434) + active
+    assert sum(t["block_num"] for t in layer["tasks"]) == (406 if child else 414) + active
     assert assert_layer_graph(layer, child, active) == ids
     assert assert_layer_graph(layer, child, active, orders=orders) == ids
 
@@ -803,6 +804,15 @@ def test_layer_rejects_branch_serialization_and_cycles(source, target, kind):
     layer["edges"].append(dict(pred=ids[source], succ=ids[target], source=kind))
     message = "contains a cycle" if source in (244, 101) else "unexpected ancestor path"
     with pytest.raises(AssertionError, match=message):
+        assert_layer_graph(layer, 0, 2)
+
+
+def test_key_does_not_delay_index_weights():
+    layer, ids, _ = _layer_capture()
+    for source in (221, "post"):
+        layer["edges"].remove(_link(layer, ids, source, 132))
+    layer["edges"].append(dict(pred=ids[132], succ=ids[131], source="explicit"))
+    with pytest.raises(AssertionError, match="Key blocks Index Weights"):
         assert_layer_graph(layer, 0, 2)
 
 

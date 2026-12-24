@@ -86,18 +86,16 @@ def _delivery_arguments(binding, kind):
     for values, tag in zip(binding["delivery"][kind], (TensorArgType.INOUT, TensorArgType.INPUT), strict=True):
         for tensor in values:
             args.add_tensor(tensor, tag)
-    group = binding["group_ids"][0 if kind == "qr" else 1]
-    per_shard = 20 if kind == "qr" else 30
-    default = tuple(physical_core_id(region_owner(shard, i)) for shard in range(4) for i in range(per_shard))
-    if kind == "qr":
+    # Hidden receivers share the KV Group: both launches use the same 40 Core endpoints.
+    group = binding["group_ids"][0 if kind == "qr" else 2 if kind == "hidden" else 1]
+    if kind == "hidden":
+        default = tuple(physical_core_id(region_owner(rank % 4, 20 + rank // 4)) for rank in range(40))
+        selected = tuple(binding["qkv"]["kv_cores"])
+    elif kind == "qr":
+        default = tuple(physical_core_id(region_owner(shard, i)) for shard in range(4) for i in range(20))
         selected = tuple(core for shard in range(4) for core in binding["qr_cores"][shard])
-    elif kind == "hidden":
-        selected = tuple(
-            core
-            for shard in range(4)
-            for core in (binding["hc"]["cores"][shard] + binding["qkv"]["kv_cores"][shard::4])
-        )
     else:
+        default = tuple(physical_core_id(region_owner(shard, i)) for shard in range(4) for i in range(30))
         selected = tuple(binding["physical_cores"])
     words = () if selected == default else physical_core_words(selected)
     for value in (group, *words):

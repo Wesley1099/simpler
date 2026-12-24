@@ -16,9 +16,8 @@ import pytest
 import torch
 from simpler.mpi_direct_supervisor import run_supervisor
 from simpler.remote_l3_protocol import ControlName
-from simpler.remote_l3_session import get_inner_handle
 from simpler.startup_preparation import NodeStartupHook
-from simpler.task_interface import CallConfig, CommBufferSpec, DataType, TaskArgs, TensorArgType
+from simpler.task_interface import CallConfig, CommBufferSpec, DataType, SpmdTaskArgs, TaskArgs, TensorArgType
 from simpler.worker import RemoteCallable, Worker
 
 from simpler_setup import SceneTestLevel, scene_level
@@ -135,7 +134,7 @@ def test_deferred_notify_remote_producer_failure(
 
 def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd, *, retained=True):
     domains = []
-    output = [torch.full((16,), 0x55555555, dtype=torch.int32).share_memory_() for _ in range(2)]
+    output = [torch.empty(16, dtype=torch.int32).share_memory_() for _ in range(2)]
     handle = worker.register(build_fault_callable(platform, tmp_path))
     config = CallConfig()
     config.enable_chip_swimlane = 0
@@ -186,20 +185,20 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd,
     try:
         worker.init()
         if retained:
-            worker.run(allocate)
+            worker.run(worker.register(allocate, kind="orch"))
         started = time.monotonic()
+        exchange_entry = worker.register(exchange, kind="orch")
         # CANN can surface an AICPU exception before the kernel status.
         # Require both device diagnostics below even when the Host sees 507018.
         status = "-200302" if platform.endswith("sim") else "(?:-200302|507018)"
         with pytest.raises(RuntimeError, match=rf"finalize_native_run failed with code {status}\b"):
             if retained:
                 with domains[0].request():
-                    worker.run(exchange, config=config)
+                    worker.run(exchange_entry, config=config)
             else:
-                worker.run(exchange, config=config)
+                worker.run(exchange_entry, config=config)
         domain = domains[0]
         elapsed = time.monotonic() - started
-        assert all(torch.all(tensor == 0x55555555) for tensor in output)
         assert domain.released, "failed run did not retire its communication domain"
         reclamation_unknown = not domain.freed
         assert len(release_steps) == (2 if reclamation_unknown else 4), release_steps
@@ -247,11 +246,11 @@ def _run_deferred_notify(worker, targets, platform):
     handle = worker.register(chip)
     worker.init()
     with _deferred_notify_request(worker, targets, handle) as exchange:
-        worker.run(exchange)
+        worker.run(worker.register(exchange, kind="orch"))
 
 
 @contextmanager
-def _deferred_notify_request(worker, targets, handle):
+def _deferred_notify_request(worker, targets, handle, *, spmd=False):
     scene = local_scene.TestDeferredNotifyDemo()
     expected = scene.generate_args({})
     scene.compute_golden(expected, {})
@@ -294,9 +293,17 @@ def _deferred_notify_request(worker, targets, handle):
                 # The CHIP signature drives Host writeback even with the default dependency tag.
                 args.add_tensor(make_tensor_arg(worker, host_result))
             args.add_tensor(member.buffers["notify_counter"].tensor((1,), DataType.INT32))
-            args.add_domain_context(domain, rank)
+            if not spmd:
+                args.add_domain_context(domain, rank)
             tasks.append(args)
-        orch.submit_next_level_group(handle, tasks, cfg, workers=targets)
+        if spmd:
+            template = SpmdTaskArgs()
+            for index in range(tasks[0].tensor_count()):
+                template.add_tensor([task.tensor(index) for task in reversed(tasks)], tasks[0].tag(index))
+            template.add_domain_context(domain)
+            orch.submit_next_level_group(handle, template, cfg, workers=targets[::-1])
+        else:
+            orch.submit_next_level_group(handle, tasks, cfg, workers=targets)
 
     def verify(orch, _args, _cfg):
         data = orch.copy_from_domain(domain, 0, nbytes, buffer="result")
@@ -305,12 +312,12 @@ def _deferred_notify_request(worker, targets, handle):
         torch.testing.assert_close(host_result, expected.result_1, rtol=scene.RTOL, atol=scene.ATOL)
 
     domains = []
-    worker.run(allocate)
+    worker.run(worker.register(allocate, kind="orch"))
     domain = domains[0]
     try:
         with domain.request():
             yield exchange
-            worker.run(verify)
+            worker.run(worker.register(verify, kind="orch"))
     finally:
         domain.release()
     assert domain.freed
@@ -327,9 +334,7 @@ class _NestedDeferredNotify:
     @contextmanager
     def task_scope(self, args):
         global _nested_exchange  # noqa: PLW0603 -- scoped bridge to the importable dispatcher
-        digest = b"".join(int(args.scalar(i)).to_bytes(8, "little") for i in range(4))
-        handle = get_inner_handle(digest.hex())
-        with _deferred_notify_request(self.worker, [0, 1], handle) as exchange:
+        with _deferred_notify_request(self.worker, [0, 1], args.handle(0), spmd=bool(args.scalar(0))) as exchange:
             _nested_exchange = exchange
             try:
                 yield
@@ -356,16 +361,17 @@ def _nested_controller(context):
     scene = local_scene.TestDeferredNotifyDemo()
     chip = worker.register(scene._compile_l3_callables(l3.platform)["deferred_notify"])  # noqa: SLF001
     dispatcher = worker.register(RemoteCallable(f"{__name__}:_nested_orchestration"), workers=[0])
-    args = TaskArgs()
-    digest = bytes(chip.digest)
-    for index in range(0, len(digest), 8):
-        args.add_scalar(int.from_bytes(digest[index : index + 8], "little"))
     worker.init()
 
     def submit(orch, task, config):
         orch.submit_next_level(dispatcher, task, config, worker=0)
 
-    worker.run(submit, args)
+    submit_entry = worker.register(submit, kind="orch")
+    for spmd in (False, True):
+        args = TaskArgs()
+        args.add_handle(chip)
+        args.add_scalar(int(spmd))
+        worker.run(submit_entry, args)
 
 
 def _run_nested_deferred_notify(tmp_path, platform, host, devices, device_ips=None, python_executable=None):

@@ -33,7 +33,18 @@ def prepare(worker, inputs, *, batch=None, pending_x=False, **kwargs):
     front.update(inputs.get("resident") or {})
     if pending_x and batch is None:
         raise ValueError("pending HC residual requires a layer batch")
-    _, deps = hc_qa.bind_resident_inputs(front)
+    previous = inputs.get("previous_layer")
+    if previous is None:
+        _, deps = hc_qa.bind_resident_inputs(front)
+    else:
+        if batch is None or previous.batch is not batch or previous.worker is not worker:
+            raise ValueError("pending residual must come from the same layer batch")
+        for name in ("x", "pre_mix"):
+            if front[name]["completion"] is not previous or any(
+                a is not b for a, b in zip(front[name]["endpoints"], previous.outputs[name], strict=True)
+            ):
+                raise ValueError("pending HC inputs differ from the preceding layer")
+        deps = ()
     front = hc_qa.encode_inputs(front, pending_x=pending_x)
     options = inputs["options"]
     q, kv, rotation = window_qkv.capture_projection_inputs(options)
@@ -84,15 +95,16 @@ def binding_header(binding, build_dir):
     return output
 
 
-def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+def children(platform="wsesim", *, build_dir=None, pto_isa_root=None, flash_norm=False):
     root = Path(__file__).parent / "kernels"
     compiler = KernelCompiler(platform)
     children = []
     for name, program in (("hc", hc_qa), ("qa", qa_norm), ("qkv", window_qkv), ("cache", window_cache)):
         directory = None if build_dir is None else str(Path(build_dir) / name)
-        children += program.children(platform, build_dir=directory, pto_isa_root=pto_isa_root)
+        flags = {"flash_norm": flash_norm} if program is qa_norm else {}
+        children += program.children(platform, build_dir=directory, pto_isa_root=pto_isa_root, **flags)
     for kernel_id, source, signature in (
-        (229, "hidden.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 2),
+        (229, "hidden.cpp", [D.INOUT, D.IN, D.SCALAR]),
         (226, "qr.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 2),
         (216, "query.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 2),
     ):

@@ -9,7 +9,7 @@
 
 """Drive the application's real ownership paths through SramBinding callbacks."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -29,6 +29,7 @@ from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import (
 from tests.st.wse.host_build_graph.dsv41.layers.l0_swa import program as swa
 from tests.st.wse.host_build_graph.dsv41.layers.l0_swa.program import Binding
 from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full import program
+from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full.kernels.orchestration.publication import Sources
 from tests.st.wse.host_build_graph.dsv41.layers.retirement import Calls, deployment
 
 
@@ -83,6 +84,26 @@ def test_failed_batch_unregister_prevents_public_return():
     assert outcome.value is error and attempted == [token] and quarantined(worker)
 
 
+@contextmanager
+def _chip_registry(worker, registration):
+    """Instrument chip ownership while the binding manages real root entries."""
+    register, unregister = worker.register, worker.unregister
+    issue, retire = Mock(return_value=registration), Mock()
+
+    def register_program(program, **options):
+        if options.get("kind") == "orch":
+            return register(program, **options)
+        return issue(program, **options)
+
+    def unregister_program(handle):
+        if handle is registration:
+            return retire(handle)
+        return unregister(handle)
+
+    with patch.object(worker, "register", register_program), patch.object(worker, "unregister", unregister_program):
+        yield issue, retire
+
+
 class Completion:
     """Inject at the Worker boundary. The callback and caller can see different errors."""
 
@@ -93,7 +114,8 @@ class Completion:
         self.finalized = False
         self.callback = None
 
-    def submit(self, graph, *, completion_callback):
+    def submit(self, entry, *, completion_callback):
+        self.entry = entry
         self.callback = completion_callback
         if self.outcome.startswith("submit"):
             self.finish()
@@ -101,6 +123,8 @@ class Completion:
 
     def wait(self, timeout=None):
         self.waits.append(timeout)
+        if self.outcome == "timeout-twice-unconfirmed":
+            raise self.error
         if self.outcome.startswith("timeout") and len(self.waits) == 1:
             raise TimeoutError("still active")
         self.finish()
@@ -128,7 +152,9 @@ def test_delayed_input_retires_only_after_real_callback(outcome):
     image = Image(worker, [field])
 
     def call():
-        handle = submit(worker, lambda *_: None, readers=(image,))
+        entry = object()
+        handle = submit(worker, entry, readers=(image,))
+        assert worker.entry is entry
         if outcome.startswith("timeout"):
             with pytest.raises(TimeoutError):
                 handle.wait(1200)
@@ -204,6 +230,7 @@ def _predecessor(worker, tmp_path, entry):
         "wait-unconfirmed",
         "timeout-success",
         "timeout-unconfirmed",
+        "timeout-twice-unconfirmed",
         "success",
     ],
 )
@@ -215,11 +242,13 @@ def test_edge_retirement(tmp_path, outcome, wse_empty_callable):
         memory = worker.device_memory(worker_id=0)
         frames = [source.identity]
         result = DirectCompletion(outcome)
+        if outcome == "timeout-twice-unconfirmed":
+            result.error = TimeoutError("original execution timed out")
         positions = (object(),)
         scan = SimpleNamespace(output_addresses={"selected_positions": positions})
 
         sources = SimpleNamespace(release=binding.calls.resources.close)
-        producer = SimpleNamespace(cache=object(), published=Mock())
+        producer = SimpleNamespace(cache=SimpleNamespace(sources=sources, phase="aborted"), published=Mock())
         held = front["cleanup"].pop_all()
         binding.calls.resources.callback(held.close)
 
@@ -242,7 +271,9 @@ def test_edge_retirement(tmp_path, outcome, wse_empty_callable):
 
         def call():
             with deployment(binding):
-                program._prepare_and_run(binding, {}, None)
+                session = program._register(binding, {}, None)
+                session.launch()
+                session.close()
 
         with (
             patch.object(program.edge, "reserve_sources", return_value=sources),
@@ -251,8 +282,7 @@ def test_edge_retirement(tmp_path, outcome, wse_empty_callable):
             patch.object(program, "output_bindings"),
             patch.object(program, "cache_producers") as cache,
             patch.object(binding, "bindings", Mock()),
-            patch.object(worker, "register", return_value=registration),
-            patch.object(worker, "unregister") as retire,
+            _chip_registry(worker, registration) as (_, retire),
             patch.object(worker, "submit", result.submit),
         ):
             cache.finish_updates.return_value = {}
@@ -279,7 +309,7 @@ def test_edge_retirement(tmp_path, outcome, wse_empty_callable):
                 )
                 producer.published.assert_called_once_with()
             assert result.waits == (
-                [] if outcome.startswith("submit") else [1200, None] if outcome.startswith("timeout") else [1200]
+                [] if outcome.startswith("submit") else [1200, 1200] if outcome.startswith("timeout") else [1200]
             )
             if result.requires_teardown:
                 assert quarantined(worker)
@@ -320,13 +350,12 @@ def test_swa_public_retirement(tmp_path, outcome, wse_empty_callable):
                 swa, "compile", return_value=object(), side_effect=result.error if outcome == "compile" else None
             ),
             patch.object(swa, "output_bindings"),
-            patch.object(worker, "register", return_value=registration) as register,
-            patch.object(worker, "unregister") as retire,
+            _chip_registry(worker, registration) as (register, retire),
             patch.object(worker, "submit", result.submit),
         ):
             if outcome.endswith("success"):
                 owner = swa.deploy(worker, {}, built=descriptor, device_ids=(0,))
-                assert owner.completion is result and result.waits == [1200, None]
+                assert owner.completion is result and result.waits == [1200, 1200]
                 owner.batch.close()
             else:
                 with pytest.raises(type(result.error), match="original execution") as caught:
@@ -343,3 +372,37 @@ def test_swa_public_retirement(tmp_path, outcome, wse_empty_callable):
                     retire.assert_not_called()
                 else:
                     retire.assert_called_once_with(registration)
+
+
+def test_stage_prefix_is_local(tmp_path):
+    config = CallConfig()
+    config.output_prefix = "capture"
+    config.enable_dep_gen = True
+    binding = Binding(None, (0,), config, {}, tmp_path, None, None, capture_prefix=config.output_prefix)
+    layer = binding.config_for("layer")
+    front = binding.config_for("front")
+    assert config.output_prefix == "capture"
+    assert layer.output_prefix == "capture-layer" and layer.enable_dep_gen
+    assert front.output_prefix == "capture-front"
+
+
+def test_submit_failure_releases_both_sources_without_deployment(tmp_path):
+    worker = Mock()
+    binding = Binding(worker, (0,), CallConfig(), {}, tmp_path, None, None)
+    main, index = Region("main", (64,), 64), Region("index", (192,), 64)
+    sources = Sources(binding, [main], [index], ())
+    batch = binding.batch = Mock()
+    cache = SimpleNamespace(batch=batch, sources=sources, active=(), permits=ExitStack(), phase="updating")
+    prepared = SimpleNamespace(batch=batch, producer=SimpleNamespace(cache=cache), submitted=None, require_live=Mock())
+
+    def fail(root):
+        sources.release()
+        raise OSError("launch")
+
+    batch.launch.side_effect = fail
+    cache.permits.enter_context(sources.main.writer([main]))
+    cache.permits.enter_context(sources.index.writer([index]))
+    with patch.object(program.cache_producers, "begin_updates"), pytest.raises(OSError, match="launch"):
+        program._execute(binding, prepared, object())
+    assert sources.main.writing is sources.index.writing is None
+    preflight(worker, [main, index])

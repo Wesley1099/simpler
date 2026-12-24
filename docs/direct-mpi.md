@@ -15,6 +15,12 @@ The examples below use the level-based constructor.
   An L4 declares all its children in `deployment`, including those on
   the controller host. That L4 cannot also call `add_worker()`.
 
+When attaching to an explicit MPI topology, pass each child's `logical_id`
+to `register(workers=...)` and task submissions. For example, if executor
+slots 0 and 1 have logical IDs 1 and 0, `worker=0` selects the second child.
+To keep targeting the first child, pass `worker=1` or its topology node.
+When `logical_id` is omitted, it defaults to the executor's `worker_id`.
+
 ## Compose a local tree
 
 ```python
@@ -33,7 +39,9 @@ The parent initializes the L3 in the child process. Use the ID returned by
 ## Place one L3 on each host
 
 Start the application on the first host. Replace the example addresses
-with IPv4 addresses reachable from both hosts.
+with IPv4 addresses reachable from both hosts. Supply `args` as the
+`TaskArgs` for `my_app:dispatch`. The L4 root runs `route` locally and
+uses the dispatcher handle to submit to an L3.
 
 ```python
 from simpler import Worker
@@ -48,8 +56,13 @@ deployment = {
 }
 with Worker(level=4, deployment=deployment, platform="a2a3sim") as worker:
     handle = worker.register(RemoteCallable("my_app:dispatch"), workers=[0, 1])
+
+    def route(orch, args, cfg):
+        orch.submit_next_level(handle, args, cfg, worker=1)
+
+    entry = worker.register(route, kind="orch")
     worker.init()
-    # Use handle in an orchestration submitted to worker.run().
+    worker.run(entry, args)
 ```
 
 ```text
@@ -66,8 +79,9 @@ That rank imports `my_app:dispatch` and runs it with its own orchestrator.
 Its chip has local worker ID 0. MPI groups ranks by host, so always use
 the logical worker ID for submission.
 
-On Linux, A2/A3 supports Direct MPI with `tensormap_and_ringbuffer`
-and `host_build_graph`. A5 and A5Sim support only `tensormap_and_ringbuffer`.
+On Linux, A2/A3, A5 and their simulators support Direct MPI with
+`tensormap_and_ringbuffer` and `host_build_graph`. Standalone A5 and A5Sim
+L3 workers default to mailbox. Set `l2_transport="mpi"` to opt in.
 For standalone L3 and L4 Direct MPI, omit `comm_profile` or set it to
 `"a5-fabric-v1"` on A5 hardware and `"sim"` on A5Sim. Worker construction
 rejects a mismatch even when L4 infers the platform from its children.

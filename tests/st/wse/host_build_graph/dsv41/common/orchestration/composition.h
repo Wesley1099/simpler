@@ -33,6 +33,10 @@ inline Tasks joined(Tasks left, const Tasks &right) {
 
 class Composition {
 public:
+    using KernelResolver = int32_t (*)(int32_t);
+    explicit Composition(KernelResolver resolve = nullptr) :
+        resolve_(resolve) {}
+
     template <class Entry>
     Tasks call(const RootViewArguments &args, Entry &&entry, const Tasks &dependencies = {}) {
         return call(
@@ -68,6 +72,7 @@ private:
         Tasks terminal;
     };
     inline static thread_local Call *current_ = nullptr;
+    KernelResolver resolve_;
     std::map<uint32_t, TaskId> core_tail_;
     std::map<uint32_t, std::vector<wse::GroupEndpoint>> groups_;
     friend void define_group(uint32_t, const std::vector<wse::GroupEndpoint> &, bool);
@@ -144,6 +149,7 @@ inline TaskOutputTensors submit(int32_t kernel, CoreTaskArgs &source, const WseL
     }
     dependencies = joined({}, dependencies);
     args.set_dependencies(dependencies.data(), dependencies.size());
+    if (call->graph.resolve_) kernel = call->graph.resolve_(kernel);
     auto task = rt_submit_wse_task(kernel, args, launch);
     if (rt_is_fatal()) throw std::runtime_error("native task preparation failed: " + std::to_string(kernel));
     for (const auto &placement : launch.placement)

@@ -54,31 +54,28 @@ The recognized placement and configuration keys are:
 
 | Key | Applies to | Meaning |
 | --- | ---------- | ------- |
-| `platform` | all | `a2a3`, `a2a3sim`, `a5`, `a5sim` |
+| `platform` | all | `a2a3`, `a2a3sim`, `a5`, `a5sim`, `a6`. A6 supports single-device L2 with `host_build_graph` only |
 | `runtime` | all | `tensormap_and_ringbuffer` or `host_build_graph` |
 | `device_id` | L2 | the single chip this worker drives |
 | `device_ids` | L3+ | one chip child process per entry |
 | `device_ips` | L3 | optional host address for each entry in `device_ids` |
 | `comm_profile` | A5 Direct MPI, standalone L3 and L4 | Omit for automatic selection. An explicit value must match the platform, `"a5-fabric-v1"` on A5 hardware or `"sim"` on A5Sim. |
-| `l2_transport` | standalone L3 | `"mailbox"` or `"mpi"`. On Linux, A2/A3 device workers default to MPI for both runtimes, and CPU-only workers default to MPI when an A2/A3 platform is explicit. A5 and A5Sim default to mailbox. To use Direct MPI on A5 or A5Sim, select `tensormap_and_ringbuffer` and set `l2_transport="mpi"` or supply `device_ips` or `subworker_ips`. |
+| `l2_transport` | standalone L3 | `"mailbox"` or `"mpi"`. On Linux, A2/A3 device workers default to MPI for both runtimes, and CPU-only workers default to MPI when an A2/A3 platform is explicit. A5 and A5Sim default to mailbox. To use Direct MPI on A5 or A5Sim, select `tensormap_and_ringbuffer` or `host_build_graph` and set `l2_transport="mpi"` or supply `device_ips` or `subworker_ips`. |
 | `subworker_ids` | L3, L4 | nonempty list of distinct non-negative integer IDs for this parent's Python SubWorkers |
 | `subworker_ips` | L3 and L4 | optional Direct MPI placement, one IPv4 address or `None` per explicit SubWorker ID |
 | `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
 | `num_sub_workers` | L3+ | size of the automatically numbered Python SubWorker pool, mutually exclusive with `subworker_ids` |
-| `disable_pgo` | A5 HBG L2/L3, including simulation | uses static calendars for temporary diagnostics; defaults to `False` |
+| `disable_pgo` | A5 HBG L2/L3 (including simulation) and A6 HBG L2 | uses static calendars for temporary diagnostics and defaults to `False` |
 | `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal HOST argument staging (retained temporary storage, and read-only input staging on A2/A3 HBG) and three pooled arenas; both owned and borrowed contexts manage these regions by default |
 | `heap_ring_size` | all | heap ring sizing |
 | `mpi_python_executable` | Direct MPI | Absolute path to the rank interpreter or wrapper on every host |
 | `remote_session_timeout_s` | standalone Direct MPI L3, L4 | Session timeout in seconds (default 30). After a fatal L2 failure, the supervisor allows at least this long for cleanup reports. |
 
-On physical A2/A3, a fatal close can spend 50 seconds waiting for SDMA
-and another 50 seconds draining the device before reset. Local parents and
-the Direct MPI supervisor allow 30 more seconds for reset, probe and reporting
-(130 seconds total with default settings). The first two intervals use the
-effective op timeout (rounded up to milliseconds, plus 5 seconds, with a
-10-second minimum) and the stream sync timeout. If the
-[timeout ordering](../../troubleshooting/local-timeout-defaults.md) is invalid,
-both intervals revert to their defaults.
+On physical A2/A3, local parents and the Direct MPI supervisor allow one
+stream sync timeout for the device drain and 30 seconds for reset, probe
+and reporting. The default stream sync timeout is 50 seconds, giving an
+80-second cleanup budget. If the [timeout ordering](../../troubleshooting/local-timeout-defaults.md)
+is invalid, the device and parent both use the default timeout.
 
 Local mailbox parents allow at least 60 seconds. Direct MPI uses the longer
 of the cleanup budget and `remote_session_timeout_s`. An A2/A3 rank that
@@ -133,8 +130,8 @@ application-restart rules above also apply to CPU-only MPI pools.
 
 For explicit host placement, pair each ID with an entry in `subworker_ips`.
 A standalone L3 can do this with or without devices, including on `a5` and
-`a5sim` with `tensormap_and_ringbuffer`. It cannot combine the address list
-with `l2_transport="mailbox"`.
+`a5sim` with `tensormap_and_ringbuffer` or `host_build_graph`. The address
+list selects Direct MPI and cannot be combined with `l2_transport="mailbox"`.
 
 ```python
 worker = Worker(
@@ -202,15 +199,24 @@ support. Call the first MPI Worker's `init()` on the application main thread.
 Use a reachable controller address for a multi-host job.
 
 On `a5` and `a5sim`, Direct MPI supports L3 and L2 compute workers with
-`tensormap_and_ringbuffer`. Set the platform on the L4 to apply it to every
-child, or specify the same platform on all children. Each L3 owns the L2s in
-its `device_ids` list. A `None` entry in `device_ips` places that L2 on the
+`tensormap_and_ringbuffer` or `host_build_graph`. Set the platform on the L4 to
+apply it to every child, or specify the same platform on all children.
+An A5 L3 inherits the L4 runtime unless its deployment specifies one.
+L4 registers each `ChipCallable` across all device-owning children. These
+children must use the same runtime for registration. Use the same Simpler
+build on every host. A nested `deployment` uses the default Calendar PGO
+policy. With `WorkerSpec`, set the policy once at the root for the entire tree.
+Supply `CallConfig.outer_calendar_hash` on chip submissions when caching is enabled.
+
+Each L3 owns the L2s in its `device_ids` list. A `None` entry in `device_ips` places that L2 on the
 L3's own host. Device numbers are local to a host, so two hosts can both
 use device 0. A5 hardware can run these tasks without a global communication
 domain. Both the L4 controller and each L3 can run local and remote Python
 SubWorkers. Set `subworker_ids` and `subworker_ips` on the parent that
 calls `submit_sub`. An incompatible `comm_profile` raises `ValueError` during
 Worker construction, including when L4 infers its platform from its children.
+See the [A5 HBG example](../../../examples/workers/l4/direct_mpi_tasks/README.md#a5-host-build-graph)
+for a nested deployment with Host control tensors.
 
 On real A5 devices in one superpod, Direct MPI maps [global Device
 windows](../../comm-domain.md) with Fabric V2. Local A5 mailbox domains
@@ -242,11 +248,19 @@ uses Direct MPI. Set `l2_transport="mailbox"` to use local mailboxes instead.
 
 | Method | Notes |
 | ------ | ----- |
-| `register(target, *, workers=None, disable_pgo=False) -> CallableHandle` | Accepts a `ChipCallable` or, at L3+, a Python callable. A5 HBG L2/L3 workers can opt a chip callable out of Calendar PGO. Pre-init registrations enter the startup snapshot; post-init registration installs the callable on eligible live targets before returning |
+| `child(name_or_node) -> WorkerRef` | Select a direct child of a declared tree. The reference can select children and manage its own registrations. |
+| `register(target, *, kind=None, level=None, children=None, disable_pgo=False) -> CallableHandle` | On [a declared Worker tree](../../callable-identity-registration.md#registration-on-a-worker-tree), select a whole level or a list of exact targets. The default is all L2s for chip programs, the current scheduler for orchestration and the direct CPU pool for SubWorkers. |
+| `register(target, *, kind=None, workers=None, disable_pgo=False) -> CallableHandle` | On a level-based Worker, use `kind="orch"` for a root orchestration. Omit `kind` for a chip program or a Python callable dispatched to children. A5 HBG L2/L3 and A6 HBG L2 workers can opt a chip callable out of Calendar PGO. |
 | `unregister(handle_or_slot)` | Releases one [registration](../../callable-identity-registration.md#registry-contract). Wait for runs that may use it and [retire L2 prepared submissions](#native-framework-queue-submission) first. |
 | `add_worker(worker) -> int` | Attaches a child before `init()` in an individually assembled tree and returns its ID |
 | `init(runtime_env=None, *, borrowed_context_generation=None)` | Resolves binaries; owns or borrows the direct L2 device context, or starts children |
 | `close()` | Retires runtime resources and children; resets only an owned device. Put it in a `finally` |
+
+Register child programs before `init()` to install them at startup, or
+register them after initialization to install them on live targets before
+`register()` returns. A root-only orchestration stays in the application process
+and may capture local state. On a declared tree, any selection that includes
+a child scheduler requires an importable module-level function on both transports.
 
 Each onboard L2 program Worker that owns its context initializes a local SDMA
 workspace on its device. Local prefetch on A2/A3 and A5 needs no communication domain.
@@ -319,8 +333,11 @@ run until graph destruction and checked cleanup. See the
 ### Memory
 
 Use `worker.device_memory()` after L2 initialization. At L3, select a
-child with `worker.device_memory(worker_id=rank)`. The rank is its index in
-`device_ids`. For example, with `device_ids=[3, 1]`, rank 0 selects Device 3.
+child with `worker.device_memory(worker_id=child)`. For a declared tree,
+`child` is a direct L2 topology node or its logical ID. A device Buffer's
+`owner_worker_id` selects that same child on the owning L3. See
+[resource selection](../../worker-topology.md#select-a-child-and-reuse-its-resources).
+With the level-based constructor and `device_ids=[3, 1]`, ID 0 selects device 3.
 The selected device determines which operations are available.
 
 | Selected memory | Obtaining storage | Lifetime |
@@ -458,6 +475,21 @@ Concurrent host submissions alone cannot establish device-side overlap.
 
 ### Execution
 
+`run()` and `submit()` take a live `CallableHandle` as `callable`. An L2 root runs a
+registered chip program. At L3 and above, register the Python orchestration
+on the root with `entry = worker.register(fn, kind="orch")`. Passing a
+function directly, a handle from another Worker, a released handle or a
+registration that only targets children fails validation. Keep `entry`
+registered until all runs using it have retired.
+
+```python
+entry = worker.register(fn, kind="orch")
+worker.run(entry, first_args, config)
+run = worker.submit(callable=entry, args=second_args, config=config)
+run.wait()
+worker.unregister(entry)
+```
+
 | Method | Notes |
 | ------ | ----- |
 | `run(callable, args=None, config=None, *, caller_stream=None) -> None` | Blocks until the run completes |
@@ -466,6 +498,12 @@ Concurrent host submissions alone cannot establish device-side overlap.
 
 `RunHandle` exposes the `done` property, `wait(timeout=None)`, and
 `result(timeout=None)`.
+
+For [Program Host outputs](../../execution-model.md#program-host-outputs),
+keep `OUT` and `INOUT` storage alive and exclusive from submission through
+release. A pending run may already have written the destination. Read it
+only on success. Failure leaves its contents unspecified, and a wait timeout
+does not release the storage.
 
 `caller_stream` applies only to direct L2 submissions. Hierarchical Workers
 support two other options. `success_predecessor` requires a handle from the
@@ -514,9 +552,8 @@ allocation, free, copies, device-memory queries and diagnostic flush validate
 before calling the backend; cached host counters and descriptors do not perform
 device operations.
 
-At L2 the `callable` is a registered `ChipCallable` handle. At L3+ the top-level
-callable is a **Python orchestration function** `f(orch, args, cfg)`, where
-`orch` is the `Orchestrator`:
+At L3 and above, the Worker calls the registered function as
+`fn(orch, args, cfg)`. The `Orchestrator` passed as `orch` exposes these methods.
 
 | Method | Notes |
 | ------ | ----- |
@@ -678,6 +715,14 @@ Add tensors **in signature order**, before any scalars. Use `INPUT` for an
 input, `OUTPUT_EXISTING` for a caller-allocated output, and `INOUT` for an
 input/output view. `DataType` carries the element types.
 
+For allocation diagnostics, `simpler.task_interface.ProvenanceTable` exposes
+two queries. `check_dispatch(args, target_worker_id)` checks device operands
+against the table and returns `None` or the first failing `(index, reason)`.
+`group_identities(members)` takes a list of `TaskArgs` and returns a
+`frozenset` of all distinct Buffer identities, including previously used
+backings. This query neither validates targets nor retains allocations.
+The Worker manages per-run retention internally.
+
 ### Program arguments
 
 `TaskArgs.add_handle(h)` appends a registered `CallableHandle` for a scheduler.
@@ -692,7 +737,7 @@ See [passing programs to nested schedulers](../../callable-identity-registration
 
 ### SpmdTaskArgs
 
-For a local or standalone Direct MPI L3 submitting one CHIP callable to several workers,
+For a local or Direct MPI L3 submitting one CHIP callable to several workers,
 construct one template in the orchestration callback. Keep each backing
 allocation live through run completion.
 
@@ -731,11 +776,16 @@ group = orch.submit_next_level_group(chip, args, config, workers=workers)
 - `add_domain_context(domain)` appends the device context for `workers[r]`,
   even if domain membership uses a different order. Supply window descriptors
   in logical rank order. For Direct MPI the L2 resolves its device context in
-  the scalar slot you specified. Only local CHIP groups support `ccu_bindings`.
+  the scalar slot you specified. A standalone L3 and an L3 under L4 both
+  address their direct L2 children by worker ID. Worker IDs are scoped to the
+  submitting L3 and are independent of MPI ranks, physical device IDs and
+  global device ranks. For an L4 domain borrowed with `orch.get_domain(ref)`, only chips
+  granted to this L3 can participate. Each keeps its global domain rank.
+  Only local CHIP groups support `ccu_bindings`.
 - `add_dep(*handles)` and `add_dep_wait(*handles)` apply to the whole group.
   A consumer of just `outputs[0]` waits for every member to finish. An invalid
   member prevents the entire submission. Use a list of complete `TaskArgs`
-  for nested controllers, remote dispatchers or members needing different
+  for L4-to-L3 dispatch, remote dispatchers or members needing different
   computation to prepare their arguments.
 
 ### Invocation workspace capacity
@@ -852,8 +902,8 @@ AICPU thread count from the device topology and workload.
 | `enable_pmu` | `0` | `0` off; `>0` selects the event type |
 | `enable_dep_gen` | `0` | Emit the dependency graph |
 | `enable_scope_stats` | `0` | Writes `<output_prefix>/recording_N/execution_M/scope_stats/scope_stats.jsonl` |
-| `calendar_pgo_mode` | `0` | A5 HBG training on a cache miss. `0` (`"default"`) trains both scopes, `1` (`"graph_only"`) trains only sub-Graphs, `2` (`"disabled"`) trains neither |
-| `outer_calendar_hash` | `None` | Top-level Calendar bucket (`0..2**64 - 1`, or `None` to clear). Required in all three modes on A5 and a5sim `host_build_graph` chip submissions unless the Worker or Callable sets `disable_pgo=True` |
+| `calendar_pgo_mode` | `0` | A5 and A6 HBG training on a cache miss. `0` (`"default"`) trains both scopes, `1` (`"graph_only"`) trains only sub-Graphs, `2` (`"disabled"`) trains neither |
+| `outer_calendar_hash` | `None` | Top-level Calendar bucket (`0..2**64 - 1`, or `None` to clear). Required in all three modes on A5, a5sim and A6 `host_build_graph` chip submissions unless the Worker or Callable sets `disable_pgo=True` |
 | `output_prefix` | `""` | **Required whenever any diagnostic is enabled** |
 
 `validate()` runs at every submit/run entry point and throws if a diagnostic is

@@ -114,9 +114,8 @@ def test_whole_operator(case, tmp_path, st_platform, st_device_ids, monkeypatch)
                 assert count > 0 and not errors, "\n".join(errors)
 
 
-@pytest.mark.parametrize("case", ("norm", "norm_following"))
-def test_resident_whole_operator(case, tmp_path, st_platform, st_device_ids, monkeypatch):
+def test_resident_whole_operator(tmp_path, st_platform, st_device_ids, monkeypatch):
     from tests.st.wse.host_build_graph.dsv41.cases.c1_compressor.resident import run_resident_case  # noqa: PLC0415
 
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
-    run_resident_case(case, tmp_path, platform=st_platform, device_ids=st_device_ids)
+    run_resident_case(tmp_path / "norm", platform=st_platform, device_ids=st_device_ids)

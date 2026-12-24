@@ -39,7 +39,6 @@ private:
     bool launched{false};
     bool drain_proved{false};
     bool no_submission{false};
-    bool copyback_returned{false};
     bool bindings_released{false};
     bool context_destroyed{false};
 };
@@ -145,9 +144,9 @@ public:
         Referenced = 0,
         /** No reference left: contents may be overwritten and bytes released. */
         ProvenUnused = 1,
-        /** An ordinary release was attempted and the platform free failed. */
+        /** The backend failed or refused physical release. */
         ReleaseUnconfirmed = 2,
-        /** Last consumer unprovable: excluded from every release path. */
+        /** Unsafe to reuse or free individually after unproven use, a retained mapping, or a fatal device error. */
         Quarantined = 3,
     };
 
@@ -167,7 +166,7 @@ public:
         Freed = 0,
         /** Still mapped into this process: the bytes must not be freed at all. */
         StillMapped,
-        /** Unmapped, but the platform free failed: the bytes are still there. */
+        /** Unmapped, but physical release is unconfirmed or was refused. */
         FreeFailed,
     };
 
@@ -179,7 +178,7 @@ public:
      * having changed nothing.
      *
      * `release` unmaps before it frees and reports which of the three outcomes
-     * it reached, writing the platform code into `platform_rc` when it has one.
+     * it reached, writing the backend status into `platform_rc` on failure or refusal.
      * Anything but `Freed` leaves the allocation recorded on the backend side,
      * so this manager keeps charging for it rather than dropping the pointer or
      * reporting a release that did not happen.
@@ -207,12 +206,10 @@ public:
         DrainProvedComplete = 2,
         /** This run never reached the device, so it has no device consumer. */
         NoDeviceSubmission = 3,
-        /** The copy-back consumer returned; no copy-back reader remains. */
-        CopybackReturned = 4,
         /** This run's bindings were released successfully. */
-        BindingsReleased = 5,
+        BindingsReleased = 4,
         /** The run context is gone: no further fact about it can arrive. */
-        ContextDestroyed = 6,
+        ContextDestroyed = 5,
     };
 
     using Run = std::shared_ptr<WorkspaceRun>;
@@ -585,24 +582,12 @@ public:
         }
     }
 
-    /** A completed execution returns scratch and inputs. Host output readers remain. */
-    bool retire_execution(const Run &run) {
-        std::scoped_lock lk(mu_);
-        if (!enabled_) return true;
-        if (!run || !run->drain_proved) return false;
-        for (Block &block : blocks_) {
-            if (block.region.domain != Domain::HostStaging) drop_ref(block, run);
-        }
-        return true;
-    }
-
     /**
      * Record one fact about a run, and retire the run when its facts are
      * complete.
      *
-     * Retirement needs the device side settled — either a drain that returned
-     * success or the ownership fact that nothing was ever submitted — together
-     * with the copy-back consumer having returned and the bindings released.
+     * Scratch, inputs and outputs retire together after bindings are released
+     * and either the drain succeeded or nothing was submitted.
      * A context destroyed before that quarantines whatever the run still
      * references, because no further fact can arrive.
      */
@@ -622,9 +607,6 @@ public:
             break;
         case RunFact::NoDeviceSubmission:
             r.no_submission = true;
-            break;
-        case RunFact::CopybackReturned:
-            r.copyback_returned = true;
             break;
         case RunFact::BindingsReleased:
             r.bindings_released = true;
@@ -656,11 +638,9 @@ public:
      * Runs that still reference a block and whose completion a caller can
      * still establish.
      *
-     * Any run holding a reference counts while its context exists: one that has
-     * only prepared, one executing, and one whose device work is done but whose
-     * copy-back or bindings have not reported. All three are resolvable the
-     * same way — finalize that run and close again — and a prior drain attempt
-     * is not proof its host consumers are gone.
+     * This includes prepared runs, executing runs and completed runs that
+     * still hold bindings. In all three cases the caller can finalize the
+     * run and try closing again.
      *
      * A destroyed context is the one thing that stops counting: no further fact
      * about that run can arrive, so its blocks are quarantined instead. Which
@@ -676,18 +656,15 @@ public:
      * Attempt an ordinary release of every block no consumer references, and
      * classify the rest. Quarantined blocks are not touched.
      *
-     * @return the last non-zero platform release code, or 0
+     * @return the last non-zero backend release status, or 0
      */
     int release_unreferenced() {
         std::scoped_lock lk(mu_);
         int last_error = 0;
         for (Block &b : blocks_) {
             if (b.quarantined || !b.refs.empty() || b.prepared_references() || b.released || b.swept) continue;
-            // A release that already failed is not attempted again here. Its
-            // bytes keep their charge and its record keeps the failure, and
-            // the terminal sweep below still gets the one further attempt that
-            // can reach a proved outcome — trying again on this ordinary path
-            // would only add a second failure to the same block.
+            // Unconfirmed storage stays charged. Only the terminal sweep may
+            // retry it here, and a fatal device error rules out that retry.
             if (b.release_unconfirmed) continue;
             const int rc = apply_release_locked(b);
             if (rc != 0) last_error = rc;
@@ -727,7 +704,7 @@ public:
      * The caller must have this thread attached to the device, because the
      * backend release is a device call. Nothing here retries a failure.
      *
-     * @return the last platform code from a failed release, or 0
+     * @return the last backend status from a failed or refused release, or 0
      */
     int reclaim_obsolete(uint32_t staging_slot = 0, size_t staging_bytes = 0) {
         std::scoped_lock lk(mu_);
@@ -1025,7 +1002,7 @@ private:
     }
 
     static bool retired(const WorkspaceRun &r) {
-        return (r.drain_proved || (r.no_submission && !r.launched)) && r.copyback_returned && r.bindings_released;
+        return (r.drain_proved || (r.no_submission && !r.launched)) && r.bindings_released;
     }
 
     static bool finished(const Run &run) { return run && (run->context_destroyed || retired(*run)); }
@@ -1123,7 +1100,7 @@ private:
      * Called with `mu_` held. The backend reports a disposition rather than
      * calling back here, so this stays non-reentrant.
      *
-     * @return the platform code when the bytes are still there, else 0
+     * @return the backend error or -1 for an unconfirmed release, otherwise 0
      */
     int apply_release_locked(Block &b) {
         int platform_rc = 0;
@@ -1151,7 +1128,7 @@ private:
             degrade_locked();
             return platform_rc != 0 ? platform_rc : -1;
         }
-        // Unmapped, but the platform kept the bytes: the charge stays and the
+        // Unmapped, but physical release is unconfirmed: the charge stays and the
         // block is never offered again. Not retried here.
         b.release_unconfirmed = true;
         b.release_rc = platform_rc;

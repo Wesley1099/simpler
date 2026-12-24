@@ -16,6 +16,7 @@ from ..common.deployment import LI_GROUPS
 from ..operators.hc_qa.kernels.orchestration.layout import FIELDS
 from ..operators.retrieval.kernels.orchestration.layout import partition
 from .l0_swa.kernels.orchestration.deploy import index_projection
+from .sources import layer_sources
 
 
 def _active(scan_plan, options):
@@ -33,7 +34,7 @@ def _active(scan_plan, options):
         raise ValueError("Indexer requires the matching Scan plan for this eight-token batch")
     for t in range(len(LI_GROUPS)):
         visible = (start + t + 1) // options["index_ratio"]
-        spans = partition(visible, rescan=options.get("layer") == 24)
+        spans = partition(visible, rescan=layer_sources(options.get("layer", 0))[0] == "c1_reindex")
         for s, (fragment, site, n) in enumerate(zip(spans, scan_plan.sites[t], scan_plan.rows[t], strict=True)):
             child, core = site
             if (
@@ -115,7 +116,7 @@ def _front(batch, front, devices):
     return tuple(norm), tuple(qr)
 
 
-def prepare(batch, inputs, front, *, scan_plan, device_ids, group_ids=(3, 4)):
+def prepare(batch, inputs, front, *, scan_plan, device_ids, group_ids=(3, 4), fused_q=False):
     devices = tuple(device_ids)
     if tuple(group_ids) != (3, 4):
         raise ValueError("Indexer requires the HC and full-die Group leases")
@@ -125,7 +126,7 @@ def prepare(batch, inputs, front, *, scan_plan, device_ids, group_ids=(3, 4)):
     params = index_projection(inputs)
     return indexer_qw.prepare_rows(
         batch,
-        dict(params, options=options),
+        dict(params, options=options, fused_q=fused_q),
         device_ids=devices,
         active=active,
         qr=qr,

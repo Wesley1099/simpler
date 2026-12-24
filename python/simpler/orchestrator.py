@@ -24,12 +24,13 @@ and passes the handle to the user's orch function::
         sub_args.add_tensor(output_handle.tensor(shape, dtype), TensorArgType.INPUT)
         orch.submit_sub(sub_handle, sub_args)
 
-    handle = w.submit(my_orch, my_args, my_config)
+    entry = w.register(my_orch, kind="orch")
+    handle = w.submit(entry, my_args, my_config)
     handle.wait()
 
 Scope and submission-close lifecycle is managed by ``Worker.submit()``;
 completion is managed by its ``RunHandle``. ``Worker.run()`` remains the
-blocking ``submit(...).wait()`` compatibility entry point.
+blocking ``submit(...).wait()`` entry point.
 """
 
 from __future__ import annotations
@@ -73,6 +74,7 @@ from .task_interface import (
     _validate_remote_sidecar_access,
     get_element_size,
 )
+from .worker_spec import WorkerTopology
 from .workspace_config import WorkspaceEngines
 
 
@@ -82,6 +84,7 @@ def _require_handle(
     kind: str,
     worker: Any = None,
     expected_namespace: str | None = None,
+    targets: tuple[int, ...] = (),
     config: CallConfig | None = None,
     ccu_bindings: Any = None,
 ) -> tuple[bytes, str, str, tuple[int, ...]]:
@@ -110,6 +113,10 @@ def _require_handle(
             and getattr(state.target, "ccu_module_count", 0)
         ):
             raise ValueError("CCU task requires explicit ccu_bindings")
+        if getattr(worker, "_scoped_handles", None):
+            grant = worker._registration_for(callable_or_handle)
+            if grant is not None:
+                return state.digest, state.kind, state.target_namespace, grant.check_submission(kind, targets)
         if state.target_namespace == "LOCAL_PYTHON" and state.eligible_worker_ids and kind != "orch.submit_sub":
             raise ValueError("a targeted Subworker registration requires submit_sub")
         return state.digest, state.kind, state.target_namespace, state.eligible_worker_ids
@@ -181,6 +188,7 @@ def _reject_device_args(args: object, *, kind: str) -> None:
 
 
 def _remote_data_eligible_worker_ids(
+    parent: Any,
     remote_sidecar: _RemoteTaskArgsSidecar | None,
     callable_worker_ids: tuple[int, ...],
     target: int,
@@ -196,13 +204,14 @@ def _remote_data_eligible_worker_ids(
         desc = tensor_sidecar.desc
         if RemoteAddressSpace(int(desc.address_space)) == RemoteAddressSpace.HOST_INLINE:
             continue
-        handle = getattr(tensor_sidecar, "handle", None)
-        consumable_worker_id = int(getattr(handle, "worker_id", desc.owner_worker_id))
-        allowed.intersection_update({consumable_worker_id})
+        handle = tensor_sidecar.handle
+        consumer_slot = handle._worker_slot if handle is not None else desc.owner_worker_id
+        allowed.intersection_update({consumer_slot})
 
     final_worker_ids = [worker_id for worker_id in worker_ids if worker_id in allowed]
     if target not in allowed:
-        raise ValueError(f"remote tensor sidecars leave no eligible remote worker for target {target}")
+        public_id = parent._next_level_id(target) if parent is not None else target
+        raise ValueError(f"remote tensor sidecars leave no eligible remote worker for target {public_id}")
     return final_worker_ids
 
 
@@ -353,7 +362,7 @@ def direct_control(worker: Any, native_orch: Any, api: str, *, allow_after_submi
 
 
 class Orchestrator:
-    """DAG builder. Valid only inside the orch function passed to Worker.run().
+    """DAG builder. Valid only inside the registered orchestration.
 
     Wraps a borrowed reference to the C++ Orchestrator owned by the parent
     Worker. The Python ``Worker`` keeps a strong reference to the parent
@@ -372,6 +381,21 @@ class Orchestrator:
         # An exec chip's heap fd stays open across scopes. Only the allocating
         # scope can vouch for a slice, even after the same offset is reused.
         self._heap_scopes: list[dict[int, tuple[Buffer, BufferDescriptor]]] = []
+
+    @property
+    def topology(self) -> WorkerTopology:
+        """The current scheduler's subtree, including its direct child selectors."""
+        if self._worker is None:
+            raise RuntimeError("topology requires an owning Worker")
+        return self._worker.topology
+
+    def _next_level_slot(self, value: int | WorkerTopology, *, argument: str = "worker_id") -> int:
+        if isinstance(value, WorkerTopology):
+            value = self.topology._target_id(value, "worker")
+        key = _require_worker_id(value, argument=argument)
+        if self._worker is None or getattr(self._worker, "_next_level_slots", None) is None:
+            return key
+        return self._worker._next_level_slot(key)
 
     def _expected_next_level_namespace(self) -> str | None:
         if self._worker is None:
@@ -418,22 +442,21 @@ class Orchestrator:
         args: TaskArgs,
         config: CallConfig | None = None,
         *,
-        worker: int,
+        worker: int | WorkerTopology,
         ccu_bindings=None,
         completion: TaskCompletion | None = None,
     ) -> TaskHandle:
         """Submit a NEXT_LEVEL task by registered callable handle.
 
         ``callable_handle`` must be returned by ``Worker.register``. Tags inside ``args`` drive deps.
-        ``worker`` is the exact stable NEXT_LEVEL worker id that runs the
-        task. For L3 chip dispatch, these are the existing chip worker ids.
+        ``worker`` selects a direct compute child by logical ID or topology node.
         ``ccu_bindings`` is a sequence of domain registration handles used by this rank.
         Bindings are explicit; scalar arguments do not select a communication domain.
         Returns an opaque ``TaskHandle`` accepted by ``TaskArgs.add_dep`` or
         ``TaskArgs.add_dep_wait`` during the same orchestration run.
         Pass a fresh ``TaskCompletion`` to observe this task before the run ends.
         """
-        cpp_worker_id = _require_worker_id(worker, argument="worker")
+        cpp_worker_id = self._next_level_slot(worker, argument="worker")
         api = "Orchestrator.submit_next_level"
         _check_domain_initializer_context(self._worker, api)
         cfg = config if config is not None else CallConfig()
@@ -447,6 +470,7 @@ class Orchestrator:
         digest, kind, target_namespace, eligible_worker_ids = _require_handle(
             callable_handle,
             kind=api,
+            targets=(cpp_worker_id,),
             worker=self._worker,
             expected_namespace=expected_namespace,
             config=cfg,
@@ -457,9 +481,10 @@ class Orchestrator:
         if target_namespace != "REMOTE_TASK_DISPATCHER" and self._worker is not None:
             self._worker._require_local_next_level_target(cpp_worker_id, api="submit_next_level")
         c_args, explicit_remote_sidecar = _split_next_level_args(args)
+        context_domains = []
         if explicit_remote_sidecar is not None and self._worker is not None:
             c_args, explicit_remote_sidecar = self._worker._bind_domain_contexts(
-                c_args, explicit_remote_sidecar, cpp_worker_id
+                c_args, explicit_remote_sidecar, cpp_worker_id, context_domains
             )
         if target_namespace == "REMOTE_TASK_DISPATCHER" or remote_chip:
             if remote_chip:
@@ -473,34 +498,45 @@ class Orchestrator:
                 raise TypeError("RemoteTensorRef is only supported for RemoteCallable NEXT_LEVEL submits")
             remote_sidecar = None
         worker = self._worker
+        ccu_domains = None
         if worker is not None and ccu_bindings is not None:
-            c_args = worker._prepare_ccu_submission([cpp_worker_id], [c_args], ccu_bindings=ccu_bindings)[0]
+            (c_args,), ccu_domains = worker._prepare_ccu_submission(
+                [cpp_worker_id], [c_args], ccu_bindings=ccu_bindings
+            )
+        local_mappings = []
         if worker is not None:
-            worker._acquire_child_resources(
-                c_args, cpp_worker_id, device_target=target_namespace == "LOCAL_CHIP", mpi_chip=remote_chip
+            worker._prepare_child_resources(
+                c_args,
+                cpp_worker_id,
+                local_mappings,
+                device_target=target_namespace == "LOCAL_CHIP",
+                mpi_chip=remote_chip,
             )
         # Provenance validation precedes run ownership publication. Once a remote
         # ref is published, only the run fence may release it because the native
         # submit can commit before an exception reaches Python.
         needs_prov = worker is not None and worker._names_device_allocation(c_args)
-        prov_guard: Any = contextlib.nullcontext()
-        if worker is not None and needs_prov:
-            prov_guard = worker._child_prov_lock
+        prov_guard: Any = worker._child_prov_lock if worker is not None and needs_prov else contextlib.nullcontext()
         with prov_guard:
             if worker is not None and needs_prov:
                 worker._child_prov_check_dispatch_locked(c_args, cpp_worker_id, api="submit_next_level")
                 remote_sidecar = worker._prepare_buffer_references(c_args, remote_sidecar, cpp_worker_id)
                 c_args = worker._bind_fixed_storage_references(c_args)
             final_worker_ids = (
-                _remote_data_eligible_worker_ids(remote_sidecar, eligible_worker_ids, cpp_worker_id)
+                _remote_data_eligible_worker_ids(self._worker, remote_sidecar, eligible_worker_ids, cpp_worker_id)
                 if remote_sidecar is not None
                 else list(eligible_worker_ids)
             )
             bound = [c_args]
             bind_arguments(self._worker, (cpp_worker_id,), bound, (args,))
             c_args = bound[0]
-            if worker is not None and remote_sidecar is not None:
-                with worker._prepare_mpi_submission((remote_sidecar,)) as pending:
+            views = (
+                worker._prepare_mpi_submission((remote_sidecar,))
+                if worker is not None and remote_sidecar is not None
+                else contextlib.nullcontext()
+            )
+            with views as pending:
+                if worker is not None and remote_sidecar is not None:
                     if remote_chip or (
                         target_namespace == "REMOTE_TASK_DISPATCHER" and worker._mpi_l3_stages_host(cpp_worker_id)
                     ):
@@ -510,8 +546,14 @@ class Orchestrator:
                     if remote_chip:
                         chip = worker._resolve_handle(callable_handle, expected_namespace="LOCAL_CHIP").target
                         remote_sidecar = _with_mpi_host_directions(c_args, remote_sidecar, chip)
-            if worker is not None:
-                worker._record_touched_identities(c_args, provenance_locked=needs_prov)
+                if worker is not None:
+                    worker._record_submission_uses(
+                        [c_args],
+                        context_domains,
+                        ccu_domains,
+                        provenance_locked=needs_prov,
+                        local_mappings=local_mappings,
+                    )
             with _admit_next_level_submission(worker, callable_handle, (cpp_worker_id,)):
                 return self._o.submit_next_level(
                     digest,
@@ -525,12 +567,15 @@ class Orchestrator:
                     completion,
                 )
 
-    def _expand_spmd(self, args: SpmdTaskArgs, workers: list[int], remote_chips: list[bool]) -> list[TaskArgs]:
+    def _expand_spmd(
+        self, args: SpmdTaskArgs, workers: list[int], remote_chips: list[bool], context_domains: list[CommDomainHandle]
+    ) -> list[TaskArgs]:
         direct_mpi = any(remote_chips)
         if direct_mpi:
-            session = self._worker._mpi_direct_session if self._worker is not None else None
-            if not all(remote_chips) or session is None or session.topology.controller_level != 3:
-                raise ValueError("SpmdTaskArgs requires local CHIPs or a standalone Direct MPI L3-to-L2 group")
+            assert self._worker is not None
+            chips = self._worker._mpi_direct_chip_ids
+            if self._worker.level != 3 or not all(remote_chips) or not chips.issuperset(workers):
+                raise ValueError("SpmdTaskArgs requires direct L2 CHIP children of the submitting L3")
         elif self._worker is not None:
             if self._worker.level != 3:
                 raise ValueError("SpmdTaskArgs requires an L3-to-L2 CHIP submission")
@@ -538,13 +583,12 @@ class Orchestrator:
                 if target >= len(self._worker._chip_shms):
                     raise ValueError(f"SpmdTaskArgs rank {rank}: no local CHIP worker {target}")
 
-        # Each unique domain is looked up once per submission. The lookup
-        # checks its generation and enrolls its lifetime in the current run.
+        # Resolve each generation once. Expansion may still fail on a later rank.
         plan, domains = args._submission_snapshot()
         contexts = []
         for domain, (_, ref) in domains:
             domain._require_ready()
-            if self.get_domain(ref) is not domain:
+            if self._lookup_domain(ref, context_domains) is not domain:
                 raise ValueError(f"SpmdTaskArgs: stale or foreign domain {domain.name!r}")
             if direct_mpi:
                 # L2 resolves its own addresses from the same sidecars as an explicit Group.
@@ -552,10 +596,11 @@ class Orchestrator:
                 continue
             row = []
             for rank, target in enumerate(workers):
-                ctx = domain.contexts.get(target)
+                worker_id = self._worker._next_level_id(target) if self._worker is not None else target
+                ctx = domain.contexts.get(worker_id)
                 if ctx is None or not ctx.device_ctx:
                     raise ValueError(
-                        f"SpmdTaskArgs rank {rank}, worker {target}: no device context in domain {domain.name!r}"
+                        f"SpmdTaskArgs rank {rank}, worker {worker_id}: no device context in domain {domain.name!r}"
                     )
                 row.append(ctx.device_ctx)
             contexts.append(row)
@@ -570,19 +615,18 @@ class Orchestrator:
         args_list: list[TaskArgs] | SpmdTaskArgs,
         config: CallConfig | None = None,
         *,
-        workers: list,
+        workers: Sequence[int | WorkerTopology],
         ccu_bindings=None,
     ) -> TaskHandle:
         """Submit one group DAG node from a list of TaskArgs or a CHIP template.
 
         A single ``SpmdTaskArgs`` selects tensor descriptors by logical rank
-        and resolves domain resources by worker ID for local or standalone
-        Direct MPI L3-to-L2 submissions. The full group must pass
+        and resolves domain resources by worker ID for local or Direct MPI
+        L3-to-L2 submissions, including nested L3s. The full group must pass
         the same validation as an explicit list before it can be published.
 
-        ``workers`` contains the exact stable NEXT_LEVEL worker id for each
-        member. For L3 chip dispatch, these are the existing chip worker ids.
-        Each worker executes the corresponding entry in ``args_list``.
+        ``workers`` contains the direct compute node or logical ID for each
+        member. Each worker executes the corresponding entry in ``args_list``.
         ``ccu_bindings`` is either a common sequence of domain registration handles or
         a mapping from every submitted worker id to its own sequence (possibly empty).
         Only listed missions launch; algorithm participation is the caller's responsibility.
@@ -596,7 +640,7 @@ class Orchestrator:
         """
         _check_domain_initializer_context(self._worker, "Orchestrator.submit_next_level_group")
         cfg = config if config is not None else CallConfig()
-        worker_ids = [_require_worker_id(value, argument="workers entries") for value in workers]
+        worker_ids = [self._next_level_slot(value, argument="workers entries") for value in workers]
         template = args_list if isinstance(args_list, SpmdTaskArgs) else None
         if not isinstance(args_list, SpmdTaskArgs) and len(worker_ids) != len(args_list):
             raise ValueError("workers length must match args_list length")
@@ -611,6 +655,7 @@ class Orchestrator:
         digest, kind, target_namespace, eligible_worker_ids = _require_handle(
             callable_handle,
             kind="orch.submit_next_level_group",
+            targets=tuple(worker_ids),
             worker=self._worker,
             expected_namespace=expected_namespace,
             config=cfg,
@@ -624,17 +669,18 @@ class Orchestrator:
         remote_chips = [self._worker is not None and self._worker._is_remote_chip(w) for w in worker_ids]
         if ccu_bindings is not None and any(remote_chips):
             raise ValueError("ccu_bindings require local CHIP submissions")
+        context_domains = []
         if isinstance(args_list, SpmdTaskArgs):
             if target_namespace != "LOCAL_CHIP":
                 raise ValueError("SpmdTaskArgs requires an L3-to-L2 CHIP submission")
-            args_list = self._expand_spmd(args_list, worker_ids, remote_chips)
+            args_list = self._expand_spmd(args_list, worker_ids, remote_chips, context_domains)
         c_args_list = []
         explicit_remote_sidecars = []
         has_explicit_remote_sidecar = False
         for args, target_id in zip(args_list, worker_ids):
             c_args, sidecar = _split_next_level_args(args)
             if sidecar is not None and self._worker is not None:
-                c_args, sidecar = self._worker._bind_domain_contexts(c_args, sidecar, target_id)
+                c_args, sidecar = self._worker._bind_domain_contexts(c_args, sidecar, target_id, context_domains)
             c_args_list.append(c_args)
             explicit_remote_sidecars.append(sidecar)
             has_explicit_remote_sidecar = has_explicit_remote_sidecar or sidecar is not None
@@ -659,6 +705,7 @@ class Orchestrator:
         worker_id_sets = (
             [
                 _remote_data_eligible_worker_ids(
+                    self._worker,
                     remote_sidecar,
                     eligible_worker_ids if target_namespace == "REMOTE_TASK_DISPATCHER" else (worker_id,),
                     worker_id,
@@ -677,28 +724,40 @@ class Orchestrator:
         local_group = target_namespace == "LOCAL_CHIP" and remote_sidecars is None
         if worker is not None and local_group:
             worker._check_group_host_sources(_group_host_sources(c_args_list), worker_ids, template)
+        ccu_domains = None
         if worker is not None and ccu_bindings is not None:
-            c_args_list = worker._prepare_ccu_submission(worker_ids, c_args_list, ccu_bindings=ccu_bindings)
+            c_args_list, ccu_domains = worker._prepare_ccu_submission(
+                worker_ids, c_args_list, ccu_bindings=ccu_bindings
+            )
         member_checks: list[tuple[int, TaskArgs]] = []
+        local_mappings = []
         if worker is not None:
             for g, c_args in enumerate(c_args_list):
-                worker._acquire_child_resources(
-                    c_args, worker_ids[g], device_target=target_namespace == "LOCAL_CHIP", mpi_chip=remote_chips[g]
+                worker._prepare_child_resources(
+                    c_args,
+                    worker_ids[g],
+                    local_mappings,
+                    device_target=target_namespace == "LOCAL_CHIP",
+                    mpi_chip=remote_chips[g],
                 )
                 if worker._names_device_allocation(c_args):
                     member_checks.append((g, c_args))
-        prov_guard: Any = (
-            worker._child_prov_lock if (worker is not None and member_checks) else contextlib.nullcontext()
-        )
+        needs_prov = bool(member_checks or ccu_domains)
+        prov_guard: Any = worker._child_prov_lock if worker is not None and needs_prov else contextlib.nullcontext()
         with prov_guard:
+            group_uses = None
+            if worker is not None and local_group and needs_prov:
+                group_uses = worker._check_group_allocations_locked(c_args_list, worker_ids)
             for index, c_args in member_checks:
                 assert worker is not None
-                worker._child_prov_check_dispatch_locked(
-                    c_args,
-                    worker_ids[index],
-                    api="submit_next_level_group",
-                    spmd=(index, template) if template is not None else None,
-                )
+                # A rejected group needs the original rank and argument diagnostics.
+                if group_uses is None:
+                    worker._child_prov_check_dispatch_locked(
+                        c_args,
+                        worker_ids[index],
+                        api="submit_next_level_group",
+                        spmd=(index, template) if template is not None else None,
+                    )
                 prepared = worker._prepare_buffer_references(
                     c_args, remote_sidecars[index] if remote_sidecars is not None else None, worker_ids[index]
                 )
@@ -706,13 +765,19 @@ class Orchestrator:
                 if remote_sidecars is not None:
                     remote_sidecars[index] = prepared
                     worker_id_sets[index] = _remote_data_eligible_worker_ids(
+                        self._worker,
                         prepared,
                         eligible_worker_ids if target_namespace == "REMOTE_TASK_DISPATCHER" else (worker_ids[index],),
                         worker_ids[index],
                     )
             bind_arguments(self._worker, worker_ids, c_args_list, args_list)
-            if worker is not None and remote_sidecars is not None:
-                with worker._prepare_mpi_submission(remote_sidecars) as pending:
+            views = (
+                worker._prepare_mpi_submission(remote_sidecars)
+                if worker is not None and remote_sidecars is not None
+                else contextlib.nullcontext()
+            )
+            with views as pending:
+                if worker is not None and remote_sidecars is not None:
                     for index, worker_id in enumerate(worker_ids):
                         if remote_chips[index] or (
                             target_namespace == "REMOTE_TASK_DISPATCHER" and worker._mpi_l3_stages_host(worker_id)
@@ -729,12 +794,15 @@ class Orchestrator:
                                 remote_sidecars[index] = _with_mpi_host_directions(
                                     c_args_list[index], remote_sidecars[index], chip
                                 )
-            if worker is not None:
-                if local_group and member_checks:
-                    worker._record_group_identities_locked(c_args_list)
-                else:
-                    for c_args in c_args_list:
-                        worker._record_touched_identities(c_args, provenance_locked=bool(member_checks))
+                if worker is not None:
+                    worker._record_submission_uses(
+                        c_args_list,
+                        context_domains,
+                        ccu_domains,
+                        pending=group_uses,
+                        provenance_locked=needs_prov,
+                        local_mappings=local_mappings,
+                    )
             with _admit_next_level_submission(worker, callable_handle, worker_ids):
                 return self._o.submit_next_level_group(
                     digest, kind, target_namespace, c_args_list, cfg, worker_ids, worker_id_sets, remote_sidecars
@@ -745,7 +813,7 @@ class Orchestrator:
         callable_handle: Any,
         args: TaskArgs | None = None,
         *,
-        worker: int | None = None,
+        worker: int | WorkerTopology | None = None,
         completion: TaskCompletion | None = None,
     ):
         """Submit a SUB task by registered callable handle.
@@ -766,7 +834,9 @@ class Orchestrator:
             worker=self._worker,
             expected_namespace="LOCAL_PYTHON",
         )
-        if worker is not None:
+        if isinstance(worker, WorkerTopology):
+            worker = self.topology._target_id(worker, "sub")
+        elif worker is not None:
             worker = _require_worker_id(worker, argument="worker", role="SUB")
         if eligible:
             if worker is None and len(eligible) == 1:
@@ -779,7 +849,7 @@ class Orchestrator:
         _reject_device_args(args, kind="orch.submit_sub")
         if self._worker is not None:
             (args,) = self._worker._bind_mpi_subworker_buffers([args])
-            self._worker._record_touched_identities(args)
+            self._worker._record_submission_uses([args])
         _admit_task_submission(self._worker, callable_handle)
         self._o.submit_sub(digest, kind, target_namespace, args, worker, completion)
 
@@ -797,8 +867,7 @@ class Orchestrator:
             _reject_device_args(args, kind="orch.submit_sub_group")
         if self._worker is not None:
             args_list = self._worker._bind_mpi_subworker_buffers(args_list)
-            for args in args_list:
-                self._worker._record_touched_identities(args)
+            self._worker._record_submission_uses(args_list)
         _admit_task_submission(self._worker, callable_handle)
         self._o.submit_sub_group(digest, kind, target_namespace, args_list)
 
@@ -951,14 +1020,18 @@ class Orchestrator:
         with worker._child_prov_lock:
             for child, args in inputs:
                 worker._child_prov_check_dispatch_locked(args, child, api="retain_device_inputs")
-            for _, args in inputs:
-                worker._record_touched_identities(args, provenance_locked=True)
+            worker._record_submission_uses([args for _, args in inputs], provenance_locked=True)
 
     def get_domain(self, name: str | CommDomainRef) -> CommDomainHandle:
         """Look up an owned domain by name or ref, or borrow an already-granted domain by ref."""
+        return self._lookup_domain(name, None)
+
+    def _lookup_domain(
+        self, name: str | CommDomainRef, context_domains: list[CommDomainHandle] | None
+    ) -> CommDomainHandle:
         if self._worker is None:
             raise RuntimeError("get_domain requires an Orchestrator bound to a Worker")
-        return self._worker._get_domain(name)
+        return self._worker._get_domain(name, context_domains)
 
     def release_domain(self, handle: CommDomainHandle) -> None:
         """Release a domain through its creating Worker's completion fence."""
@@ -1099,12 +1172,14 @@ class Orchestrator:
             with self._worker._registry_lock:
                 self._worker._buffers.pop(host.identity, None)
 
-    def create_worker_chip_region(self, *, worker_id: int, payload_bytes: int, counter_bytes: int):
+    def create_worker_chip_region(self, *, worker_id: int | WorkerTopology, payload_bytes: int, counter_bytes: int):
         """Create an L3-L2 communication region on one NEXT_LEVEL chip worker."""
         if self._worker is None:
             raise RuntimeError("create_worker_chip_region requires an Orchestrator bound to a Worker")
         with self._control_admission("create_worker_chip_region"):
-            return self._worker._create_worker_chip_region(int(worker_id), int(payload_bytes), int(counter_bytes))
+            return self._worker._create_worker_chip_region(
+                self._next_level_slot(worker_id), int(payload_bytes), int(counter_bytes)
+            )
 
     def create_worker_chip_queue(
         self, *, worker_id: object, depth: object, input_arena_bytes: object, output_arena_bytes: object
@@ -1178,16 +1253,16 @@ class Orchestrator:
         """
         return direct_control(self._worker, self._o, f"Orchestrator.{api}")
 
-    def committed_device_memory(self, worker_id: int) -> int:
+    def committed_device_memory(self, worker_id: int | WorkerTopology) -> int:
         """Total device HBM (bytes) committed by next-level worker *worker_id*'s ``MemoryAllocator``.
 
         The query goes to the chip outside the task queue. Order it with other
         direct controls so it cannot sample allocations halfway through a run.
         """
         with self._control_admission("committed_device_memory"):
-            return int(self._o.committed_device_memory(int(worker_id)))
+            return int(self._o.committed_device_memory(self._next_level_slot(worker_id)))
 
-    def flush_diagnostics(self, worker_id: int, timeout_s: float) -> tuple[int, int, int, int]:
+    def flush_diagnostics(self, worker_id: int | WorkerTopology, timeout_s: float) -> tuple[int, int, int, int]:
         """Publish every diagnostic run next-level worker *worker_id* has closed.
 
         The barrier behind `Worker.flush_diagnostics()` and `Worker.close()`:
@@ -1205,20 +1280,20 @@ class Orchestrator:
         it takes the same admission.
         """
         with self._control_admission("flush_diagnostics"):
-            return self._o.flush_diagnostics(int(worker_id), float(timeout_s))
+            return self._o.flush_diagnostics(self._next_level_slot(worker_id), float(timeout_s))
 
-    def device_memory_info(self, worker_id: int) -> DeviceMemoryInfo:
+    def device_memory_info(self, worker_id: int | WorkerTopology) -> DeviceMemoryInfo:
         """Device-wide ACL_HBM_MEM free/total byte snapshot for *worker_id*."""
         with self._control_admission("device_memory_info"):
-            return self._o.device_memory_info(int(worker_id))
+            return self._o.device_memory_info(self._next_level_slot(worker_id))
 
     def alloc_child_tensor(
-        self, worker_id: int, shapes: tuple[int, ...], dtype: DataType, *, exportable: bool = False
+        self, worker_id: int | WorkerTopology, shapes: tuple[int, ...], dtype: DataType, *, exportable: bool = False
     ) -> Buffer:
         """Allocate a caller-owned device buffer for a tensor on a next-level chip."""
         if self._worker is None:
             raise RuntimeError("orch.alloc_child_tensor requires a Worker context")
-        rank = int(worker_id)
+        rank = self._next_level_slot(worker_id)
         nbytes = get_element_size(dtype)
         for extent in shapes:
             dim = int(extent)

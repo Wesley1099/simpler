@@ -50,9 +50,10 @@ def _check_branches(trace, *, devices=4):
             ancestors[kernel] = set(parents[kernel])
             for parent in parents[kernel]:
                 ancestors[kernel].update(ancestors[parent])
-        for chain in ((201, 229, 1, 14, 226, query, 216), (201, 229, 18, 20, 221)):
+        for chain in ((201, 1, 14, 226, query, 216), (201, 229, 18, 20, 221)):
             for source, target in zip(chain[:-1], chain[1:], strict=True):
                 assert source in ancestors[target], (path, source, target)
+        assert 229 not in ancestors[1] and 1 not in ancestors[229], path
         # The full-die gathers reuse Cores from both branches.
         for q in (1, 14, 226, query):
             for kv in (18, 20):

@@ -18,19 +18,24 @@
 
 namespace dsv41::indexed_layer {
 template <class DeployCache>
-inline void deploy(orchestration::Composition &graph, const ChipTaskArgs &root, DeployCache deploy_cache) {
+inline orchestration::Tasks deploy(
+    orchestration::Composition &graph, const ChipTaskArgs &root, DeployCache deploy_cache,
+    const orchestration::Tasks &incoming = {}, [[maybe_unused]] bool use_engram = true
+) {
     using namespace dsv41;
     using orchestration::joined;
     namespace b = indexed_bindings;
-    orchestration::Tasks ready;
+    auto ready = incoming;
 #if DSV41_ENGRAM
-    const auto engram_args = b::engram(root);
-    ready = engram::deploy(graph, *engram_args);
+    if (use_engram) {
+        const auto engram_args = b::engram(root);
+        ready = engram::deploy(graph, *engram_args, incoming);
+    }
 #endif
     const auto front_args = b::front(root);
     const auto front = mla_prolog::bind_front(*front_args);
     const auto norm = hc_qa::deploy_phase(graph, *front.hc, true, ready);
-    const auto delivered = mla_prolog::deploy_delivery(graph, *front.hidden, 229, norm);
+    const auto delivered = mla_prolog::deploy_hidden(graph, *front.hidden, norm);
     const auto kv = window_qkv::deploy_phase(graph, *front.qkv, false, delivered);
     const auto updated = window_cache::deploy_phase(graph, *front.cache, false, kv);
 
@@ -38,7 +43,8 @@ inline void deploy(orchestration::Composition &graph, const ChipTaskArgs &root, 
     const auto w = b::idx_weights(root);
     const auto weights_ready = graph.call(*w, weights::submit, norm);
 
-    const auto projected = hc_qa::deploy_phase(graph, *front.hc, false, delivered);
+    // K1 reads local CUBE_A/CUBE_AS from K201 and does not consume the gathered Hidden.
+    const auto projected = hc_qa::deploy_phase(graph, *front.hc, false, norm);
     const auto normalized = graph.call(*front.qa, qa_norm::deploy, projected);
     const auto qr = mla_prolog::deploy_delivery(graph, *front.qr, 226, normalized);
     const auto query = window_qkv::deploy_phase(graph, *front.qkv, true, qr);
@@ -50,6 +56,6 @@ inline void deploy(orchestration::Composition &graph, const ChipTaskArgs &root, 
     const auto post_args = b::idx_postblock(root);
     const auto post = q::deploy(graph, *post_args, joined(visible, joined(qb, weights_ready)));
     const auto attended = deploy_scan_attention(graph, root, stored, post, visible, window);
-    l0_swa::deploy_output_ffn(graph, root, attended);
+    return l0_swa::deploy_output_ffn(graph, root, attended);
 }
 }  // namespace dsv41::indexed_layer

@@ -10,10 +10,10 @@ from the waits in rejection tests.
 
 | Layer | Tasks | Blocks | Producer and consumer |
 | ----- | ----: | -----: | --------------------- |
-| L20 | 23 | 1808 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
-| L24 | 21 | 1720 | K138 rescores the L20 candidates, K134 reads the new selection |
-| L25 | 17 | 1440 | K134 uses the accepted L24 selection and L20 pool |
-| Full chain | 61 | 4968 | Three consecutive Host submissions and Device dispatches |
+| L20 | 23 | 1728 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
+| L24 | 21 | 1640 | K138 rescores the L20 candidates, K134 reads the new selection |
+| L25 | 17 | 1360 | K134 uses the accepted L24 selection and L20 pool |
+| Full chain | 61 | 4728 | Three consecutive Host submissions and Device dispatches |
 
 ```bash
 python -m pytest tests/st/wse/host_build_graph/dsv41/cases/multilayers/l20_l24_l25 \
@@ -84,7 +84,14 @@ Each layer retains the full BF16 Down outputs in Gate order. Ranks 0–79
 hold three routed shards of shape `[capacity,64]`. Ranks 80–119 hold
 one shared shard of shape `[capacity,128]`. The default capacity is 16.
 Each producer packs the eight local rows in token order. Combine receives
-only `[8,64]` for each expert, including its half of the shared shard.
+only `[8,64]` for each expert. After K244 drains its packed writes and
+joins the full-die Group, K136 gathers the shared half-rows directly
+from source SRAM. Shared owner `80+j` supplies columns 0–63 to logical
+consumer `2j` and columns 64–127 to `2j+1`. Each consumer reserves
+1 KiB of local SRAM for those eight BF16 half-rows and uses them in the
+weighted sum. The trace requires all six K244 Group rounds and checks the
+last arrival of the post-pack round against the first K136 start. The case
+compares all gathered rows byte for byte.
 The Gate counts and origin maps stay with the Down computation.
 
 CPU computes experts 3–5 for the fixed sample from each layer's independent reference FFN inputs, producing unweighted BF16 rows with shape [8 token, 3 experts, 5120 hidden]. Deployment splits hidden into 80 shards of [8, 3, 64] and writes them directly to combine-core SRAM before startup. Device `ffn_entry` computes local experts 0–2 and shared.
@@ -103,13 +110,13 @@ use different Cores from the FFN output shards when the caller remaps the stages
 
 ## Numerical acceptance
 
-All three resident layers use ordinary Gate dispatch, BF16 FFN projection
-outputs, compensated FFN and WQ-B projections, and online softmax. L25
-selects WQ-B entry 137. The CPU chain uses
-`evaluate_recipes(..., wse_mhc=True)` for L20 and L24. L25 retains its
-standalone pre-dispatch calculation with a window RMS epsilon of `1e-6`
-and the original FP32 expert projections before SwiGLU. Each layer combines
-its own expert rows before passing the result to the next layer.
+All three resident layers use Recipes Gate dispatch, compensated FFN projections
+with BF16 rounding before SwiGLU, compensated WQ-B and online softmax.
+L20 uses compensated WO-A. L25 selects WQ-B entry 137. The CPU chain uses
+`evaluate_recipes(..., wse_mhc=True)` for L20 and L24 and the standalone
+L25 reference for reuse. Each layer applies HC Post by multiplying the
+FFN output by the post coefficient and accumulating the four residual
+streams in order with FP32 fused multiply-add before BF16 conversion.
 L24 consumes logical L20 combined K and pages. The chain checks every
 replica of the L20 split and combined K bytes exactly. The single-layer
 FP4 byte budget applies only to standalone L20.

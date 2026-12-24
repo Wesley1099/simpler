@@ -3,7 +3,9 @@
 One grouped root composes the Compressor, K and the original latest-record probe.
 The Compressor writes four main-cache rows and supplies eight BF16 K64 shards directly in
 the K input allocations. Each shard has four valid rows and an initialized 124-row zero tail. K 132 uses eight Cores on child 0 and one record owner.
-The default path quantizes BF16 RoPE directly using E2M1 nearest-even.
+Fused K keeps the rotation angles in FP32 and selects the smaller
+magnitude at E2M1 midpoints. The scan uses the same fused Q and K
+formats as [C2 Full](../layers/l2_c2_full/tensor-shapes.md).
 
 | Case | Check |
 | ---- | ----- |
@@ -11,6 +13,12 @@ The default path quantizes BF16 RoPE directly using E2M1 nearest-even.
 | `cross_page_two_batches` | Token starts 251 and 259, compressed positions 125–132, carry and both K inputs |
 | `key_midpoints` | Direct normalized input, exact RoPE, FP4 ties and adjacent BF16 values |
 | `scan_top512` | Start 1059, 120 local Q and weight views, every live score and the ordered Top-512 |
+| `delayed_index_writer` | Start 251, with the eighth local K writer delayed before publishing its replica. |
+
+The delayed case checks all eight copies of the split codes and scales,
+the latest-record probe, scan scores and selections. K62 probes the
+completed writes before K138. The [L2 regression](../layers/l2_c2_full/tensor-shapes.md)
+checks the direct K132 to K138 dependency without the probe.
 
 In a double batch, K61 directly populates two separate K prefixes and forms the real
 second carry from the first projection. The two prefixes never share writable bytes.

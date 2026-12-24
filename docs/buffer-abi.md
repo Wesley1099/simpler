@@ -111,8 +111,11 @@ only the backing descriptor and view geometry. `TensorTransfer` belongs to each
 TaskArgs entry: `NONE` borrows storage, `H2D` requests Program-managed device storage,
 `MAP` requests local direct Device access to Host storage, and `D2H` is reserved
 and rejected. Callable direction still controls input copies
-and output copy-back; H2D does not mean every argument is copied in. Buffer identity,
-import grants and `TensorArgType` access checks are unchanged.
+and output copy-back. An `OUT` argument skips the input copy. The caller
+lends the full `OUT` or `INOUT` destination exclusively through release and can
+consume it only on success. See [Program Host outputs](execution-model.md#program-host-outputs)
+for failure and timeout rules. Buffer identity, import grants and
+`TensorArgType` access checks apply throughout the borrow.
 
 `Worker.create_buffer(nbytes)` retains ordinary shared Host backing and its native
 grant. A direct A3 or A5 L2 Worker accepts an explicit per-call mapping request:
@@ -246,7 +249,7 @@ copy it before submitting the next call. The caller retains host backing through
 completion; argument registration does not transfer its ownership.
 
 [Remote protocol v13](direct-mpi/protocol.md#task-payload) represents location defaults and carries transfer metadata
-for staged Host tensors on declarative L4-to-L3 endpoints and A2/A3 `host_build_graph`
+for staged Host tensors on declarative L4-to-L3 endpoints and A2/A3 or A5 `host_build_graph`
 L2 Direct MPI endpoints. The encoder rejects requests the selected endpoint cannot represent.
 The 72-byte `ChipTensor` uses byte 70 for the request. Local endpoints must use the same build, as for every
 existing layout change. ChipTensor remains a transitional materialized ABI carrier,
@@ -456,7 +459,8 @@ read outputs) or **inside a Python sub-worker** (a compute leaf):
 ```python
 h = worker.create_buffer(n * 4)
 torch.frombuffer(h.host_view(), dtype=torch.float32, count=n).fill_(5.0)  # before run()
-worker.run(my_orch, ...)                                             # orch names tensors only
+entry = worker.register(my_orch, kind="orch")
+worker.run(entry, args)                                                 # orch names tensors only
 result = torch.frombuffer(out_h.host_view(), dtype=torch.float32, count=n)  # after run()
 ```
 
@@ -482,7 +486,7 @@ A `Tensor` on the wire is materialized differently by each consumer:
 
 | Consumer | What it does |
 | -------- | ------------ |
-| **Chip leaf (L2 runtime)** | Decode the POD blob with `read_args_from_blob`, then materialize each one to a `ChipTensor` (native identity or validated mapping reference) via `ImportRegistry.materialize_args`, including **strided** views, and submit with `_submit_chip_run_materialized`. |
+| **Chip leaf (L2 runtime)** | Decode the POD blob with `read_args_from_blob`. Under the import registry lock, bind each current view, including **strided** views, to its live backing in argument order. Only the operands needing import, descriptor diagnostics, or mapping resolution call the Python resolver. Import errors take precedence over chip conversion errors. Submit the resulting `ChipTensor` values with `_submit_chip_run_materialized`. |
 | **Python sub-worker** (compute) | Map each one into a `MappedArg`; the callable computes with `torch.frombuffer(arg.buffer, ...)`. No `ChipTensor`. |
 | **Nested L4→L3 orch** (forwarding) | Re-export local backings or forward a Direct MPI import within its granted window. |
 

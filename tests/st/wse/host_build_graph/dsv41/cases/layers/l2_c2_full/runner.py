@@ -122,10 +122,12 @@ def _measure_stage_uploads(work):
         )
 
 
-def run_case(case, work, *, platform, device_id, chip_level=0, remap=False):
+def run_case(case, work, *, platform, device_id, chip_level=0, remap=False, publish_delay_iters=0):
     """Run one layer and export its verified outputs when a run root is set."""
     work.mkdir(parents=True, exist_ok=True)
     inputs = context.make_inputs(2, case)
+    if publish_delay_iters:
+        inputs.options["publish_delay_iters"] = publish_delay_iters
     expected = context.reference(inputs)
     config = CallConfig()
     config.enable_dep_gen = True
@@ -154,6 +156,7 @@ def run_case(case, work, *, platform, device_id, chip_level=0, remap=False):
             )
         try:
             submit.assert_called_once()
+            assert binding.stages["key"].arguments.scalar(8) == publish_delay_iters
             audit_layer_arguments(binding, submit.call_args.args[1])
             assert len(binding.runs) == 1 and binding.completion.finalized
             specs = fields(binding, expected)

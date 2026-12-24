@@ -61,11 +61,14 @@ def decode(record, role, child, devices):
         stage = Stage(role, kernel, row(count, 4), group, 3)
         expected = [(core, tag) for core in stage.sites for tag in (2, 0)]
     elif role == "key":
-        if len(scalars) == 4:
-            stage = Stage(role, 0, row(1, 1))
+        if len(scalars) in (1, 2):
+            sites = (0,) if len(scalars) == 1 else row(1, 1)
+            stage = Stage(role, 0, sites)
             expected = [(stage.sites[0], tag) for tag in (0,) * 5 + (2,) * 5]
         else:
-            stage = Stage(role, scalars[5], row(scalars[0], 6), scalars[4], 3)
+            assert len(scalars) in (9, 10) and scalars[0] == 8 and scalars[6] == scalars[8] == 0
+            sites = tuple(range(8)) if len(scalars) == 9 else row(8, 9)
+            stage = Stage(role, scalars[5], sites, scalars[4], 3)
             expected = [(core, tag) for core in stage.sites for tag in (2, 0)]
     elif role == "qa":
         n = 10 * scalars[2]

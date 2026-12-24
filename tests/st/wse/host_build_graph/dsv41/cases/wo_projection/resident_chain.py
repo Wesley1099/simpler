@@ -25,8 +25,8 @@ from ...common.fixed_global_regions import native_span
 from ...common.host_binding import tensor_endpoint
 from ...common.orchestration.native_arguments import NativeBindings
 from ...common.topology import CORES, physical_core_id, region_owner
+from ...common.workspace import allocate_workspaces
 from ...operators.hc_ffn import program as hc_program
-from ...operators.hc_ffn.kernels.orchestration import layout as HC
 from ...operators.wo_input import program as input_program
 from ...operators.wo_projection import program as wo_program
 from ..common.inputs import Tensor
@@ -133,7 +133,7 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
             (101, wo_program.build_core(platform, build_dir=work / "wo")),
             *hc_program.build(platform, build_dir=work / "hc").children,
         ]
-        assert {i: core.sig_count for i, core in children} == {26: 20, 101: 12, 234: 8}
+        assert {i: core.sig_count for i, core in children} == {26: 13, 101: 12, 234: 8}
         worker.init()
         weights = wo_golden.make_inputs("native_grouped_projection")
         hc_fixture = hc_golden.make_inputs("fixed_batch")
@@ -170,8 +170,10 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
                     device_ids=device_ids,
                     placement=placement(11),
                 )
+                assert "workspace" not in first and "workspace" not in third
+                allocate_workspaces(batch, first, third)
                 bindings = NativeBindings(worker, device_ids, core_ids=cores)
-                bindings.add("pack", input_program.arguments(first, group_id=6))
+                bindings.add("pack", input_program.stage_views(first, group_id=6))
                 bindings.add("wo", wo_program.arguments(second, group_id=7))
                 bindings.add("hc", hc_program.arguments(third, group_id=0))
                 arguments = bindings.seal(batch)
@@ -233,15 +235,15 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
                 assert actual_arenas == arena_history
             arena_history = actual_arenas
             statistics = []
-            for (child, core), tensor in zip(third["placement"], third["rank_frames"], strict=True):
+            for (child, core), view in third["workspace"].items():
                 frame = tensor_endpoint(
-                    tensor,
+                    view.tensor,
                     worker.device_memory(worker_id=child),
                     child=child,
                     core=core,
                     device_id=device_ids[child],
                 )
-                statistics.append(read(worker, frame.slice(HC.STATISTICS, 1024), "u1", (1024,)))
+                statistics.append(read(worker, frame.slice(64, 1024), "u1", (1024,)))
             for replica in statistics[1:]:
                 np.testing.assert_array_equal(replica, statistics[0])
             hc_evidence = dict(precision=hc_precision, statistics_replicas=80)

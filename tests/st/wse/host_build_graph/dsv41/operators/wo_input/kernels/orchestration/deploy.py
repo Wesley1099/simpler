@@ -62,7 +62,7 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
         if existing.base != view.base or existing.tensor.buffer != view.tensor.buffer:
             raise ValueError("conflicting rotation replicas on one Core")
     active = tuple(cores[region_owner(index // 16, index % 16)] for index in range(64))
-    sizes = tuple(L.ARENA + (2048 if coefficients is not None and (0, core) not in local else 0) for core in active)
+    sizes = tuple(L.FRAME_BYTES + (2048 if coefficients is not None and (0, core) not in local else 0) for core in active)
     windows, cleanup = allocate_frames(batch, active, sizes)
     initial = FrameInputs(batch)
     ordered = tuple(
@@ -89,12 +89,13 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
         if heads is not None:
             view = batch.view(address.tensor((8, 512), DataType.BFLOAT16), address=address, **owner)
             initial.write(view, heads[rank])
-        start = L.PACKET if heads is not None else L.HEADS
-        runtime = address + start
-        batch.workspace(batch.view(runtime.tensor((L.ARENA - start,), DataType.UINT8), address=runtime, **owner))
+        # Resident heads are gathered into the input portion of the I/O frame.
+        writable = L.CODES if heads is not None else L.HEADS
+        output = address + writable
+        batch.output(batch.view(output.tensor((L.FRAME_BYTES - writable,), DataType.UINT8), address=output, **owner))
         table = local.get((0, core))
         if table is None and coefficients is not None:
-            target = address + L.ARENA
+            target = address + L.FRAME_BYTES
             table = batch.view(target.tensor((8, 32, 2), DataType.FLOAT32), address=target, **owner)
             initial.write(table, coefficients)
         if table is None:
@@ -107,6 +108,8 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
             outputs[name].append(Endpoint(address + offset, size, 0, core, device))
     initial.retain(cleanup)
     return dict(
+        frame_bytes=L.FRAME_BYTES,
+        workspace_cores=tuple((0, core) for core in active),
         worker=batch.worker,
         batch=batch,
         cleanup=cleanup,

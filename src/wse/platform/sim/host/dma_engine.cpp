@@ -22,6 +22,12 @@
 
 namespace wse {
 namespace {
+uint64_t monotonic_ns() {
+    timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return static_cast<uint64_t>(now.tv_sec) * 1000000000ull + now.tv_nsec;
+}
+
 bool fits(MemoryWindow window, uint64_t address, uint64_t rows, uint64_t row_bytes, uint64_t stride) {
     if (!window.base || !rows || !row_bytes || address < window.base) return false;
     const uint64_t offset = address - window.base;
@@ -43,8 +49,8 @@ DmaEngine::DmaEngine(
             }
         )
     ),
+    domain_width_(domain_width),
     home_gm_(home_gm) {
-    // Domain width validates the host configuration only. DMA routing is Device-local.
     if (!domain_width) throw std::invalid_argument("WSE DMA requires a positive physical domain width");
     if (core >= cores_) throw std::invalid_argument("WSE DMA Core has no application SRAM");
     worker_ = std::thread(&DmaEngine::run, this);
@@ -72,10 +78,16 @@ DmaPort DmaEngine::port() {
             return engine.completed(event);
         },
         [](void *self, DmaEvent event) {
-            static_cast<DmaEngine *>(self)->wait(event);
+            static_cast<DmaEngine *>(self)->wait_source(event);
         },
-        [](void *self, DmaEvent event) {
-            static_cast<DmaEngine *>(self)->release(event);
+        [](void *self, uint32_t pe) {
+            auto &engine = *static_cast<DmaEngine *>(self);
+            std::lock_guard lock(engine.mutex_);
+            if (!engine.accepting_ || pe >= PE_PER_CORE) throw std::logic_error("WSE DMA port is unavailable");
+            // Completion alone does not return a slot. Only wait_source clears the ticket ID.
+            for (uint32_t i = 0; i < DmaSlotsPerPe; ++i)
+                if (engine.slots_[pe * DmaSlotsPerPe + i].id) return true;
+            return false;
         }
     };
 }
@@ -116,7 +128,7 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
     if (t.rows > 1 && t.dst_stride_bytes < t.row_bytes) throw std::invalid_argument("WSE DMA destination rows overlap");
     const auto sram_window = [&](uint64_t address, uint64_t stride, const char *error) -> int32_t {
         const auto matches = [&](const SramAllocation &window) {
-            return window.device_id == windows_[core_].device_id &&
+            return window.device_id / domain_width_ == windows_[core_].device_id / domain_width_ &&
                    fits({window.base, window.bytes}, address, t.rows, t.row_bytes, stride);
         };
         if (matches(windows_[core_])) return static_cast<int32_t>(core_);
@@ -125,12 +137,12 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
         return static_cast<int32_t>(it - windows_.begin());
     };
     const auto dst_window =
-        sram_window(t.dst, t.dst_stride_bytes, "WSE DMA destination must fit in same-Device application SRAM");
+        sram_window(t.dst, t.dst_stride_bytes, "WSE DMA destination must fit in same-domain application SRAM");
     const int32_t src_window =
         fits(home_gm_, t.src, t.rows, t.row_bytes, t.src_stride_bytes) ?
             GLOBAL_MEMORY :
             sram_window(
-                t.src, t.src_stride_bytes, "WSE DMA source must fit in home GM or same-Device application SRAM"
+                t.src, t.src_stride_bytes, "WSE DMA source must fit in home GM or same-domain application SRAM"
             );
     // The issuer owns exactly one endpoint. Home GM can only be pulled.
     const auto local = static_cast<int32_t>(core_);
@@ -175,23 +187,17 @@ bool DmaEngine::completed(DmaEvent event) const {
     return __atomic_load_n(words_ + event.slot, __ATOMIC_ACQUIRE) == event.id;
 }
 
-void DmaEngine::wait(DmaEvent event) {
+void DmaEngine::wait_source(DmaEvent event) {
     std::unique_lock lock(mutex_);
     changed_.wait(lock, [&] {
         return completed(event);
     });
-}
-
-void DmaEngine::release(DmaEvent event) {
-    std::lock_guard lock(mutex_);
-    if (!completed(event)) throw std::logic_error("WSE DMA event released before completion");
+    // Ticket consumption and slot reclamation are one operation under mutex_.
     slots_[event.slot].id = 0;
 }
 
 DmaTraceEntry DmaEngine::record(DmaPhase phase, uint32_t slot) const {
     const auto &d = slots_[slot];
-    timespec now{};
-    clock_gettime(CLOCK_MONOTONIC, &now);
     return {
         phase,
         core_,
@@ -208,7 +214,7 @@ DmaTraceEntry DmaEngine::record(DmaPhase phase, uint32_t slot) const {
                              .base,
         d.transfer.dst - windows_[d.dst_window].base,
         reinterpret_cast<uintptr_t>(words_ + slot),
-        static_cast<uint64_t>(now.tv_sec) * 1000000000ull + now.tv_nsec
+        monotonic_ns()
     };
 }
 
@@ -244,6 +250,9 @@ void DmaEngine::run() {
         if (first && observer_) observer_(record(DmaPhase::Begin, slot));
         std::memcpy(reinterpret_cast<void *>(dst), reinterpret_cast<const void *>(src), bytes);
         // Publish only the payload just written, including a short final copy and excluding stride gaps.
+        // A receiver can observe the counter before the source ticket completes.
+        const bool last = d.row + 1 == t.rows && d.byte_in_row + bytes == t.row_bytes;
+        const auto last_write_ns = observer_ && t.notify_address && last ? monotonic_ns() : 0;
         if (t.notify_address)
             detail::add_counter_bytes(reinterpret_cast<uint32_t *>(t.notify_address), static_cast<uint32_t>(bytes));
         lock.lock();
@@ -254,7 +263,10 @@ void DmaEngine::run() {
         }
         if (d.row == t.rows) {
             DmaTraceEntry entry{};
-            if (observer_) entry = record(DmaPhase::Complete, slot);
+            if (observer_) {
+                entry = record(DmaPhase::Complete, slot);
+                entry.last_write_ns = last_write_ns;
+            }
             __atomic_store_n(words_ + slot, d.id, __ATOMIC_RELEASE);
             changed_.notify_all();
             if (observer_) {

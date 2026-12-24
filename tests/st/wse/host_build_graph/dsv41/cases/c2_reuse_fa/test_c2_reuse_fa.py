@@ -51,7 +51,7 @@ def test_c2_reuse_fa(case, remap, tmp_path, st_platform, st_device_ids, monkeypa
         worker.init()
         with measure_initialization(tmp_path / "preparation", pool=True):
             binding = attention.prepare(worker, inputs, placement=placement)
-        handle = worker.register(attention.build_device(binding, tmp_path / "build"))
+        handle = worker.register(attention.build_device(binding, tmp_path / "build", c2_reuse_mla=True))
         try:
             first = run_reuse(worker, binding, handle, inputs, placement)
             check_precision(first, expected)
@@ -65,7 +65,14 @@ def test_c2_reuse_fa(case, remap, tmp_path, st_platform, st_device_ids, monkeypa
 
 def test_c2_reuse_rebind(tmp_path, st_platform, st_device_ids, monkeypatch):
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
-    check_rebind(golden.make_inputs("fixed_batch"), golden.reference, st_platform, st_device_ids[0], tmp_path)
+    check_rebind(
+        golden.make_inputs("fixed_batch"),
+        golden.reference,
+        st_platform,
+        st_device_ids[0],
+        tmp_path,
+        c2_reuse_mla=True,
+    )
 
 
 @pytest.mark.parametrize("paired_groups", (7, 8), ids=("eight-cross-groups", "nine-cross-groups"))
@@ -91,7 +98,7 @@ def test_c2_group_budget(paired_groups, tmp_path, st_platform, st_device_ids, mo
             assert not worker._fixed_allocations
             return
         binding = attention.prepare(worker, inputs, placement=placement)
-        handle = worker.register(attention.build_device(binding, tmp_path / "build"))
+        handle = worker.register(attention.build_device(binding, tmp_path / "build", c2_reuse_mla=True))
         try:
             result = run_reuse(worker, binding, handle, inputs, placement)
             check_precision(result, golden.reference(inputs)["attention"])

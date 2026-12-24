@@ -16,12 +16,19 @@ namespace l0_bindings = paged_bindings;
 #include "../../../l0_swa/kernels/orchestration/deploy.h"
 
 namespace dsv41::l3_c2_reuse {
-inline void deploy(const ChipTaskArgs &root) {
+inline orchestration::Tasks deploy(
+    orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &incoming = {},
+    [[maybe_unused]] bool use_engram = true
+) {
     namespace b = paged_bindings;
-    orchestration::Composition graph;
-    const auto front = l0_swa::deploy_input_window(graph, root);
+    const auto front = l0_swa::deploy_input_window(graph, root, incoming, use_engram);
     const auto attention = b::attention(root);
     const auto attended = sparse_attn::deploy(graph, *attention, front);
-    l0_swa::deploy_output_ffn(graph, root, attended);
+    return l0_swa::deploy_output_ffn(graph, root, attended);
+}
+
+inline void deploy(const ChipTaskArgs &root) {
+    orchestration::Composition graph;
+    deploy(graph, root);
 }
 }  // namespace dsv41::l3_c2_reuse

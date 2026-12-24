@@ -52,6 +52,7 @@ class Boundary:
         self._accepted_run_handles = set()
         self._config = dict(platform="wsesim", runtime="host_build_graph", device_id=DEVICES[0])
         self.device_memory = Mock(return_value=Mock(spec=FixedDeviceMemory))
+        self.programs = {}
         self.submits = 0
         self.rejection = None
         self._source_context_failed = False

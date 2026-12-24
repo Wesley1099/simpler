@@ -81,7 +81,7 @@ constexpr uint64_t Magic = 0x5753454752500006ull;
 timespec deadline() {
     timespec t{};
     clock_gettime(CLOCK_MONOTONIC, &t);
-    t.tv_sec += 15;
+    t.tv_sec += GROUP_WAIT_SECONDS;
     return t;
 }
 template <class T>
@@ -1011,7 +1011,7 @@ GroupPort GroupRun::port() {
         },
         [](void *p, uint64_t task, uint32_t id, uint32_t r) {
             const auto &endpoint = static_cast<GroupRun *>(p)->binding(task, id).members.at(r);
-            return GroupMember{endpoint.core_id, endpoint.pe_id};
+            return endpoint;
         },
         [](void *p, uint64_t task, uint32_t id, uint32_t c, uint32_t pe) {
             static_cast<GroupRun *>(p)->sync(task, id, c, pe);

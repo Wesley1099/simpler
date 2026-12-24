@@ -130,6 +130,42 @@ refer to the same physical SRAM. For a resident operand that must be local,
 choose a compatible producer layout or use the stage's explicit transfer
 before binding. A placement by itself performs no migration.
 
+## WO Input and HC FFN collectives
+
+WO Input launches 64 Blocks and HC FFN launches 80 Blocks on the executing Device.
+The original synchronized starts and input reads remain in place. Participating Cores
+read resident inputs directly, so a remote source needs no extra Block.
+Input barriers protect the producer data. The collectives themselves use
+point-to-point DMA notifications.
+
+- WO Input reads attention rows and rotation data before packing. PE 0
+  gathers the eight packets with [AllGather](../../../../../src/wse/docs/collectives.md).
+  The three steps receive 4224, 8448 and 16896 bytes. Four PEs unpack
+  the result after a Block barrier.
+- HC FFN reads remote residuals, attention and coefficients. Each PE widens
+  its two rows to FP64 for an 80-Core AllReduce and rounds once to FP32.
+
+WO Input and HC FFN allocate their input activations, weights and output
+frames first. A standalone entry then calls [`allocate_workspaces`](common/workspace.py) for that
+operator. With a caller-owned batch, the operator returns its I/O and
+placement. The layer [binds both workspaces](layers/l0_swa/kernels/orchestration/deploy.py)
+after all stages have reserved their I/O.
+
+Each active Core contributes its largest contiguous free SRAM range aligned
+to 128 bytes. A single user receives the entire range. Co-resident stages
+split the range evenly in 128-byte units, with any extra units going to
+the first stages. Separate slices keep the tables and notification state
+live across replay. Workspace belongs to the batch, so retaining producer
+outputs for another batch does not retain the workspace.
+
+During the first launch, [C++ orchestration](common/orchestration/collective_plan.h)
+validates the local frames against the SRAM windows and the space required
+by each operator's `layout.h`. An undersized workspace fails before submission
+with the required and available byte counts. C++ builds parent PE indices and
+`CollectiveBuffer` records in local SRAM before submitting tasks. A byte
+in the workspace marks the tables ready for replay. Changes to allocation
+or placement require a fresh deployment.
+
 ## SRAM handoffs
 
 See [deployment acceptance](DEPLOYMENT_ACCEPTANCE.md) for the numerical,

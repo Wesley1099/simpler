@@ -20,8 +20,13 @@ if(APPLE)
 else()
     set(_retirement_gc_link_option -Wl,--gc-sections)
 endif()
+# Compile the shared cases and the matching runtime's cases into the same
+# executable. The subdirectory globs must not build either source a second time.
+simpler_ut_exclude_case(host_build_graph/test_scheduler_retirement.cpp)
+simpler_ut_exclude_case(tensormap_and_ringbuffer/test_scheduler_retirement.cpp)
 a2a3_runtime_case(test_scheduler_retirement.cpp NO_OBJS
     SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/@runtime_full@/test_scheduler_retirement.cpp
         ${SIMPLER_SRC}/a2a3/runtime/@runtime_full@/runtime/scheduler/scheduler_cold_path.cpp
         ${SIMPLER_SRC}/common/platform/shared/aicpu/aicpu_device_config.cpp
     LINK a2a3_ut_support
@@ -62,22 +67,37 @@ set(RETIREMENT_SOURCES
     ${SIMPLER_SRC}/a2a3/platform/sim/aicpu/inner_platform_regs.cpp
     ${SIMPLER_SRC}/common/platform/sim/aicpu/device_time.cpp
     ${SIMPLER_SRC}/common/platform/sim/aicpu/cache_ops.cpp)
-set(RETIREMENT_INCLUDES ${SIMPLER_SRC}/a2a3/platform/sim/aicore)
+set(RETIREMENT_INCLUDES
+    ${SIMPLER_SRC}/a2a3/platform/sim/aicore
+    ${SIMPLER_SRC}/common/platform/sim/aicpu)
 
 hbg_case(test_aicore_retirement.cpp ARCHS a2a3 NO_OBJS TIMEOUT 20
     SOURCES  ${SIMPLER_SRC}/a2a3/runtime/host_build_graph/aicore/aicore_executor.cpp
+             ${SIMPLER_SRC}/a2a3/runtime/host_build_graph/runtime/scheduler/scheduler_completion.cpp
              ${RETIREMENT_SOURCES}
-    INCLUDES ${RETIREMENT_INCLUDES})
+    INCLUDES ${RETIREMENT_INCLUDES}
+    DEFINES  SIMPLER_DFX=0
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections
+    LINK_OPTIONS ${_retirement_gc_link_option})
 tmr_case(test_aicore_retirement.cpp ARCHS a2a3 NO_OBJS TIMEOUT 20
     SOURCES  ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer/aicore/aicore_executor.cpp
+             ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer/runtime/scheduler/scheduler_completion.cpp
              ${RETIREMENT_SOURCES}
-    INCLUDES ${RETIREMENT_INCLUDES})
+    INCLUDES ${RETIREMENT_INCLUDES}
+    DEFINES  SIMPLER_DFX=0
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections
+    LINK_OPTIONS ${_retirement_gc_link_option})
 
 # Observe the real executor's polling branch without adding product test hooks.
 # GNU ld wrapping is available on the Linux CPU-test runners.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    foreach(target IN ITEMS test_a2a3_tmr_scheduler_retirement test_a2a3_hbg_scheduler_retirement)
+        target_link_options(${target} PRIVATE -Wl,--wrap=sched_yield)
+    endforeach()
     foreach(target IN ITEMS test_a2a3_tmr_aicore_retirement test_a2a3_hbg_aicore_retirement)
-        target_link_options(${target} PRIVATE -Wl,--wrap=sched_yield -Wl,--wrap=_Z16reg_load_acquirePVKj)
+        target_link_options(
+            ${target} PRIVATE -Wl,--wrap=sched_yield -Wl,--wrap=_Z16reg_load_acquirePVKj -Wl,--wrap=_Z17get_sys_cnt_aicpuv
+        )
     endforeach()
 endif()
 

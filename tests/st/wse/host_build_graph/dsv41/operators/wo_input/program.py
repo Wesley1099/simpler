@@ -23,8 +23,8 @@ from ...common.orchestration.native_arguments import StageViews
 from ...common.rotation import RotationReplica
 from ...common.tensor_transfer import Endpoint
 from ...common.topology import device_id, physical_core_id, placement_override, region_owner
+from ...common.workspace import allocate_workspaces
 from .kernels.orchestration import deploy as binder
-from .kernels.orchestration import layout as L
 
 
 def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
@@ -33,7 +33,7 @@ def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     return CoreCallable.build(
-        signature=[D.INOUT] + [D.IN] * 17 + [D.SCALAR] * 2,
+        signature=[D.INOUT] * 2 + [D.IN] * 9 + [D.SCALAR] * 2,
         binary=compiler.compile_incore(
             str(Path(__file__).parent / "kernels/incore/kernel.cpp"),
             core_type="",
@@ -84,6 +84,8 @@ def prepare(worker, inputs, *, device_ids=None, placement=None, batch=None, grou
             coefficients=coefficients,
         )
         binding["group_id"] = group_id
+        if batch is None:
+            allocate_workspaces(active, binding)
         return binding
 
 
@@ -95,7 +97,9 @@ def _fill_root(args, binding, *, group_id, local_packets=False, explicit_placeme
     ):
         raise ValueError("local WO packet groups require synchronized attention roots and local rotation")
     for address in binding["windows"]:
-        args.add_tensor(address.tensor((L.ARENA,), DataType.UINT8), TensorArgType.INOUT)
+        args.add_tensor(address.tensor((binding["frame_bytes"],), DataType.UINT8), TensorArgType.INOUT)
+    for core in binding["cores"]:
+        args.add_tensor(binding["workspace"][0, core].tensor, TensorArgType.INOUT)
     for source in binding["rotation"]:
         args.add_tensor(source.tensor, TensorArgType.INPUT)
     for source in binding["attention"]:
@@ -129,7 +133,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, attention_count=0)
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     binary = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
     return ChipCallable.build(
-        signature=[D.INOUT] * 64 + [D.IN] * (64 + attention_count) + [D.SCALAR] * 12,
+        signature=[D.INOUT] * 128 + [D.IN] * (64 + attention_count) + [D.SCALAR] * 12,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=binary,

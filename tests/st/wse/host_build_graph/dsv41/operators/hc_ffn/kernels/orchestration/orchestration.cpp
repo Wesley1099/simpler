@@ -44,7 +44,7 @@ extern "C" void dsv41_hc_ffn_frames(const ChipTaskArgs &root) {
     if (resident & ~7u || !width || width > 8 || middle_count > owners)
         throw std::invalid_argument("invalid HC FFN Root flags");
     const unsigned offset_start = role_start + (owners * width + 63) / 64;
-    RootInputs inputs(root, owners, offset_start + (middle_count + 1) / 2, repeats);
+    RootInputs inputs(root, 2 * owners, offset_start + (middle_count + 1) / 2, repeats);
     unsigned middle = 0;
 
     std::vector<Tensor> views(hc_ffn::Tensors);
@@ -52,15 +52,14 @@ extern "C" void dsv41_hc_ffn_frames(const ChipTaskArgs &root) {
     scalars[0] = root.scalar<uint64_t>(0);
     for (unsigned rank = 0; rank < owners; ++rank) {
         const auto &frame = root.tensor(rank).ref();
+        const auto &workspace = root.tensor(owners + rank).ref();
         const unsigned role = packed_scalar(root, role_start, rank, width);
         const unsigned remote = role & 7u, code = role >> 3;
         if (remote & ~resident || code > std::size(CarrierFields))
             throw std::invalid_argument("invalid HC FFN Root source role");
-        unsigned extent = hc_ffn::layout::INPUTS;
-        for (unsigned field = 0; field < Bytes.size(); ++field)
-            if (remote & (1u << field)) extent += Bytes[field];
-        views[rank] = frame_bytes(frame, 0, extent);
-        auto *operands = &views[owners + 3 * rank];
+        views[rank] = frame_bytes(frame, 0, hc_ffn::layout::IO_BYTES);
+        views[owners + rank] = workspace;
+        auto *operands = &views[2 * owners + 3 * rank];
         unsigned merged = 0;
         if (code) {
             const auto &carrier = inputs.next();
@@ -77,14 +76,19 @@ extern "C" void dsv41_hc_ffn_frames(const ChipTaskArgs &root) {
             }
             if (merged & ~resident) throw std::invalid_argument("HC FFN carrier includes a host-initialized input");
         }
-        unsigned cursor = extent;
+        unsigned cursor = hc_ffn::layout::IO_BYTES;
         for (unsigned field = 0; field < Bytes.size(); ++field) {
             if (merged & (1u << field)) continue;
             const bool borrowed = resident & (1u << field);
             operands[field] = activation(borrowed ? inputs.next() : frame, field, borrowed ? 0 : cursor);
             if (!borrowed) cursor += Bytes[field];
         }
-        scalars[1 + rank] = dsv41::physical_core_id(root, header, rank, 0) | (remote << 8);
+        const auto core = dsv41::physical_core_id(root, header, rank, 0);
+        const auto ws_offset = orchestration::workspace_offset(
+            rt_wse_local_sram(core), views[rank], workspace, hc_ffn::layout::IO_BYTES, hc_ffn::layout::REQUIRED,
+            hc_ffn::layout::ALIGNMENT
+        );
+        scalars[1 + rank] = uint64_t(core) | (uint64_t(remote) << 8) | (uint64_t(ws_offset) << 32);
     }
     if (middle != middle_count) throw std::invalid_argument("extra HC FFN middle source offsets");
     inputs.finish();

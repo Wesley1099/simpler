@@ -137,6 +137,132 @@ Application copies cannot write the runtime reservation. Layouts that need
 object-level overlap checks must also track the offset and length of each
 object placed within a window.
 
+### Allocate local SRAM
+
+Use `memory.alloc_local` for application data and scratch space. Each
+request takes the first available interval with 128-byte alignment and
+padding. The returned address exposes the requested byte length. A raw
+address from the window alone reserves no space.
+
+```python
+memory = worker.device_memory()
+(state,) = memory.alloc_local([72], shape=(3072,), dtype=DataType.UINT8)
+(scratch,) = memory.alloc_local([72], shape=(1024,), dtype=DataType.UINT8)
+# Use the allocations in your program and wait for their last consumer.
+memory.free_local([scratch, state])
+```
+
+A request across several Cores succeeds or fails as a unit. Workspace
+consumes space only when requested. Use `bind_input` for an existing
+input Tensor whose range must remain protected for the Worker lifetime.
+A submitted window view protects its byte span, including stride gaps.
+Other runs may use disjoint space on the same Core. For example, a bound
+input at bytes `[1024, 1152)` leaves room for two outstanding 512-byte
+allocations at `[0, 512)` and `[512, 1024)`.
+
+The runtime uses the same allocator for storage owned by a direct L2 run.
+Each submission has separate storage. Completion releases it automatically.
+A wait timeout leaves the reservation in place until a later wait or Worker
+shutdown drains the run. A clean `RunPreparationRefused` releases the
+temporary storage immediately. If execution may still be in progress after
+a native failure, close the Worker. It blocks further allocations, copies,
+releases and submissions, including calls with only scalar addresses.
+
+### Schedule compute and transfers on one Device
+
+The [five-task example](../../../tests/st/wse/host_build_graph/write_notify/test_write_notify.py)
+submits two inputs, one output and a receiver ID. The WSE deployment
+specifies the private pool sizes and Core selectors for its
+[orchestration](../../../tests/st/wse/host_build_graph/write_notify/kernels/orchestration.cpp).
+The receiver can change on each call. The following excerpt assumes
+that `args` contains the three external Tensors and that
+`config.output_prefix` names a directory dedicated to this run.
+
+```python
+handle = worker.register(program)
+args.add_scalar(72)
+run = worker.submit(handle, args, config)
+run.wait(timeout=60)
+```
+
+At direct L2 submission, WSE allocates a private pool on each selected
+Core and inserts its INOUT byte Tensor into the native argument snapshot.
+The caller's arguments stay unchanged. Pool sizes are positive multiples
+of four bytes and include room for notification counters. The allocator
+preserves the usual 128-byte alignment and padding. For a 3080-byte pool,
+the report lists `pool_bytes` as 3080 and `pool_reserved` as 3200. Only
+the requested 3080 bytes are available to the graph. Scratch buffers use ordinary
+`alloc_local` and `free_local` calls and can outlive a single run.
+
+Call `rt_wse_bind_sram` once before submitting tasks. Count all application
+tensors, including any INOUT workspace. Exclude scalars and private pools.
+The WSE deployment records the number of pools in the registered program.
+The Host rejects a missing bind or an inconsistent split before dispatch,
+even when diagnostics are disabled. A byte tensor with the same shape and
+direction as a pool remains an application tensor.
+
+The following fragment copies one contiguous input into a logical Tensor
+on Core 72. Submit its consumer with `add_input(x)`.
+
+```cpp
+rt_wse_bind_sram(3);
+const uint32_t shape[]{2048};
+auto x = rt_wse_tensor(72, TensorCreateInfo(shape, 1, DataType::UINT8));
+if (rt_is_fatal()) return;
+CoreTaskArgs transfer;
+transfer.add_input(args.tensor(0).ref());
+transfer.add_output(x);
+auto sent = rt_submit_wse_comm_task(transfer);
+```
+
+Use `Tensor::view` on an existing logical root for partial writes. A
+single-Block compute producer can also call `add_output(TensorCreateInfo)`
+and obtain its logical output with `get_ref`. The Host checks the required
+byte ranges and packs each Core separately. A same-address alias publishes a
+dependency, a local copy needs no counter and a remote push contributes
+`rows * row_bytes` on the destination. Byte pitches exclude padding from
+the count. The source PE can execute independent work after submission.
+The graph keeps the source live through destination visibility.
+
+For managed graphs, the Host checks the declared access direction of both
+SRAM and GM arguments. A task can read an `OUT` argument only after earlier
+tasks have written all the bytes it reads. Independent GM views created
+with `rt_global_tensor` still require a valid mapping and access grant.
+
+An unrolled repeat into the same destination slice may set
+`WseCommSpec::previous_round` to the previous transfer's `task_id()`.
+This continues the counter and waits for prior readers. All other remote
+transfers receive separate counters. Use an ordinary tracked view for each
+managed endpoint. Hand-written DMA must own separate counters, release its
+tickets before managed DMA uses the same PE, and finish producing its data
+before the compute kernel returns. A kernel's first DMA submission or
+collective preflight drains that PE's managed tickets. The collective
+requires an idle PE and can use both slots. The owner consumes each
+ticket once through `wait_source`. Compute without DMA can proceed
+while managed requests are outstanding.
+
+The [mixed AllToAllV example](../../../tests/st/wse/host_build_graph/write_notify/progress/kernels/mixed.cpp)
+declares its scratch space as a graph tensor. The planner places the
+64-byte payload and two private counter words inside the same pool as
+the scheduler's independent notification word. A deployment that already
+reserved all remaining SRAM cannot also allocate a separate pool there.
+
+At swimlane level 2 or higher, each remote transfer has a single visibility
+event on the destination Core's Receiver track. Each source DMA engine
+links its final payload write to that event, which then links to the PEs
+that consume the data. In the five-task example, four requests share one
+1024-byte threshold and another request satisfies a 2048-byte threshold.
+Only PEs 2 and 3 run the consumer. Source ticket release is a separate event.
+
+Use `calendar.json` to check bound views and waits. Join the events in
+`wse_events.jsonl` to the DMA swimlane by issuing Core and request ID within
+one dispatch. The simulator records the final counter values in ascending
+address order in `wse_sram.json` after DMA drains. On successful completion,
+WSE matches the native pool locations to the allocations held by this run.
+It writes the pool identities and the reservations present at submission
+in `hbg_layout` before releasing the pools. Application scratch buffers
+appear in `fixed_ranges` alongside other local allocations.
+
 ### Initialize local SRAM before submission
 
 A local L3 `wsesim` Worker running `host_build_graph` can prepare static inputs
@@ -261,9 +387,10 @@ directions. The runtime resolves both addresses against the admitted windows.
 | Consumer | Peer SRAM | Local SRAM | Pull |
 | Consumer | Home GM | Local SRAM | Prefetch |
 
-DMA accepts only SRAM on the issuing Device, even when a shared GM domain
-makes another Device's SRAM visible to direct PTO operations. Kernel sync SRAM,
-runtime reserves and other Devices' SRAM are excluded. Mapped foreign GM remains
+Push and pull can access active peer Cores on any Device in the issuing
+Device's GM domain. One SRAM endpoint must belong to the issuing Core.
+The optional counter must reside in the destination Core's application SRAM.
+Kernel sync SRAM, runtime reserves and SRAM in other domains are excluded. Mapped foreign GM remains
 accessible to direct `TLOAD` only. Trace records identify the issuer and both
 endpoints, with offsets relative to their respective windows. Export Push
 recordings with the matching simulator tools. A reader that assumes every
@@ -271,8 +398,11 @@ destination is local can reject the capture or mislabel the write. Keep the
 raw recording to re-export it with a reader that uses the recorded destination.
 
 Bind the actual source and destination Tensors and preserve their lifetimes.
-The issuer owns the completion event and must keep the source stable until
-completion. Releasing the event frees only the submission slot. A push can
+The issuer keeps the source stable until `dma_wait_source(args, ticket)`
+returns. This call consumes the ticket and frees its descriptor under the
+engine lock. WSESim conservatively waits for the entire transfer, including
+any counter update. A pull or prefetch destination is readable on return.
+A push can
 signal the consumer directly through a counter in the destination Core's
 application SRAM. The receiver can consume the data before the issuer waits
 for its event.
@@ -284,14 +414,15 @@ adjacent local rows.
 wse::DmaTransfer copy{dst, src, 3, 64, 256, 64};
 auto event = wse::dma_submit(args, copy);
 // The issuing PE can compute on other data here.
-wse::dma_wait(args, event);
-wse::dma_release(args, event);
+wse::dma_wait_source(args, event);
 ```
 
 Use one row for a contiguous transfer. All strides are in bytes between row
 starts. Destination rows must be disjoint. The runtime checks both windows
 before accepting a request. Each event identifies one transfer, and later
-requests can finish first. Retain the event until every user is done with it.
+requests can finish first. Call
+`dma_wait_source` exactly once per ticket, even after a successful `dma_test`.
+Testing or waiting on a consumed ticket raises an error.
 Trying to submit with both of the issuing PE's slots occupied reports an error.
 
 ### Write with notify and receiver subscriptions
@@ -323,23 +454,31 @@ receiver initializes their shared counter to zero before either submission.
 // Each producer uses its own dst, src and destination counter mapping.
 wse::DmaTransfer transfer{dst, src, 1, bytes, 0, 0, remote_counter_addr};
 auto event = wse::dma_submit(args, transfer);
-wse::dma_wait(args, event);
-wse::dma_release(args, event);
+wse::dma_wait_source(args, event);
 ```
 
 ```cpp
 // Destination Core
 auto ready = wse::dma_subscribe(args, local_counter_addr, 2ULL * bytes);
 // Independent work may run here.
-wse::dma_wait(args, ready);
+wse::dma_wait_notify(args, ready);
 // Both payloads are now visible.
 ```
 
+`dma_subscribe(args, address, expect_cnt)` takes an absolute cumulative byte
+count. Subscribing again to the same threshold leaves the counter unchanged.
+The [collective library](collectives.md#resource-lifetime) maintains its own
+expected counts across rounds. For two rounds of 192 bytes it passes 192
+and then 384, even if some writes arrived before subscription.
+
 The nonblocking subscription holds a local counter address and an absolute
 threshold. `dma_test(args, ready)` uses an acquire load and returns true at
-`counter >= threshold`. `dma_wait` checks the same condition before sleeping,
-so late subscribers also observe completion. Linux uses a process-private
-futex with periodic cancellation checks. Other hosts yield between checks.
+`counter >= threshold`. `dma_wait_notify` checks the same condition before sleeping,
+so late subscribers also observe completion. Linux uses a process-shared
+futex so a remote Device process can wake the receiver. Waiters recheck
+cancellation periodically. Other hosts yield between checks. For a task bound
+to a Group, an unsatisfied blocking wait fails after 15 seconds. The deadline
+starts at the wait and leaves nonblocking subscriptions and tests unaffected.
 Several PEs can wait on the same word. A subscription consumes no event slot
 and needs no release. It neither resets the counter nor reserves the buffer.
 Keep the counter and payloads alive through consumption. Prevent wraparound
@@ -355,7 +494,7 @@ describe the observed run; chip bandwidth and latency require a timing model.
 To capture a home-GM prefetch, run the [KV page scene](../../../tests/st/wse/host_build_graph/shared_gm/test_shared_gm.py)
 with `--dma-prefetch` under the [access capture launcher](#trace-application-and-runtime-memory-in-wsesim) in `--mode all`.
 Device 1, Core 2, PE 2 submits a 4 KiB DMA from GM 1 and issues a direct `TLOAD`
-of the same page. After `dma_wait`, it loads the staged page from local SRAM.
+of the same page. After `dma_wait_source`, it loads the staged page from local SRAM.
 The scene checks both outputs against the original KV values. In the report,
 the DMA and direct `TLOAD` each account for one 4 KiB GM read.
 
@@ -461,7 +600,7 @@ python -m pytest tests/st/wse/host_build_graph/memory_access/test_memory_access.
 | Output | How to use it |
 | ------ | ------------- |
 | `memory_access_records.jsonl` and `memory_accesses.json` | Raw records and decoded Tile, scalar and DMA accesses give the physical issuer, target window, byte ranges and traffic. The decoded data can be consumed independently. |
-| `merged_swimlane.json` | Open in Perfetto. Inspect PE instructions on the issuing kernel lane and DMA requests on the Core’s DMA lane. Swimlane and access records use the same capture ID and monotonic clock. |
+| `merged_swimlane.json` | Open in Perfetto. Inspect PE instructions on the issuing kernel lane and DMA requests on the Core's DMA lane. Swimlane and access records use the same capture ID and monotonic clock. |
 | `wse_memory_report.html` | Open locally. Filter replay by access path, adjust playback speed, and inspect the full window or zoom in on touched offsets. Earlier writes stay visible in the placement view. Compare captured remote traffic with declared expectations. |
 
 For a large run, pass `--decode summary` to the launcher, or run
@@ -617,10 +756,11 @@ Masked and atomic indexed operations retain their instruction names, such as
 `MGATHER_MASK` and `MSCATTER_ADD`. Other executed window accesses appear under **C++**.
 Offline tools can also read `TSTORE_FP` from older WSE captures.
 
-The default `--tile-detail semantic` records one interval per PTO memory call.
-The capture header snapshots the arguments of the issuing PE. The raw
-`pto_begin` and `pto_end` records bracket the operation in the same execution
-as the chip swimlane. Pure Tile arithmetic contributes no SRAM or GM accesses.
+The default `--tile-detail semantic` snapshots arguments at entry and emits
+one `pto` record at completion. Its `monotonic_ns` and `end_ns` use the chip
+swimlane clock. Each call carries a `layout`, active `indexed` offsets or
+observed `groups`. An empty `groups` list keeps calls with no visible data.
+Pure Tile arithmetic contributes no SRAM or GM accesses.
 
 | Instruction | Recorded during execution | Reconstructed offline |
 | ----------- | ------------------------- | --------------------- |
@@ -630,9 +770,17 @@ as the chip swimlane. Pure Tile arithmetic contributes no SRAM or GM accesses.
 For example, a row-major FP4 `TLOAD` with 32 rows, 128 columns and 68 B row
 stride reads 32 × 64 B. The four padding bytes after each row stay untouched.
 The raw record needs one descriptor even when the CPU implementation reads
-each packed byte twice. The client filters fixed-width application operands
-inside the transfer. Other instruction forms still pass through window checks
-to avoid double counting and preserve Runtime and sync observations.
+each packed byte twice.
+
+During capture, the client skips address calculations inside LINX vector
+and matrix helpers when their operands and fragment parents lie outside all
+WSE windows. The same fast path applies to transfers once the collector has
+validated their layout or active offsets. A per-PE guard remains in the
+instrumented code. A descriptor in Runtime Reserve, a transfer touching sync
+SRAM or an unrecognized operand keeps CPU observation active. Peer moves
+also keep address checks because the issuing PE cannot bound the peer's
+destination. Scalar accesses before and after a helper remain visible.
+
 The decoded data has a separate group per window and direction, joined by `pto_call`.
 
 | Field | Meaning |
@@ -647,6 +795,10 @@ entire call.
 Ordinary C++ memory accesses, Runtime accesses and sync words retain their
 existing collection paths. Use `--tile-detail operands` to observe all Tile
 operations and retain individual CPU operands with PC and timestamp.
+Nested CPU operands and sync words stream before the completed call.
+The first such record carries `pto_start_ns` so the decoder can associate
+the observations with the correct interval on this PE. Offline decoding
+also accepts paired `pto_begin` and `pto_end` records.
 `tile_only` omits ordinary PE accesses, Runtime traffic and measured totals.
 Timestamps describe the instrumented CPU run. Logical bytes describe requests
 at the PTO interface and do not predict physical bus traffic.

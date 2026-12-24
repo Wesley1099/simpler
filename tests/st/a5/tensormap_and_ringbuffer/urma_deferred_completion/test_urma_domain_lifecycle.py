@@ -77,7 +77,7 @@ def exercise_retained_domains(platform, device_ids, bc_members, scene):
                 assert domain[worker_id].domain_rank == rank
                 orch.copy_to_domain(domain, rank, receive_windows[name][rank], buffer="receive_window")
 
-        worker.run(stage)
+        worker.run(worker.register(stage, kind="orch"))
 
     def check_windows(orch, _args, _cfg):
         for name, domain in domains.items():
@@ -91,6 +91,9 @@ def exercise_retained_domains(platform, device_ids, bc_members, scene):
         values = tuple(sequence * 10 + worker_id for worker_id in members[name])
 
         def launch(orch, _args, cfg):
+            if scene._st_runtime == "host_build_graph":
+                # PUT mode adds a task before GET, so the two modes need separate calendars.
+                cfg.outer_calendar_hash = mode
             assert orch.get_domain(name) is domain
             for rank, value in enumerate(values):
                 orch.copy_to_domain(domain, rank, _payload(value), buffer="input_window")
@@ -109,13 +112,13 @@ def exercise_retained_domains(platform, device_ids, bc_members, scene):
                     args.add_scalar(value)
                 orch.submit_next_level(chip, args, cfg, worker=worker_id)
 
-        worker.run(launch)
+        worker.run(worker.register(launch, kind="orch"))
         for worker_id, expected in zip(members[name], values if mode else values[::-1]):
             assert outputs[worker_id].shm.buf[:_NBYTES] == _payload(expected)
             assert results[worker_id].shm.buf[:_NBYTES] == _payload(expected + 1)
         if mode:
             receive_windows[name] = tuple(_payload(value) for value in reversed(values))
-        worker.run(check_windows)
+        worker.run(worker.register(check_windows, kind="orch"))
 
     try:
         worker.init()

@@ -22,17 +22,18 @@ from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common import compressor_binding, host_binding
 from ...common import fixed_global_regions as storage
+from ...common.compiler import flash_norm_compiler
 from ...common.compressor_binding import Program
 from .kernels.orchestration import deploy
 
 __all__ = ["build", "children", "prepare", "Program"]
 
 
-def children(platform="wsesim", *, build_dir, pto_isa_root=None):
+def children(platform="wsesim", *, build_dir, pto_isa_root=None, flash_norm=False):
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     source = Path(__file__).parent / "kernels/incore/kernel.cpp"
-    compiler = KernelCompiler(platform)
+    compiler = flash_norm_compiler(platform, flash_norm=flash_norm)
     core = CoreCallable.build(
         signature=[D.INOUT, D.IN] + [D.SCALAR] * 8,
         binary=compiler.compile_incore(

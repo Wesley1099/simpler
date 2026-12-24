@@ -66,6 +66,8 @@ def test_whole_case(case, placement, tmp_path, st_platform, st_device_ids, monke
                 )
             try:
                 submit.assert_called_once()
+                for key in plan.keys:
+                    assert key.arguments.scalar(8) == inputs.get("publish_delay_iters", 0)
                 if placement != "default":
                     _check_placement(plan, scan, scope, placement, capture)
                 return {name: _read_binding(worker, name, field) for name, field in outputs.items()}

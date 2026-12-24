@@ -1,0 +1,102 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""One native group containing every device's backbone tasks."""
+
+from simpler.task_interface import ArgDirection as D
+from simpler.task_interface import ChipCallable, TaskArgs
+
+from ...common import fixed_global_regions as storage
+from ...layers.l2_c2_full.kernels.orchestration import cache_producers
+from ...operators.sparse_attn import program as attention
+from .bindings import Table, children, compile_root
+
+
+def _compile(model, batch):
+    layers, steps = model.layers, model.steps
+    data = []
+    for layer, step in zip(layers, steps, strict=True):
+        abi = layer.bindings
+        abi.require_live(batch, abi.arguments())
+        front = layer.stages["front"]["bindings"]
+        sparse = layer.stages["swa"]["bindings"].records if step.family == "swa" else None
+        data.append((abi.records, front.records, sparse))
+    first = layers[0].bindings
+    root_args = TaskArgs()
+    base = first.arguments()[0]
+    for i in range(120):
+        root_args.add_tensor(base.tensor(i), base.tag(i))
+    for step, owner in zip(steps, layers, strict=True):
+        if step.layer not in model.caches:
+            continue
+        args = owner.bindings.arguments()[0]
+        root_args.add_tensor(args.tensor(120), args.tag(120))
+    Table().write(model.root, steps, model.devices, data)
+    kernels = children(model)
+    binary = compile_root(model.root)
+    program = ChipCallable.build(
+        signature=first.signature()[:120] + [D.INOUT] * len(model.caches),
+        func_name="aicpu_orchestration_entry",
+        config_name="aicpu_orchestration_config",
+        binary=binary,
+        children=kernels,
+    )
+    return program, root_args
+
+
+def execute(model, batch):
+    worker = model.worker
+    program, root_args = _compile(model, batch)
+    first = model.layers[0]
+    for cache in model.caches.values():
+        cache_producers.publish_static(cache)
+    for scan in model.scans.values():
+        scan.validate()
+    for layer in model.layers:
+        fa = layer.stages.get("attention")
+        if fa is not None:
+            if "source" in fa:
+                attention.publish_pool(fa)
+            fa.validate()
+    handle = worker.register(program)
+    first.calls.keep(handle)
+
+    def before_submit():
+        for scan in model.scans.values():
+            if scan.fixed_writes:
+                storage.begin_writes(worker, scan.fixed_writes)
+
+    run = None
+    try:
+        for cache in model.caches.values():
+            cache_producers.begin_updates(cache)
+        run = batch.launch(handle, root_args, first.config, before_submit=before_submit)
+        for cache in model.caches.values():
+            cache_producers.submitted(cache, run)
+        first.complete(run, retry_timeout=True)
+        for cache in model.caches.values():
+            cache_producers.finish_updates(cache, run)
+    except BaseException as error:
+        # Only the native batch can confirm reclamation after a failed submit,
+        # including a failure before launch returns its RunHandle.
+        try:
+            batch.close()
+        except BaseException:
+            storage.quarantine(worker)
+            confirmed = False
+        else:
+            confirmed = True
+        for cache in model.caches.values():
+            if cache.phase in ("updating", "submitted"):
+                cache_producers.finish_updates(cache, run, error=error, confirmed=confirmed)
+        raise
+    finally:
+        if not storage.reclamation_pending(worker):
+            first.calls.retire(handle)
+    return run

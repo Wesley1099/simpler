@@ -22,15 +22,17 @@
 #endif
 
 namespace dsv41::l0_swa {
-
 inline orchestration::Tasks deploy_input_window(
-    orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &incoming = {}
+    orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &incoming = {},
+    [[maybe_unused]] bool use_engram = true
 ) {
     namespace b = l0_bindings;
     auto ready = incoming;
 #if DSV41_ENGRAM
-    const auto stage = b::engram(root);
-    ready = engram::deploy(graph, *stage, incoming);
+    if (use_engram) {
+        const auto stage = b::engram(root);
+        ready = engram::deploy(graph, *stage, incoming);
+    }
 #endif
     const auto front = b::front(root);
     return mla_prolog::deploy_bound(graph, *front, ready);

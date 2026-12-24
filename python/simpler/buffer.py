@@ -47,6 +47,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     DataType,
     Tensor,
     TensorTransfer,
+    _RegisteredImports,
     _StorageReceipt,
     read_args_from_blob,
 )
@@ -410,9 +411,8 @@ class Buffer:
     owner_worker_path_id: int = 0
     shm: SharedMemory | SharedMemoryAttachment | None = None
     base: int = 0
-    # Owner-side only, never serialized into the descriptor: which next-level worker a DEVICE_MALLOC
-    # backing lives on (0 for a host backing or an L2 own-device malloc). The device-pointer provenance
-    # guard and free/copy key on (owner_worker_id, base).
+    # Public logical ID on the owning parent. Only its private registry snapshot
+    # records the dense slot used for dispatch, copy and release.
     owner_worker_id: int = 0
     closed: bool = False
     # Owner-side only: whether the backing's name has actually been removed. Distinct from `closed`,
@@ -420,6 +420,7 @@ class Buffer:
     # attempts the unlink again.
     unlinked: bool = False
     _remote_ref: tuple[int, int] | None = field(default=None, compare=False, repr=False)
+    _owner_slot: int = field(default=0, compare=False, repr=False)
     # Set only on a Buffer whose descriptor fields are final for the rest of its life — the private
     # snapshot `Worker._record_device_alloc` registers. `init=False` keeps `replace()` from carrying
     # it onto a copy, so a handle a caller still holds derives a fresh descriptor on every call and
@@ -1076,7 +1077,7 @@ def select_adapter(
     The owner-nonce check is Worker-grained, not chip-grained (see ``ImportContext``): it cannot by
     itself tell apart two chips forked from the same multi-device Worker. The exact-chip half is
     the dispatch guard's (``Worker._child_prov_check_dispatch_locked``, which compares the private
-    registered snapshot's ``owner_worker_id``); this is the backstop for a path that arrives
+    registered snapshot's ``_owner_slot``); this is the backstop for a path that arrives
     without one.
     """
     if desc.address_space == AddressSpace.DEVICE:
@@ -1344,7 +1345,7 @@ class ImportContext:
     siblings (``owner_worker_id`` is owner-side free/copy provenance, never serialized). A backing
     minted for chip 0 therefore also passes here on sibling chip 1. The exact-chip half is
     ``Worker._child_prov_check_dispatch_locked``, which compares the private registered snapshot's
-    ``owner_worker_id`` against the submitted target and holds that authorization through native
+    ``_owner_slot`` against the submitted target and holds that authorization through native
     submit. The chip-side nonce check is a backstop, not a replacement for the exact-worker gate.
 
     DEVICE-backing refusals are tagged ``RegionAccessReasonCode.UNSUPPORTED_ENDPOINT_RELATION``
@@ -1381,7 +1382,7 @@ class ImportRegistry:
     """
 
     def __init__(self, context: ImportContext) -> None:
-        self._by_identity: dict[CanonicalIdentity, ImportedBuffer] = {}
+        self._by_identity = _RegisteredImports()
         self._lock = threading.Lock()
         self._context = context
         self.host_mappings: HostMappingRegistry | None = None
@@ -1495,27 +1496,27 @@ class ImportRegistry:
             self._by_identity[key] = imported
         return imported
 
+    def _resolve_argument_locked(self, tensor, transfer) -> tuple[int, int, int]:
+        if transfer == TensorTransfer.MAP:
+            if self.host_mappings is None:
+                raise ValueError("MAP requires a prepared device endpoint")
+            base, space = self.host_mappings.resolve(tensor)
+            return base, space, int(TensorTransfer.NONE)
+        if self.host_mappings is not None and tensor.buffer.backend_kind == BackendKind.SHARED_FD_SLICE:
+            host_base = self.host_mappings.resolve_host_fd(tensor)
+            if host_base is not None:
+                return host_base, int(AddressSpace.HOST), int(transfer)
+        imported = self._materialize_locked(tensor.buffer)
+        return imported.base, int(imported.address_space), int(transfer)
+
     def materialize_args(self, args) -> list[tuple[int, int, int]]:
         """Resolve each invocation argument without changing canonical backing identity."""
-        resolved = []
         with self._lock:
-            for i in range(args.tensor_count()):
-                tensor = args.tensor(i)
-                transfer = args.transfer(i)
-                if transfer == TensorTransfer.MAP:
-                    if self.host_mappings is None:
-                        raise ValueError("MAP requires a prepared device endpoint")
-                    base, space = self.host_mappings.resolve(tensor)
-                    resolved.append((base, space, int(TensorTransfer.NONE)))
-                else:
-                    if self.host_mappings is not None and tensor.buffer.backend_kind == BackendKind.SHARED_FD_SLICE:
-                        host_base = self.host_mappings.resolve_host_fd(tensor)
-                        if host_base is not None:
-                            resolved.append((host_base, int(AddressSpace.HOST), int(transfer)))
-                            continue
-                    imported = self._materialize_locked(tensor.buffer)
-                    resolved.append((imported.base, int(imported.address_space), int(transfer)))
-        return resolved
+            return [self._resolve_argument_locked(args.tensor(i), args.transfer(i)) for i in range(args.tensor_count())]
+
+    def _materialize_chip_args(self, args):
+        with self._lock:
+            return self._by_identity.materialize(args, self.host_mappings is not None, self._resolve_argument_locked)
 
     def mapped_args_from_blob(self, blob_ptr: int, capacity: int) -> MappedArgs:
         """Materialize a task-args blob into a Python compute callable's args: every tensor becomes a

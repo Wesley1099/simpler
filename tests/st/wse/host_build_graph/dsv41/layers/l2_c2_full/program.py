@@ -10,6 +10,8 @@
 """Build the L2 C2 decode layer and submit it once on the executing Device."""
 
 import logging
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from simpler.wse import SramBinding
@@ -40,7 +42,7 @@ from .kernels.orchestration.backbone import prepare_front, prepare_tail
 from .kernels.orchestration.deploy import MIB
 from .kernels.orchestration.publication import resident_outputs
 
-__all__ = ["build", "deploy", "resident_outputs"]
+__all__ = ["build", "prepare", "deploy", "resident_outputs"]
 
 _LOG = logging.getLogger(__name__)
 
@@ -51,15 +53,21 @@ def build(
     """Build each Core implementation once. The placement-specific root is generated at binding."""
     root = Path(build_dir)
     programs = build_backbone(
-        platform, build_dir=root, pto_isa_root=pto_isa_root, publish_layer_output=publish_layer_output
+        platform,
+        build_dir=root,
+        pto_isa_root=pto_isa_root,
+        publish_layer_output=publish_layer_output,
+        compensated_wo_a=True,
+        recipes_bf16=True,
+        flash_norm=True,
     )
     options = dict(platform=platform, pto_isa_root=pto_isa_root)
     programs["children"] = checked_children(
         [
-            *mla_program.children(build_dir=root / "front", **options),
-            *compressor.children(build_dir=root / "compressor", **options),
-            *index_key.children(build_dir=root / "key", k_postprocess=k_postprocess, **options),
-            *qw_children(build_dir=root / "index_project", **options),
+            *mla_program.children(build_dir=root / "front", flash_norm=True, **options),
+            *compressor.children(build_dir=root / "compressor", flash_norm=True, **options),
+            *index_key.children(build_dir=root / "key", k_postprocess=k_postprocess, fused_k=True, **options),
+            *qw_children(build_dir=root / "index_project", fused_q=True, **options),
             *retrieval.children(build_dir=root / "scan", pto_isa_root=pto_isa_root),
             *attention.children(build_dir=root / "attention", **options),
             *compile_children(programs["_layer"], include_front=False),
@@ -86,7 +94,7 @@ def _compile(binding):
 
 def _prepare(binding, inputs, sources, placement):
     batch = binding.batch
-    front = prepare_front(binding, inputs, scan_plan=placement)
+    front = prepare_front(binding, dict(inputs, compensated_wq_b=True), scan_plan=placement)
     _validate_attention_residual(binding, inputs, front.outputs, edge.cache_frames)
     cache = cache_producers.prepare(
         batch,
@@ -95,7 +103,7 @@ def _prepare(binding, inputs, sources, placement):
         front=front,
         projection=index_projection(inputs),
         sources=sources,
-        cache_offsets=edge.CACHE_OFFSETS,
+        cache_offsets={k: binding.offset(k, v) for k, v in edge.CACHE_OFFSETS.items()},
         pool_offset=edge.pool_offset(inputs),
         groups=(3, 0),
     )
@@ -105,6 +113,7 @@ def _prepare(binding, inputs, sources, placement):
         front,
         scan_plan=placement,
         device_ids=binding.device_ids,
+        fused_q=True,
         group_ids=(3, 4),
     )
     binding.stages.update(
@@ -134,6 +143,8 @@ def _abort_updates(binding, cache, run, error):
         confirmed = True
     try:
         cache_producers.finish_updates(cache, run, error=error, confirmed=confirmed)
+        if confirmed and cache.phase == "aborted":
+            cache.sources.release()
     except BaseException:
         binding.calls.quarantined = True
         fixed_global_regions.quarantine(binding.worker)
@@ -171,7 +182,29 @@ def _execute(binding, prepared, handle, *, config=None):
     return run
 
 
-def _prepare_and_run(binding, inputs, placement):
+@dataclass
+class Replay:
+    """One registered layer with fixed inputs, valid inside prepare()."""
+
+    binding: object
+    prepared: edge.PreparedLayer
+    handle: object
+
+    def launch(self, *, config=None):
+        return _execute(self.binding, self.prepared, self.handle, config=config)
+
+    def close(self):
+        """Retire the registration and retain successful outputs for a successor."""
+        if self.prepared.completed:
+            return
+        if self.prepared.submitted is None:
+            self.binding.calls.rollback(self.binding)
+            return
+        self.binding.calls.retire(self.handle)
+        self.prepared.finish(self.binding)
+
+
+def _register(binding, inputs, placement):
     worker = binding.worker
     memories = (worker.device_memory(),)
     sources = edge.reserve_sources(binding, inputs, memories)
@@ -179,19 +212,20 @@ def _prepare_and_run(binding, inputs, placement):
         binding.batch = batch
         batch.callback(sources.release)
         prepared = _prepare(binding, inputs, sources, placement)
-        binding.layer_program = _compile(binding)
-        handle = worker.register(binding.layer_program)
-        binding.calls.batch_registration(batch, handle)
-        prepared.handle = handle
-        binding.bindings.require_live(batch, prepared.tasks)
+        registration = ExitStack()
+        batch.callback(registration.close)
+    binding.layer_program = _compile(binding)
+    handle = worker.register(binding.layer_program)
+    binding.calls.batch_registration(registration, handle)
+    prepared.handle = handle
+    binding.bindings.require_live(batch, prepared.tasks)
     cache_producers.publish_static(prepared.producer.cache)
     prepared.producer.published()
-    _execute(binding, prepared, handle)
-    binding.calls.retire(handle)
-    prepared.finish(binding)
+    return Replay(binding, prepared, handle)
 
 
-def deploy(
+@contextmanager
+def prepare(
     worker,
     inputs,
     *,
@@ -203,6 +237,11 @@ def deploy(
     stage_placements=None,
     pto_isa_root=None,
 ):
+    """Yield a session for repeated launch() calls on the same operands.
+
+    Leaving the context closes the registration. A successful session retains
+    its final outputs in session.binding for the next layer.
+    """
     inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
     options = inputs["options"]
     if len(inputs["index"]["history"][-2]):
@@ -224,5 +263,13 @@ def deploy(
     )
     binding.layer_contract = dict(index_cache_basis=indexer_qw.index_cache_basis(options))
     with deployment(binding):
-        _prepare_and_run(binding, inputs, placement)
-        return binding
+        replay = _register(binding, inputs, placement)
+        yield replay
+        replay.close()
+
+
+def deploy(worker, inputs, **options):
+    """Run once and return the resident outputs."""
+    with prepare(worker, inputs, **options) as replay:
+        replay.launch()
+        return replay.binding

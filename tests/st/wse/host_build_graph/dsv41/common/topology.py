@@ -16,6 +16,11 @@ CORES = RETICLES * ROWS * COLUMNS
 REGION_CORES = 36
 DEVICE_CORES = RETICLES * REGION_CORES
 LOGICAL_OWNERS_PER_REGION = 30
+CORES_PER_DEVICE = LOGICAL_OWNERS_PER_REGION
+# Single-device deployment places each logical Reticle in one 36-Core synchronization region.
+DEFAULT_CORE_IDS = tuple(
+    REGION_CORES * (owner // LOGICAL_OWNERS_PER_REGION) + owner % LOGICAL_OWNERS_PER_REGION for owner in range(CORES)
+)
 
 
 def placement_override(core_ids):

@@ -11,7 +11,7 @@
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
 #include "intrinsic.h"
-#include <wse/group.h>
+#include <wse/collective.h>
 #include "../orchestration/layout.h"
 #include "../../../../common/exchange/rows.h"
 #include "mx32_tile.h"
@@ -49,6 +49,14 @@ static void pack_wo_head(unsigned pe, HeadAt head_at, float *rotation_base, uint
         }
     }
 }
+static void unpack_wo_heads(unsigned pe, uint8_t *packet, uint8_t *codes_base, uint8_t *scales_base) {
+    for (unsigned t = 2 * pe; t < 2 * pe + 2; ++t)
+        for (unsigned h = 0; h < 8; ++h) {
+            exchange::copy_bytes(codes_base + 4096 * t + 512 * h, packet + layout::PAYLOAD * h + 512 * t, 512);
+            exchange::copy_bytes(scales_base + 128 * t + 16 * h, packet + layout::PAYLOAD * h + 4096 + 16 * t, 16);
+        }
+}
+
 }  // namespace
 
 extern "C" void kernel_entry(int64_t *args) {
@@ -56,40 +64,38 @@ extern "C" void kernel_entry(int64_t *args) {
         const auto &t = *reinterpret_cast<const Tensor *>(args[index]);
         return reinterpret_cast<uint8_t *>(t.buffer.addr) + t.start_offset * get_element_size(t.dtype);
     };
-    auto *arena = bytes(0);
+    auto *io = bytes(0);
+    auto *arena = bytes(1);
     const unsigned pe = get_pe_id();
-    auto group = wse::init_group(args, args[18]);
+    auto group = wse::init_group(args, args[11]);
     auto block = wse::init_block_group(args);
     pipe_sync();
     group.sync();
     auto head = [&](unsigned token, uint64_t) {
-        return bytes(2 + token);
+        return bytes(3 + token);
     };
-    const unsigned transfers = args[19];
-    if (transfers & 2) exchange::gather_rows(pe, 1, 8, exchange::UniformColumns{1024}, head, arena + layout::HEADS);
-    auto *rotation = bytes(1);
+    const unsigned transfers = args[12];
+    if (transfers & 2) exchange::gather_rows(pe, 1, 8, exchange::UniformColumns{1024}, head, io + layout::HEADS);
+    auto *rotation = bytes(2);
     if (transfers & 1) {
-        // Gathered codes become live only after rotation has drained on every PE.
-        exchange::gather_input(pe, *reinterpret_cast<const Tensor *>(args[1]), arena + layout::CODES, 2048);
-        rotation = arena + layout::CODES;
+        exchange::gather_input(pe, *reinterpret_cast<const Tensor *>(args[2]), arena + layout::ROTATION, 2048);
+        rotation = arena + layout::ROTATION;
     }
     pipe_sync();
     block.sync();
     auto local_head = [&](unsigned token) {
-        return reinterpret_cast<Bf16 *>((transfers & 2) ? arena + layout::HEADS + token * 1024 : bytes(2 + token));
+        return reinterpret_cast<Bf16 *>((transfers & 2) ? io + layout::HEADS + token * 1024 : bytes(3 + token));
     };
     pack_wo_head(pe, local_head, reinterpret_cast<float *>(rotation), arena + layout::PACKET);
-    // All input reads are complete and all eight packets in each head group are ready.
     pipe_sync();
-    group.sync();
-    auto codes = [&](unsigned source, uint64_t) {
-        return bytes(10 + source);
-    };
-    auto scales = [&](unsigned source, uint64_t) {
-        return bytes(10 + source) + 4096;
-    };
-    exchange::gather_rows(pe, 8, 8, exchange::UniformColumns{512}, codes, arena + layout::CODES);
-    exchange::gather_rows(pe, 8, 8, exchange::UniformColumns{16}, scales, arena + layout::SCALES);
+    block.sync();
+    if (pe == 0) {
+        const auto *ranks = reinterpret_cast<const std::array<uint32_t, layout::RANKS> *>(arena + layout::TABLE);
+        const auto *buffers = reinterpret_cast<const std::array<wse::CollectiveBuffer, layout::RANKS> *>(ranks + 1);
+        // Parent group indices in the table are relative to the registered group.
+        wse::allgather(args, wse::GroupRanks<layout::RANKS>{group, *ranks}, *buffers, layout::PAYLOAD);
+    }
+    block.sync();
+    unpack_wo_heads(pe, arena + layout::GATHERED, io + layout::CODES, io + layout::SCALES);
     pipe_sync();
-    group.sync();
 }

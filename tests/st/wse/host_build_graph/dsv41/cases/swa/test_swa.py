@@ -43,9 +43,13 @@ def test_swa(case, tmp_path, st_platform, st_device_ids, monkeypatch):
             finally:
                 batch.close()
 
-        def compare(actual, expected, *, atol, rtol, max_nrms):
-            np.testing.assert_allclose(actual.reshape(expected.shape), expected, atol=atol, rtol=rtol)
-            for a, e in zip(actual.reshape(expected.shape), expected, strict=True):
-                assert np.linalg.norm(a - e) <= max_nrms * np.linalg.norm(e)
+        def compare(actual, expected, *, atol=0, rtol=0, max_nrms=None):
+            actual, expected = np.asarray(actual), np.asarray(expected)
+            actual = actual.reshape(expected.shape)
+            assert np.isfinite(actual).all()
+            np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol)
+            if max_nrms is not None:
+                for a, e in zip(actual, expected, strict=True):
+                    assert np.linalg.norm(a.astype("f8") - e) <= max_nrms * np.linalg.norm(e.astype("f8"))
 
         application.example(case, run, compare)

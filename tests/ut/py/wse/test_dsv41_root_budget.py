@@ -187,6 +187,10 @@ def test_wo_input_root(worker, cores, core_callable, compile_chip, monkeypatch, 
     memory = worker.device_memory()
     active = tuple(cores[30 * (index // 16) + (index % 16)] for index in range(64))
     windows = tuple(memory.get_base_addr(coreid=core) for core in active)
+    workspace = {
+        (0, core): SimpleNamespace(tensor=(window + 500_000).tensor((65536,), DataType.UINT8))
+        for core, window in zip(active, windows, strict=True)
+    }
     rotation = tuple(
         SimpleNamespace(tensor=(window + 1_000_000).tensor((8, 32, 2), DataType.FLOAT32)) for window in windows
     )
@@ -198,7 +202,9 @@ def test_wo_input_root(worker, cores, core_callable, compile_chip, monkeypatch, 
     binding = dict(
         batch=batch,
         group_id=3,
+        frame_bytes=16384,
         windows=windows,
+        workspace=workspace,
         rotation=rotation,
         attention=attention,
         cores=active,
@@ -208,10 +214,10 @@ def test_wo_input_root(worker, cores, core_callable, compile_chip, monkeypatch, 
     monkeypatch.setattr(wo_input, "build_core", Mock(return_value=core_callable))
     chip = wo_input.build(build_dir=tmp_path, attention_count=attention_count)
     root = wo_input.launch_device(worker, chip, binding)
-    _check_root(root, chip, writers=64, readers=64 + attention_count, scalars=12)
+    _check_root(root, chip, writers=128, readers=64 + attention_count, scalars=12)
     assert tuple(root.scalar(i) for i in range(4)) == (3, attention_count, int(attention_count == 16), 0)
     _check_placement(root, 4, active)
-    assert tuple(root.tensor(128 + i) for i in range(attention_count)) == tuple(s.tensor for s in attention)
+    assert tuple(root.tensor(192 + i) for i in range(attention_count)) == tuple(s.tensor for s in attention)
 
 
 @pytest.mark.parametrize("resident", [False, True], ids=["host", "resident"])
@@ -364,7 +370,7 @@ def _standalone_inputs(operator, memory, cores, resident):
     ("operator", "placement_key", "budget"),
     [
         (hc_qa, "cores", (201, 80, 1, 13)),
-        (hc_ffn, "placement", (234, 80, 1, 22)),
+        (hc_ffn, "placement", (234, 160, 1, 22)),
         (window_cache, "cores", (20, 112, 32, 21)),
         (wo_projection, "placement", (101, 80, 64, 23)),
     ],
@@ -455,7 +461,7 @@ def test_direct_frame_root_maximum_inputs(
         binding["batch"].close()
 
 
-@pytest.mark.parametrize("mode", ("paired", "three-merged", "two-split", "three-split"))
+@pytest.mark.parametrize("mode", ("shared-paired", "paired", "three-merged", "two-split", "three-split"))
 def test_hc_ffn_resident_carriers(worker, mode, core_callable, compile_chip, monkeypatch, tmp_path):
     cores = tuple(physical_core_id(interleaved_owner(rank)) for rank in range(80))
     memory = worker.device_memory()
@@ -467,28 +473,30 @@ def test_hc_ffn_resident_carriers(worker, mode, core_callable, compile_chip, mon
             for i in range(80)
         )
 
-    inputs["residual"] = shards(0, 16 << 20, 4096)
-    inputs["coeff"] = shards(0 if mode in ("paired", "three-merged") else 1, 22 << 20, 768)
-    if mode == "three-split":
-        inputs["attention"] = shards(2, 20 << 20, 1024)
-    elif mode == "three-merged":
-        inputs["attention"] = shards(0, 20 << 20, 1024)
+    if mode == "shared-paired":
+        base = memory.get_base_addr(coreid=30)
+        inputs["residual"] = (Endpoint(base + (16 << 20), 4096, 0, 30, 0),) * 80
+        inputs["coeff"] = (Endpoint(base + (22 << 20), 768, 0, 30, 0),) * 80
+    else:
+        inputs["residual"] = shards(0, 16 << 20, 4096)
+        inputs["coeff"] = shards(0 if mode in ("paired", "three-merged") else 1, 22 << 20, 768)
+        if mode == "three-split":
+            inputs["attention"] = shards(2, 20 << 20, 1024)
+        elif mode == "three-merged":
+            inputs["attention"] = shards(0, 20 << 20, 1024)
     binding: dict = hc_ffn.prepare(worker, inputs)
     try:
         chip = _build_direct_frame_chip(worker, binding, hc_ffn, 234, core_callable, monkeypatch, tmp_path)
         (root,) = binding["root_args"]
-        if mode == "three-split":
+        if mode == "shared-paired":
+            assert "bindings" not in binding
+            assert chip.func_name == hc_ffn._ENTRY
+            _check_root(root, chip, writers=160, readers=1, scalars=22)
+            assert tuple(root.tensor(160).shapes) == (6 * (1 << 20) + 768,)
+        else:
             assert "bindings" in binding
             assert chip.func_name == "aicpu_orchestration_entry"
             _check_root(root, chip, writers=80, readers=0, scalars=0)
-        else:
-            assert "bindings" not in binding
-            assert chip.func_name == hc_ffn._ENTRY
-            if mode == "two-split":
-                _check_root(root, chip, writers=80, readers=160, scalars=16)
-            else:
-                _check_root(root, chip, writers=80, readers=80, scalars=62 if mode == "three-merged" else 22)
-                assert tuple(root.tensor(80).shapes) == (6 * (1 << 20) + 768,)
     finally:
         binding["batch"].close()
 

@@ -62,7 +62,7 @@ Fabric use the domain-rank API in [Unified creation and reuse](#unified-creation
 ```python
 with orch.allocate_domain(
     name="default",                       # local label (peers need not agree)
-    workers=[0, 1],                        # subset of the Worker's device_ids indices
+    workers=[0, 1],                        # L2 logical IDs in domain rank order
     window_size=4096,                      # per-rank symmetric window, bytes
     buffers=[                              # named slices carved from the window
         CommBufferSpec(name="scratch", dtype="float32", count=1024, nbytes=4096),
@@ -135,11 +135,13 @@ def stage(orch, args, cfg):
     domain = orch.get_domain("tp")
     orch.copy_to_domain(domain, 0, bytes(4096), buffer="payload")
 
-worker.run(allocate)
+allocate_entry = worker.register(allocate, kind="orch")
+stage_entry = worker.register(stage, kind="orch")
+worker.run(allocate_entry)
 domain = worker.live_domains["tp"]
 try:
     with domain.request():
-        worker.run(stage)
+        worker.run(stage_entry)
 finally:
     domain.release()
 ```
@@ -396,10 +398,12 @@ with orch.allocate_domain(
 ```
 
 Each member is `(l3_worker_id, local_l2_worker_id)`. The order defines dense
-domain ranks. In a Direct MPI deployment the L3 worker ID is the child's
-position in `deployment["children"]`. Each L3 can supply `global_device_ranks`
-for its chips. The topology assigns unused global ranks where those values
-are omitted. Local L3 Workers take these values from their own configuration.
+domain ranks. With `Worker(spec)`, each component is a logical ID under its
+own parent. The topology assigns global device ranks in logical ID order.
+For example, `members=[(25, 1), (7, 1)]` places chip 1 of node 25 first,
+even if MPI launches node 7 earlier. The same member order is visible in
+the L3 views and on reuse. See [Worker topology](worker-topology.md#choose-the-rank-order-of-a-communication-domain).
+With the level-based deployment dictionary, the L3 ID is its child index.
 All participating nodes must use the same communication profile.
 
 Global CommDomain capability follows the backend that the node actually
@@ -687,10 +691,10 @@ alive even if no address was published. Such a retained owner cannot serve
 new requests. Fatal teardown avoids cleanup calls on stale device resources.
 
 While the Worker holds SDMA streams, fatal teardown allows one force reset.
-A2/A3 first waits for the greater of 10 seconds and the configured operation
-timeout plus 5 seconds to reduce the risk of a remote stream release timeout.
-The wait is a mitigation, not a retirement fence. A confirmed reset invalidates
-device handles. The abandoned PTO-ISA manager remains allocated until process exit.
+A2/A3 starts the bounded device drain without a fixed delay. Recovery
+requires a successful post-reset probe. If recovery fails, the Worker
+quarantines the old resources. A confirmed reset invalidates device handles.
+The abandoned PTO-ISA manager remains allocated until process exit.
 See [#1425](https://github.com/hw-native-sys/simpler/issues/1425) for recovery
 validation and deployment status.
 
@@ -912,8 +916,8 @@ allocates a separate 128-byte owner record for each physical queue row. The
 domain retains these records together with its workspace. A Core that
 observes the deferred condition owns the row while advancing its SQ and CQ tails
 and ringing its CQ doorbell. The next Run can submit to the same domain once the
-previous chip execution and its queues have drained. Any Host copy-back still
-holds the domain backing until its original Run finalizes.
+previous chip execution and its queues have drained. Domain and operand
+borrows cover all outstanding transfers.
 
 The AICore consumes CQEs on the normal path. After every core acknowledges
 retirement, the last AICPU participant checks the Run's bound URMA queues
@@ -1339,7 +1343,10 @@ L3 Worker starts its chip children in new interpreters. Use `create_buffer` for
 inputs on this path and for host tensors created after `Worker.init()`:
 
 ```python
-worker = Worker(level=3, ...); worker.register(chip); worker.init()   # starts the chip workers
+worker = Worker(level=3, platform="a5", device_ids=[0])
+chip_handle = worker.register(chip)
+entry = worker.register(orch, kind="orch")
+worker.init()
 
 buf_h = worker.create_buffer(tokens * hidden_size * 4)   # POSIX shm
 buf_o = worker.create_buffer(batch * vocab * 4)
@@ -1349,7 +1356,7 @@ try:
     for step in batches:
         fill(hidden)
         # name each buffer as a ref in the task args; the child maps it once
-        worker.run(orch, ...)                   # no per-run copy — child reads/writes the same pages
+        worker.run(entry, args)                 # the child reads and writes the same pages
         use(out)
     del hidden, out                             # drop views before close
 finally:

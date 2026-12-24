@@ -49,3 +49,13 @@ the same views with a real retrieval scan.
 The replay case compares each original array after the first execution and
 a second invocation without initialization. It then binds the midpoint
 inputs at the same Worker offsets and compares them with a fresh Worker.
+
+## Recipes replay
+
+[The fixed-batch replay](recipes.py) calls the A5 implementation of
+`OpKernel.indexer_prolog_qw` at cann-recipes-infer revision `2239704f`.
+The C2 replay pairs the two halves of the final 64 channels for RoPE.
+It checks `index_q` and `index_scale` exactly and compares `index_weights`
+with the Recipes tolerance. The standalone C1 case pairs adjacent channels.
+
+C2 Full uses fused Q with FP32 rotation inputs and ABI mode 3. The fused K history uses `rope-mxfp4-fused-k-v1`. Rebuild history from the original keys when switching from the standalone quantization basis.

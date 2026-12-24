@@ -12,7 +12,6 @@
 from simpler.task_interface import DataType as DT
 
 from .....common.deployment import FrameInputs, allocate_frames
-from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
 from .....common.topology import device_id, interleaved_owner, physical_core_id
 from . import layout as L
@@ -48,7 +47,7 @@ def _sources(batch, inputs, devices, pending):
     return resident
 
 
-def _initialize(initial, address, slot, device, rank, inputs, resident, mask):
+def _initialize(initial, address, slot, device, rank, inputs, resident):
     batch = initial.batch
     child, core = slot
 
@@ -64,11 +63,9 @@ def _initialize(initial, address, slot, device, rank, inputs, resident, mask):
         (L.GAMMA, inputs["gamma"][col].tobytes()),
     ):
         initial.write(region(start, len(payload)), payload)
-    batch.output(region(L.Z, L.TABLE - L.Z))
-    remote = sum(size for index, (_, size, _, _) in enumerate(FIELDS) if mask & (1 << index))
-    if remote:
-        batch.workspace(region(L.INPUTS, remote))
-    arena = region(0, L.INPUTS + remote)
+
+    batch.output(region(L.Z, L.FRAME_BYTES - L.Z))
+    arena = region(0, L.FRAME_BYTES)
     if arena.device != device:
         raise ValueError("HC destination Device mapping differs from Worker")
     cursor = arena.nbytes
@@ -82,7 +79,7 @@ def _initialize(initial, address, slot, device, rank, inputs, resident, mask):
             value = (address + cursor).tensor(shape, dtype)
             cursor += size
         operands.append(value)
-    return (arena.tensor, *operands), region(0, cursor).tensor, region(L.STATISTICS, 1024), region(L.TABLE, 3200)
+    return (arena.tensor, *operands), region(0, cursor).tensor
 
 
 def prepare(batch, inputs, *, device_ids, owners, placement, pending):
@@ -97,7 +94,7 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
     resident = _sources(batch, inputs, devices, pending)
     masks, sizes = [], []
     for rank, slot in enumerate(slots):
-        mask, size = 0, L.INPUTS
+        mask, size = 0, L.FRAME_BYTES
         for index, (name, count, _, _) in enumerate(FIELDS):
             if name in resident:
                 source = resident[name][rank]
@@ -107,18 +104,18 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
                 if window.identity != source.window.identity or window.base != source.window.base:
                     raise ValueError("HC peer activation is inaccessible")
                 mask |= 1 << index
-            size += count
+            else:
+                size += count
         masks.append(mask)
         sizes.append(size)
     addresses, cleanup = allocate_frames(batch, tuple(core for _, core in slots), sizes)
     initial = FrameInputs(batch)
     plans = [
-        _initialize(initial, address, slot, device, rank, inputs, resident, masks[rank])
+        _initialize(initial, address, slot, device, rank, inputs, resident)
         for rank, (address, slot) in enumerate(zip(addresses, slots, strict=True))
     ]
-    blocks, frames, stats, tables = zip(*plans, strict=True)
-    prepare_sram_peers(batch, name="HC statistics", sources=stats, targets=tables)
-    initial.retain(cleanup, tables)
+    blocks, frames = zip(*plans, strict=True)
+    initial.retain(cleanup)
     outputs = {
         name: tuple(
             Endpoint(address + offset, size, child, core, device)
@@ -127,6 +124,7 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
         for name, offset, size in OUTPUTS
     }
     return dict(
+        frame_bytes=L.FRAME_BYTES,
         worker=batch.worker,
         batch=batch,
         cleanup=cleanup,
@@ -136,6 +134,7 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
         sources=tuple(view.tensor for views in resident.values() for view in views),
         device_ids=devices,
         masks=tuple(masks),
+        workspace_cores=slots,
         blocks=blocks,
         rank_frames=frames,
         outputs=outputs,

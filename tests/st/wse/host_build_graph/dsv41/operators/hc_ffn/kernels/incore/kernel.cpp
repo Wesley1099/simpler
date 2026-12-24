@@ -12,9 +12,9 @@
 #include "tensor.h"
 #include "../../../../common/exchange/rows.h"
 #include "intrinsic.h"
-#include <wse/group.h>
+#include <wse/collective.h>
 #include "../orchestration/layout.h"
-#include "../../../../common/allreduce/inplace.h"
+
 using namespace pto;
 namespace mhc_ref {
 
@@ -60,13 +60,14 @@ static float tile_row_sum(TileRow<float, C> &v, float *scratch) {
     return *reinterpret_cast<volatile float *>(scratch);
 }
 
-static void scale_input_stream(BF *source, float weight, TileRow<float, kTileWidth> &result) {
+static void add_scaled_stream(BF *source, float weight, TileRow<float, kTileWidth> &result) {
     GlobalRow<BF, kTileWidth> memory(source);
     TileRow<BF, kTileWidth> raw;
-    TileRow<float, kTileWidth> value;
+    TileRow<float, kTileWidth> value, coefficient;
     TLOAD(raw, memory);
     TCVT(value, raw);
-    TMULS(result, value, weight);
+    TEXPANDS(coefficient, weight);
+    TFMA(result, value, coefficient, result);
 }
 
 struct LocalSums {
@@ -329,19 +330,13 @@ static void post_and_mix_ffn(
             TLOAD(attention_raw, attention_source);
             TCVT(post_att, attention_raw);
             for (unsigned out_stream = 0; out_stream < kStreamCount; ++out_stream) {
-                TileRow<float, kTileWidth> a0, a1, a2, a3;
-                TileRow<float, kTileWidth> sum01, sum012, sum4, weighted, output;
-
-                scale_input_stream(residual + block, mix_coefficients[8 + out_stream], a0);
-                scale_input_stream(residual + column_count + block, mix_coefficients[12 + out_stream], a1);
-                scale_input_stream(residual + 2 * column_count + block, mix_coefficients[16 + out_stream], a2);
-                scale_input_stream(residual + 3 * column_count + block, mix_coefficients[20 + out_stream], a3);
-                TADD(sum01, a0, a1);
-                TADD(sum012, sum01, a2);
-                TADD(sum4, sum012, a3);
-
-                TMULS(weighted, post_att, mix_coefficients[4 + out_stream]);
-                TADD(output, weighted, sum4);
+                // Round once per residual stream, in the production HC Post order.
+                TileRow<float, kTileWidth> output;
+                TMULS(output, post_att, mix_coefficients[4 + out_stream]);
+                add_scaled_stream(residual + block, mix_coefficients[8 + out_stream], output);
+                add_scaled_stream(residual + column_count + block, mix_coefficients[12 + out_stream], output);
+                add_scaled_stream(residual + 2 * column_count + block, mix_coefficients[16 + out_stream], output);
+                add_scaled_stream(residual + 3 * column_count + block, mix_coefficients[20 + out_stream], output);
                 TCVT(post[out_stream], output);
                 GlobalRow<BF, kTileWidth> z_dest(z + out_stream * column_count + block);
                 TSTORE(z_dest, post[out_stream]);
@@ -365,18 +360,9 @@ static void post_and_mix_ffn(
     }
 }
 
-static void reduce_ffn_stats(
-    unsigned core_rank, unsigned pe_index, float *statistics, const peer::Group &lane_group, allreduce::Phase phase
-) {
-    using namespace mhc_ref;
-    if (core_rank >= kOwnerCount) return;
-    allreduce::Fp32View<2, kStatSlots, kStatSlots> view2{statistics + 2 * kStatSlots * pe_index};
-    allreduce::sum_inplace<2, kStatSlots, kStatSlots, kOwnerCount, double>(lane_group, view2, phase);
-}
-
 static void normalize_ffn_owner(
     unsigned core_rank, unsigned pe_index, float *scale_base, float *bias_base, BF *gamma_base, float *work_base,
-    float *statistics_base, float *ffn_coeff_base, BF *norm_base
+    float *statistics_base, float *ffn_coeff_base, BF *pre_norm, BF *norm_base
 ) {
     using namespace mhc_ref;
     const unsigned column_count = 64;
@@ -386,8 +372,8 @@ static void normalize_ffn_owner(
         float *stats_row = statistics_base + kStatSlots * token;
         const float inv_rms = 1.f / tile_sqrt(stats_row[kStatSumSqY] / kHiddenSize + kRmsEpsilon, scratch);
         for (unsigned block = 0; block < column_count; block += kTileWidth) {
-            BF *shard = norm_base + token * column_count + block;
-            normalize_tile(shard, gamma_base + block, inv_rms, shard);
+            const auto offset = token * column_count + block;
+            normalize_tile(pre_norm + offset, gamma_base + block, inv_rms, norm_base + offset);
         }
 
         finalize_coefficients(
@@ -405,50 +391,71 @@ uint8_t *operand_pointer(int64_t value) {
 }  // namespace
 extern "C" void kernel_entry(int64_t *args) {
     using namespace mhc_ref;
-    auto *arena = operand_pointer(args[0]);
-    const unsigned rank = args[4], device = args[5], id = args[6], mask = args[7], pe = get_pe_id();
+    auto *io = operand_pointer(args[0]);
+    auto *arena = operand_pointer(args[1]);
+    const unsigned rank = args[5], id = args[6], mask = args[7], pe = get_pe_id();
     operator_linx::invoke(args, [&] {
-        auto barrier = wse::init_group(args, id);
-        auto lane = peer::mixed_group(
-            arena + layout::STATISTICS, 1024, rank, 80, reinterpret_cast<const peer::Endpoint *>(arena + layout::TABLE),
-            device, &barrier
-        );
+        auto group = wse::init_group(args, id);
+        pipe_sync();
         // Every producer Device reaches this Group after its incoming tasks.
-        barrier.sync();
-        auto *landing = arena + layout::INPUTS;
-        auto activation = [&](unsigned field, unsigned bytes) {
-            auto *source = operand_pointer(args[1 + field]);
-            if (!(mask & (1u << field))) return source;
-            auto *local = landing;
-            landing += bytes;
-            exchange::gather_input(pe, *reinterpret_cast<const Tensor *>(args[1 + field]), local, bytes);
+        group.sync();
+        auto activation = [&](unsigned field) {
+            if (!(mask & (1u << field))) return operand_pointer(args[2 + field]);
+            auto *local = arena + layout::ACTIVATION_OFFSETS[field];
+            exchange::gather_input(
+                pe, *reinterpret_cast<const Tensor *>(args[2 + field]), local, layout::ACTIVATION_BYTES[field]
+            );
             return local;
         };
-        auto *residual = reinterpret_cast<BF *>(activation(0, 4096));
-        auto *attention = reinterpret_cast<BF *>(activation(1, 1024));
-        auto *coeff = reinterpret_cast<float *>(activation(2, 768));
+        auto *residual = reinterpret_cast<BF *>(activation(0));
+        auto *attention = reinterpret_cast<BF *>(activation(1));
+        auto *coeff = reinterpret_cast<float *>(activation(2));
         pipe_sync();
-        barrier.sync();
+        group.sync();
         auto *work = reinterpret_cast<float *>(arena + layout::WORK);
         auto *statistics = reinterpret_cast<float *>(arena + layout::STATISTICS);
         post_and_mix_ffn(
-            rank, pe, residual, attention, coeff, reinterpret_cast<float *>(arena + layout::FN),
-            reinterpret_cast<BF *>(arena + layout::Z), work, statistics, reinterpret_cast<BF *>(arena + layout::NORM)
+            rank, pe, residual, attention, coeff, reinterpret_cast<float *>(io + layout::FN),
+            reinterpret_cast<BF *>(io + layout::Z), work, statistics, reinterpret_cast<BF *>(arena + layout::PRE_NORM)
         );
         pipe_sync();
-        barrier.sync();
-        reduce_ffn_stats(rank, pe, statistics, lane, allreduce::Phase::Reduce);
+        constexpr auto stride = layout::TABLE_STRIDE;
+        const auto *ranks =
+            reinterpret_cast<const std::array<uint32_t, layout::RANKS> *>(arena + layout::TABLE + pe * stride);
+        const auto *buffers = reinterpret_cast<const std::array<wse::CollectiveBuffer, layout::RANKS> *>(ranks + 1);
+        // Keep FP64 accumulation across ranks and round once before normalization.
+        static_assert(2 * kStatSlots * sizeof(double) == layout::PAYLOAD);
+        auto *partial = reinterpret_cast<double *>(arena + layout::PARTIAL);
+        auto *total = reinterpret_cast<double *>(arena + layout::TOTAL);
+        for (unsigned row = 2 * pe; row < 2 * pe + 2; ++row) {
+            GlobalRow<float, kStatSlots> src(statistics + row * kStatSlots);
+            GlobalRow<double, kStatSlots> dst(partial + row * kStatSlots);
+            TileRow<float, kStatSlots> value;
+            TileRow<double, kStatSlots> wide;
+            TLOAD(value, src);
+            TCVT(wide, value);
+            TSTORE(dst, wide);
+        }
+        wse::allreduce<double>(
+            args, wse::GroupRanks<layout::RANKS>{group, *ranks}, *buffers, layout::PAYLOAD, wse::ReduceOp::SUM
+        );
+        for (unsigned row = 2 * pe; row < 2 * pe + 2; ++row) {
+            GlobalRow<double, kStatSlots> src(total + row * kStatSlots);
+            GlobalRow<float, kStatSlots> dst(statistics + row * kStatSlots);
+            TileRow<double, kStatSlots> wide;
+            TileRow<float, kStatSlots> value;
+            TLOAD(wide, src);
+            TCVT(value, wide);
+            TSTORE(dst, value);
+        }
         pipe_sync();
-        barrier.sync();
-        reduce_ffn_stats(rank, pe, statistics, lane, allreduce::Phase::Gather);
-        pipe_sync();
-        barrier.sync();
         normalize_ffn_owner(
-            rank, pe, reinterpret_cast<float *>(arena + layout::SCALE), reinterpret_cast<float *>(arena + layout::BIAS),
-            reinterpret_cast<BF *>(arena + layout::GAMMA), work, statistics,
-            reinterpret_cast<float *>(arena + layout::FFN_COEFF), reinterpret_cast<BF *>(arena + layout::NORM)
+            rank, pe, reinterpret_cast<float *>(io + layout::SCALE), reinterpret_cast<float *>(io + layout::BIAS),
+            reinterpret_cast<BF *>(io + layout::GAMMA), work, statistics,
+            reinterpret_cast<float *>(io + layout::FFN_COEFF), reinterpret_cast<BF *>(arena + layout::PRE_NORM),
+            reinterpret_cast<BF *>(io + layout::NORM)
         );
         pipe_sync();
-        barrier.sync();
+        wse::init_block_group(args).sync();
     });
 }

@@ -21,20 +21,16 @@ def _read(worker, address, nbytes):
         worker.release_buffer(buffer)
 
 
-def compare(actual, expected, *, exact=False, atol=0, rtol=0, max_nrms=None):
+def compare(actual, expected, *, atol, rtol, max_nrms):
     actual = np.asarray(actual)
     expected = np.asarray(expected)
     assert actual.shape == expected.shape and actual.dtype == expected.dtype
-    if exact or (atol == 0 and rtol == 0):
-        np.testing.assert_array_equal(actual, expected)
-        return
     # The pinned source final_outputs judges each declared owner separately.
     for value, ref in zip(actual, expected, strict=True):
         delta = value.astype("f8") - ref
         assert np.isfinite(delta).all()
         assert np.all(np.abs(delta) <= atol + rtol * np.abs(ref)), float(np.max(np.abs(delta)))
-        if max_nrms is not None:
-            assert np.linalg.norm(delta) <= max_nrms * np.linalg.norm(ref.astype("f8"))
+        assert np.linalg.norm(delta) <= max_nrms * np.linalg.norm(ref.astype("f8"))
 
 
 def _outputs(deployment, batch):
@@ -43,10 +39,8 @@ def _outputs(deployment, batch):
         values = []
         for e in views:
             payload = _read(deployment.worker, e.address, e.nbytes)
-            if name == "q_gather":
-                value = np.frombuffer(payload, "u1").reshape(8, 2176)
-            elif name == "latent_out":
-                value = (np.frombuffer(payload, "<u2").astype("<u4") << 16).view("<f4").reshape(8, 512)
+            if name == "latent_out":
+                value = (np.frombuffer(payload, "<u2").astype("<u4") << 16).view("<f4").reshape(1, 512)
             else:
                 value = np.frombuffer(payload, "<f4").reshape(1, 512)
             values.append(value)

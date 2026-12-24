@@ -296,7 +296,7 @@ def check_precision(actual, expected):
         assert np.linalg.norm(observed.astype("f8") - reference) <= 0.008 * np.linalg.norm(reference.astype("f8"))
 
 
-def check_rebind(inputs, reference, platform, device, work):
+def check_rebind(inputs, reference, platform, device, work, *, c2_reuse_mla=False):
     """Compare a replay and same-address rebind with a fresh Worker."""
     changed = dict(inputs, q=np.bitwise_xor(inputs["q"], np.uint16(0x8000)))
     changed["ids"] = [row[::-1].copy() for row in inputs["ids"]]
@@ -320,7 +320,9 @@ def check_rebind(inputs, reference, platform, device, work):
                     if manifest != abi._layout():
                         if handle is not None:
                             worker.unregister(handle)
-                        handle = worker.register(program.build_device(binding, work / "build"))
+                        handle = worker.register(
+                            program.build_device(binding, work / "build", c2_reuse_mla=c2_reuse_mla)
+                        )
                         manifest = abi._layout()
                     for replay in (False, True):
                         actual = run_reuse(worker, binding, handle, sample)

@@ -11,8 +11,30 @@
 #pragma once
 namespace layout {
 constexpr unsigned HEADS = 0;
-constexpr unsigned PACKET = 8192;
-constexpr unsigned CODES = 12416;
-constexpr unsigned SCALES = 45184;
-constexpr unsigned ARENA = 46208;
+constexpr unsigned CODES = HEADS + 8192;
+constexpr unsigned SCALES = CODES + 32768;
+constexpr unsigned IO_BYTES = SCALES + 1024;
+
+constexpr unsigned RANKS = 8;
+constexpr unsigned PAYLOAD = 4096 + 128;
+constexpr unsigned PACKET = 64;  // The first cache line holds the deployment marker.
+constexpr unsigned ROTATION = PACKET + PAYLOAD;
+constexpr unsigned GATHERED = ROTATION + 2048;
+constexpr auto REQ = wse::uniform_requirements(RANKS, PAYLOAD, wse::allgather_requirements);
+constexpr unsigned ALIGNMENT = 64;
+constexpr unsigned TABLE = GATHERED + RANKS * PAYLOAD;
+constexpr unsigned TABLE_STRIDE = RANKS * (sizeof(uint32_t) + sizeof(wse::CollectiveBuffer));
+constexpr unsigned SCRATCH = TABLE + (TABLE_STRIDE + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+constexpr unsigned SCRATCH_BYTES = (REQ.scratch_bytes + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+constexpr unsigned NOTIFY = SCRATCH + SCRATCH_BYTES;
+constexpr unsigned COUNTERS = REQ.counter_count;
+constexpr unsigned READY = 0;
+constexpr unsigned END = NOTIFY + wse::collective_counter_bytes(COUNTERS);
+constexpr unsigned REQUIRED = (END + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+static_assert(ALIGNMENT % REQ.alignment == 0);
+
+constexpr wse::CollectiveBuffer buffer(uint32_t base, unsigned) {
+    return {base + PACKET, PAYLOAD,       base + GATHERED, RANKS * PAYLOAD, SCRATCH_BYTES ? base + SCRATCH : 0,
+            SCRATCH_BYTES, base + NOTIFY, COUNTERS};
+}
 }  // namespace layout

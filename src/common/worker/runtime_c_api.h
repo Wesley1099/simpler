@@ -27,7 +27,7 @@
  *   - prepared run: simpler_register_callable, simpler_prepare_run,
  *                   simpler_launch_run, simpler_launch_run_joined,
  *                   simpler_poll_run, simpler_wait_run,
- *                   simpler_finalize_run_with_delivery, simpler_finalize_run,
+ *                   simpler_finalize_run_with_detail, simpler_finalize_run,
  *                   simpler_run, simpler_launch_run_on_stream,
  *                   simpler_validate_caller_stream, simpler_validate_execution_context,
  *                   simpler_unregister_callable,
@@ -438,10 +438,10 @@ typedef struct SimplerWorkspaceReport {
     uint64_t limit_bytes;
     /* Backing bytes charged against the budget, retained generations included. */
     uint64_t reserved_bytes;
-    /* Bytes forgotten without being freed, because their last consumer could
-       not be proven finished. Device reclamation of these is unknown. */
+    /* Bytes relinquished without a confirmed free. Outstanding use, a retained
+       mapping or a fatal device error can prevent individual release. */
     uint64_t relinquished_bytes;
-    /* Host mappings deliberately left registered for the same reason. */
+    /* Bytes in quarantined host mappings that remain registered. */
     uint64_t quarantined_mapped_bytes;
     uint32_t release_unconfirmed_blocks;
     uint32_t quarantined_blocks;
@@ -521,14 +521,11 @@ create_device_context_for_group(const char *directory, const int32_t *device_ids
 
 /**
  * Destroy a device context created by create_device_context().
- * The caller must finalize every prepared native run and call
- * finalize_device() first. Two conditions make this operation log an error and
- * leave the context alive: an active native run, and a kernel context that
- * still owns a device resource because its close reported failure — that one is
- * deliberately leaked, since destroying it would free handles a captured
- * ACLGraph may still reference. This entry returns void, so the caller learns
- * of a refusal from the failing finalize_device(), not from here; otherwise it
- * frees the underlying object.
+ * The caller must finalize every prepared native run and check finalize_device()
+ * before destruction. Onboard runtimes refuse destruction while caller storage
+ * still needs owner close, or while active runs, prepared storage, kernel
+ * resources, external borrows or retained diagnostics still require the context.
+ * This entry returns void.
  */
 void destroy_device_context(DeviceContextHandle ctx);
 
@@ -540,6 +537,8 @@ size_t get_runtime_alignment(void);
 
 /**
  * Allocate device memory in the given device context, on a caller's request.
+ * A5 Program memory operations require no execution timeout setup after ACL device binding.
+ * After a confirmed terminal reset, new onboard allocations require a fresh handle even if ACL is rebound.
  *
  * The allocation is recorded as the caller's, which is what lets a run's arguments name it and what
  * makes `device_free_caller_buffer_ctx` able to refuse a release a run still needs. Memory the
@@ -551,6 +550,9 @@ typedef int (*CallerStorageReleaseFn)(void *storage, void *base);
 
 /**
  * Adopt a fresh allocation. Ownership of storage transfers only on success.
+ * A confirmed terminal reset also ends the onboard handle's ability to adopt storage.
+ * A5 refuses new storage after a fatal error or while close still owes ACL cleanup after
+ * the storage sweep. The original owner retains the storage and its release callback.
  * logical_bytes bounds views; physical_bytes includes padding and controls HBM accounting.
  */
 int device_adopt_caller_buffer_ctx(
@@ -569,7 +571,8 @@ void device_free_ctx(DeviceContextHandle ctx, void *dev_ptr);
  * question and its release cannot be missed.
  *
  * @return 0 when the allocation is gone, PTO_RUNTIME_ERR_INVALID_STATE when a borrow still holds
- *         it — in which case nothing changed — or the allocator error when storage release fails.
+ *         it, PTO_RUNTIME_ERR_INTERNAL when an unusable A5 device precludes release,
+ *         or a failure from context selection or storage release.
  */
 int device_free_caller_buffer_ctx(DeviceContextHandle ctx, void *dev_ptr);
 
@@ -584,6 +587,9 @@ typedef struct CallerBufferSpan {
  *
  * Every known allocation is retained, including when other spans are external. Re-borrowing
  * replaces this id's set. The caller must release the id even after incomplete coverage.
+ * Onboard borrows taken before device binding remain external until released or replaced.
+ * Automatic retirement of a pipeline slot with the same number leaves the external lease intact.
+ * After binding, external callers use IDs with the high bit set. Low IDs name pipeline slots.
  *
  * @return 0 when every span resolved; PTO_RUNTIME_ERR_INVALID_STATE when any did not, so joined
  *         admission stays refused while references to known allocations remain held.
@@ -629,11 +635,11 @@ int device_begin_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, u
 int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int outcome);
 
 /**
- * Drop `borrow_id`'s reference, or keep it for the process's remaining life.
+ * Drop `borrow_id`'s reference, or retain the referenced allocation until its device
+ * generation is retired.
  *
- * Nonzero `keep` is for a run whose last device consumer could not be proven finished: the device
- * may still name those bytes and nothing later can establish otherwise, so the reference is moved
- * beyond the reach of any release rather than merely delayed.
+ * Nonzero `keep` indicates that the last device consumer could not be proven finished.
+ * Ordinary release is refused. An owned device's confirmed reset may retire the allocation.
  */
 void device_release_caller_buffers_ctx(DeviceContextHandle ctx, uint64_t borrow_id, int keep);
 
@@ -939,7 +945,12 @@ const char *simpler_get_init_error_ctx(DeviceContextHandle ctx);
 /**
  * Release all device resources held by the context.
  * Must be called before destroy_device_context() / dlclose(). Returns an error
- * without teardown while a prepared native run remains unfinalized.
+ * without teardown while a prepared native run remains unfinalized. Onboard
+ * ordinary cleanup cannot release permanently retained caller storage. Program owner
+ * close enters device recovery for that storage; borrowed Kernel close refuses.
+ * Close also retires caller allocations and adopted storage on an unbound handle.
+ * A failed caller release retains ownership for retry or confirmed owner reset.
+ * Managed A5 cleanup preserves the original release error if its recovery attempt also fails.
  */
 int finalize_device(DeviceContextHandle ctx);
 
@@ -1079,7 +1090,7 @@ int simpler_run(
  * A successful prepare must be paired with simpler_finalize_run(), even when
  * launch is abandoned or fails. For staged Program tensors the runtime borrows
  * the caller's immutable ChipStorageTaskArgs snapshot at `args` through final
- * release, including deferred output delivery and finalize retries.
+ * release, including finalize retries.
  *
  * SIMPLER_RUNTIME_ERR_RESOURCE_WAIT can park an already built graph. Retry
  * with the same callable, directions, ordered tensor descriptors (including
@@ -1248,9 +1259,9 @@ int supports_joined_diagnostic_launch_ctx(DeviceContextHandle ctx, RuntimeHandle
  * The successor's native submission reaches the device while the predecessor is
  * still executing; the device still executes one at a time, ordered by a queued
  * wait for the predecessor's whole-operator completion boundary. Each call
- * retains its own results and output backing. Explicit observation synchronizes
- * that call's retained streams, so later work on those streams can affect its
- * latency or returned SDK error; per-call SDK error isolation is not promised.
+ * keeps its own result. Explicit observation synchronizes that call's retained
+ * streams, so later work on those streams can affect its latency or returned
+ * SDK error. Per-call SDK error isolation is not promised.
  *
  * Returns PTO_RUNTIME_ERR_UNSUPPORTED, having changed nothing, when this
  * context, this runtime or this moment cannot order the two — the run is still
@@ -1274,9 +1285,10 @@ int simpler_enqueue_run_held(DeviceContextHandle ctx, RuntimeHandle runtime, Run
 int simpler_release_execution_gate(DeviceContextHandle ctx, RuntimeHandle runtime, uint32_t decision);
 
 /**
- * Nonblocking own-execution completion query after launch. Returns POLL_*.
- * COMPLETE proves owned physical retirement, without reading semantic status
- * or copying Program outputs. The live call still requires wait/finalize.
+ * Query this run's completion without waiting and retire it when ready.
+ * Retirement may perform synchronous Program output D2H. Returns POLL_*.
+ * COMPLETE proves physical retirement. Wait/finalize must still establish
+ * success before reading HOST outputs, which may already have changed.
  */
 int simpler_poll_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 
@@ -1322,32 +1334,27 @@ int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runt
 int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 
 /**
- * Wait if needed, validate/copy results, and release the opaque prepared run.
+ * Wait if needed and release the opaque prepared run. Once launched, HOST
+ * outputs may change before finalization. Use them only after success.
+ * A failed execution leaves OUT and INOUT contents unspecified.
  * Also safely aborts a run that was prepared but never launched.
  * A launch explicitly known not to have submitted execution-visible work
  * leaves its release marker after successful cleanup. A returned
  * NotStarted transaction supplies that fact; a backend exception or an absent
  * ActiveExecution alone does not. The original launch error remains observable.
- * Onboard binding-cleanup failure keeps the carrier live for a finalize retry;
- * returned copyback is not repeated and the carrier cannot be launched again.
+ * Onboard binding-cleanup failure keeps the carrier live for a finalize retry.
+ * That carrier cannot be launched again.
  * An unverified A5 HBG URMA drain retains the queue claim, domain and borrowed
  * buffers for device recovery and preserves any earlier execution error.
  */
 int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 
 /**
- * Internal worker finalization: observe and release the run while permitting
- * (1) or withholding (0) successful Program HOST-output delivery. A rejected
- * result still owes the same drain and ownership cleanup. The run's own native
- * status is returned unchanged; an earlier lane failure is reported by its
- * caller. This operation is required before a worker accepts any run.
+ * Finalize and optionally retrieve the first orchestrator fatal. Pass a zeroed
+ * buffer of at least 96 bytes for detail, or nullptr and zero to omit it.
+ * The runtime and its host consumers must be rebuilt together.
  */
-int simpler_finalize_run_with_delivery(DeviceContextHandle ctx, RuntimeHandle runtime, int deliver_outputs);
-
-/** Optional diagnostic variant. Supply a zeroed buffer of at least 96 bytes for the first orchestrator fatal. */
-int simpler_finalize_run_with_error(
-    DeviceContextHandle ctx, RuntimeHandle runtime, int deliver_outputs, char *detail, size_t capacity
-);
+int simpler_finalize_run_with_detail(DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity);
 
 // Internal same-build framework owner operations. Transfer requires independently
 // retired eager DEVICE/NONE work without requested diagnostics/model references.

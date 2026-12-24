@@ -20,26 +20,26 @@ from __future__ import annotations
 import pytest
 
 
-def _sim_binaries(platform):
+def _sim_binaries(platform, runtime="tensormap_and_ringbuffer"):
     """Resolve pre-built sim runtime binaries, or skip if unavailable."""
     from simpler_setup.runtime_builder import RuntimeBuilder
 
     try:
-        bins = RuntimeBuilder(platform=platform).get_binaries("tensormap_and_ringbuffer")
+        bins = RuntimeBuilder(platform=platform).get_binaries(runtime)
     except FileNotFoundError as e:
         pytest.skip(f"{platform} runtime binaries unavailable: {e}")
     return bins
 
 
-def _make_l2_worker(platform="a2a3sim"):
+def _make_l2_worker(platform="a2a3sim", runtime="tensormap_and_ringbuffer"):
     from simpler.worker import Worker
 
-    _sim_binaries(platform)  # trigger the skip on absence
+    _sim_binaries(platform, runtime)  # trigger the skip on absence
     return Worker(
         level=2,
         device_id=0,
         platform=platform,
-        runtime="tensormap_and_ringbuffer",
+        runtime=runtime,
     )
 
 
@@ -96,51 +96,62 @@ class TestCommittedDeviceMemory:
             memory.malloc(1)
 
     @pytest.mark.parametrize(
-        "transport", ["mailbox", pytest.param(None, marks=pytest.mark.direct_mpi)], ids=["mailbox", "default-mpi"]
+        ("platform", "runtime", "transport"),
+        [
+            ("a2a3sim", "tensormap_and_ringbuffer", "mailbox"),
+            pytest.param("a2a3sim", "tensormap_and_ringbuffer", None, marks=pytest.mark.direct_mpi),
+            pytest.param("a5sim", "host_build_graph", "mpi", marks=pytest.mark.direct_mpi),
+        ],
     )
-    def test_l3_memory_is_bound_to_its_child_rank(self, transport, require_mpi):
-        from simpler.worker import Worker
+    def test_l3_memory_is_bound_to_its_child_rank(self, platform, runtime, transport, require_mpi):
+        from simpler import Worker, WorkerSpec
 
-        if transport is None:
+        if transport != "mailbox":
             require_mpi(native=True, default_mpich=True)
 
-        platform = "a2a3sim"
-        _sim_binaries(platform)
+        _sim_binaries(platform, runtime)
+        spec = WorkerSpec(
+            3,
+            children=[
+                WorkerSpec(2, name="first", worker_id=25, device_id=3),
+                WorkerSpec(2, name="second", worker_id=7, device_id=1),
+            ],
+        )
         with (
-            Worker(
-                level=3,
-                l2_transport=transport,
-                device_ids=[3, 1],
-                num_sub_workers=0,
-                platform=platform,
-                runtime="tensormap_and_ringbuffer",
-            ) as worker,
-            _make_l2_worker(platform) as other,
+            Worker(spec, transport=transport or "auto", platform=platform, runtime=runtime) as worker,
+            _make_l2_worker(platform, runtime) as other,
         ):
             worker.init()
             other.init()
             with pytest.raises(TypeError, match="worker_id"):
                 worker.device_memory()
-            with pytest.raises(IndexError):
-                worker.device_memory(worker_id=3)
+            with pytest.raises(ValueError, match="unknown NEXT_LEVEL"):
+                worker.device_memory(worker_id=0)
+            with pytest.raises(ValueError, match="direct worker child"):
+                worker.device_memory(worker_id=spec.resolve()["first"])
 
-            first = worker.device_memory(worker_id=0)
-            second = worker.device_memory(worker_id=1)
+            first = worker.device_memory(worker_id=worker.topology["first"])
+            second = worker.device_memory(worker_id=7)
             empty = second.malloc(nbytes=0)
             assert empty.nbytes == 0
             second.free(empty)
-            baseline = [worker.committed_device_memory(i) for i in (0, 1)]
+            baseline = [worker.committed_device_memory(i) for i in (25, 7)]
             handle = first.malloc(nbytes=13)
-            assert handle.nbytes == 13
-            assert worker.committed_device_memory(0) >= baseline[0] + 13
-            assert worker.committed_device_memory(1) == baseline[1]
+            assert handle.nbytes == 13 and handle.owner_worker_id == 25
+            assert worker.committed_device_memory(25) >= baseline[0] + 13
+            assert worker.committed_device_memory(7) == baseline[1]
 
             def check_accounting(orch, _args, _config):
-                for rank in (0, 1):
-                    assert orch.committed_device_memory(rank) == worker.committed_device_memory(rank)
+                from simpler.task_interface import DataType
 
-            worker.run(check_accounting)
-            with pytest.raises(ValueError):
+                scratch = orch.alloc_child_tensor(7, (4,), DataType.FLOAT32)
+                assert scratch.nbytes == 16 and scratch.owner_worker_id == 7
+                second.free(scratch)
+                for child in orch.topology.workers:
+                    assert orch.committed_device_memory(child) == worker.committed_device_memory(child.worker_id)
+
+            worker.run(worker.register(check_accounting, kind="orch"))
+            with pytest.raises(ValueError, match="belongs to worker_id 25, selected worker_id 7"):
                 second.free(handle)
             with pytest.raises(ValueError):
                 other.device_memory().free(handle)
@@ -154,8 +165,10 @@ class TestCommittedDeviceMemory:
             with pytest.raises(ValueError):
                 worker.copy_to(handle, host, dst_offset=10)
             worker.release_buffer(host)
-            first.free(handle)
-            assert worker.committed_device_memory(0) == baseline[0]
+            worker.device_memory(worker_id=handle.owner_worker_id).free(handle)
+            with pytest.raises(ValueError):
+                first.free(handle)
+            assert worker.committed_device_memory(25) == baseline[0]
 
     def test_l3_raises_not_implemented(self):
         from simpler.worker import Worker

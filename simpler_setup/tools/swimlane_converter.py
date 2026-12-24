@@ -2587,6 +2587,9 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             shell = record.get("graph_shell_id")
             if shell is not None:
                 identity["graph_shell_id"] = shell
+                for field in ("prefix_ticks", "completion_relocate_ticks", "task_bind_ticks"):
+                    if field in record:
+                        identity[field] = record[field]
             if "graph_tasks_prepared" in record:
                 identity["graph_tasks_prepared"] = record["graph_tasks_prepared"]
                 identity["calendar_bytes_written"] = record["calendar_bytes_written"]
@@ -3892,9 +3895,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
 
     # Scheduler DISPATCH → task execution arrows
     if scheduler_phases and has_scheduler_task_data:
-        # Build core_id → scheduler thread mapping.
-        # Prefer explicit core_to_thread from perf JSON (written by AICPU after orchestration).
-        # Fall back to voting heuristic for older data without the mapping.
+        # Recorded dispatch ownership takes precedence over timing-based inference.
         core_to_sched_thread = {}
 
         if core_to_thread:

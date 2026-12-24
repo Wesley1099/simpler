@@ -996,7 +996,7 @@ class TestSpmdTaskArgs:
         template.add_domain_context(domain)
         lookups = []
 
-        def lookup(ref):
+        def lookup(ref, _context_domains):
             lookups.append(ref)
             if len(lookups) == 1:
                 # Interleave edits deterministically between lookup and native expansion.
@@ -1004,21 +1004,34 @@ class TestSpmdTaskArgs:
                 template.add_scalar([9, 10])
             return domain
 
-        monkeypatch.setattr(orch, "get_domain", lookup)
+        monkeypatch.setattr(orch, "_lookup_domain", lookup)
         for expected in ([[7, 101], [8, 100]], [[7, 101, 101, 9], [8, 100, 100, 10]]):
             _, members = orch.submit_next_level_group(self.handle, template, workers=[1, 0])
             assert [[m.scalar(i) for i in range(m.scalar_count())] for m in members] == expected
         assert lookups == [domain.ref, domain.ref]
-        monkeypatch.setattr(orch, "get_domain", lambda _ref: None)
+        monkeypatch.setattr(orch, "_lookup_domain", lambda _ref, _domains: None)
         with pytest.raises(ValueError, match="stale or foreign"):
             orch.submit_next_level_group(self.handle, template, workers=[1, 0])
         assert len(sink.groups) == 2
 
-    def test_direct_mpi_template_binds_domain_by_target_and_scalars_by_position(self, monkeypatch):
-        worker = Worker(level=3, platform="a2a3sim", runtime="host_build_graph", num_sub_workers=0)
-        worker._mpi_direct_worker_ids = [0, 1, 2]
-        topology = SimpleNamespace(controller_level=3)
-        worker._mpi_direct_session = SimpleNamespace(topology=topology, unavailable_workers=())
+    def _mpi_group(self, monkeypatch, *, nested):
+        from simpler.mpi_direct_topology import MpiDirectTopology, build_l3_mpi_topology, build_l4_mpi_topology
+        from simpler.worker import _Lifecycle
+
+        worker = Worker(level=3, platform="a2a3sim", num_sub_workers=0)
+        if nested:
+            children = [
+                {"device_ids": [5, 7, 8], "global_device_ranks": [5, 7, 8], "num_sub_workers": 1},
+                {"device_ids": [0, 1, 2, 3], "global_device_ranks": [0, 1, 2, 3]},
+            ]
+            data = build_l4_mpi_topology({"children": children}, platform="a2a3sim")
+        else:
+            host = "127.0.0.1"
+            data = build_l3_mpi_topology(host, [(host, i) for i in (5, 7, 8)], platform="a2a3sim", comm_profile="sim")
+        topology = MpiDirectTopology.from_dict(data)
+        parent = topology.children_of(0)[0].rank if nested else 0
+        worker._configure_mpi_direct(topology, 1, None, parent_rank=parent, start_progress=lambda: None)
+        monkeypatch.setattr(worker, "_lifecycle", _Lifecycle.READY)
         state = SimpleNamespace(
             target_namespace="LOCAL_CHIP",
             kind="CHIP_CALLABLE",
@@ -1026,21 +1039,84 @@ class TestSpmdTaskArgs:
             eligible_worker_ids=(0, 1, 2),
             target=SimpleNamespace(sig_count=0),
         )
-        monkeypatch.setattr(worker, "_resolve_handle", lambda *a, **kw: state)
+        resolve = worker._resolve_handle_locked
+
+        def resolve_handle(handle, **kwargs):
+            if handle is self.handle:
+                return state
+            return resolve(handle, **kwargs)
+
+        monkeypatch.setattr(worker, "_resolve_handle_locked", resolve_handle)
         sink = _GroupSink()
-        orch = Orchestrator(sink, worker)
+        return worker, sink, Orchestrator(sink, worker)
+
+    @staticmethod
+    def _mpi_domain(worker):
         domain = CommDomainHandle(
             name="tp",
             workers=(2, 0),
             members=(GlobalDomainMember(2, 0, 8, 0), GlobalDomainMember(0, 0, 5, 1)),
             domain_id=71,
             generation=3,
+            retain_after_run=True,
             ref=CommDomainRef(worker._owner_instance_id, 71, 3),
             _release_fn=lambda _: None,
         )
         domain._config = DomainConfig.capture(domain.workers, 64, (), True, ())
+        domain._request_scope = worker._domain_request_scope
         worker._live_global_domains[domain.name] = domain
-        monkeypatch.setattr(orch, "get_domain", lambda ref: worker.live_domains["tp"] if ref == domain.ref else None)
+        return domain
+
+    @pytest.mark.parametrize("submission", ["single", "group", "spmd"])
+    def test_direct_mpi_domain_rejection_releases_only_new_host_views(self, monkeypatch, submission):
+        from unittest.mock import Mock
+
+        worker, _, _ = self._mpi_group(monkeypatch, nested=False)
+        domain = self._mpi_domain(worker)
+        native = Mock()
+        native._begin_run.return_value = 1
+        monkeypatch.setattr(worker, "_worker", native)
+        monkeypatch.setattr(worker, "_orch", Orchestrator(native, worker))
+        with domain.request():
+            pass
+        active = worker.create_buffer(8)
+        unused = worker.create_buffer(8)
+
+        def graph(orch, _args, cfg):
+            accepted = TaskArgs()
+            accepted.add_tensor(active.tensor((8,), DataType.UINT8))
+            orch.submit_next_level(self.handle, accepted, cfg, worker=0)
+
+            with pytest.raises(RuntimeError, match="requires domain.request"):
+                if submission == "spmd":
+                    template = SpmdTaskArgs()
+                    template.add_tensor(unused.tensor((8,), DataType.UINT8))
+                    template.add_domain_context(domain)
+                    orch.submit_next_level_group(self.handle, template, cfg, workers=[2, 0])
+                else:
+                    first = TaskArgs()
+                    first.add_tensor(unused.tensor((8,), DataType.UINT8))
+                    first.add_domain_context(domain, 0)
+                    if submission == "single":
+                        orch.submit_next_level(self.handle, first, cfg, worker=2)
+                    else:
+                        orch.submit_next_level_group(self.handle, [first, accepted], cfg, workers=[2, 0])
+
+        run = worker.submit(worker.register(graph, kind="orch"))
+        try:
+            native.submit_next_level.assert_called_once()
+            native.submit_next_level_group.assert_not_called()
+            with pytest.raises(BufferError, match="live CPU exports"):
+                active.close()
+            worker.release_buffer(unused)
+        finally:
+            run.result()
+            worker._release_all_buffers()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_direct_mpi_template_binds_domain_by_target_and_scalars_by_position(self, monkeypatch, nested):
+        worker, sink, orch = self._mpi_group(monkeypatch, nested=nested)
+        domain = self._mpi_domain(worker)
         template = SpmdTaskArgs()
         template.add_scalar([7, 9])
         template.add_domain_context(domain)
@@ -1057,12 +1133,95 @@ class TestSpmdTaskArgs:
                     assert binding.generation == 3
         with pytest.raises(ValueError, match="rank 1, worker 1"):
             orch.submit_next_level_group(self.handle, template, workers=[0, 1])
-        with pytest.raises(ValueError, match="standalone Direct MPI"):
+        with pytest.raises(ValueError, match="CHIP"):
             orch.submit_next_level_group(self.handle, template, workers=[0, 3])
-        topology.controller_level = 4
-        with pytest.raises(ValueError, match="standalone Direct MPI"):
+        with domain.request():
+            pass
+        with pytest.raises(RuntimeError, match="requires domain.request"):
             orch.submit_next_level_group(self.handle, template, workers=[0, 2])
         assert len(sink.groups) == 2
+
+    def test_nested_mpi_template_reuses_configured_chip_ids(self, monkeypatch):
+        from simpler.mpi_direct_topology import MpiDirectTopology
+
+        _, sink, orch = self._mpi_group(monkeypatch, nested=True)
+
+        def unexpected_lookup(*_args):
+            pytest.fail("SPMD expansion must not rescan the MPI topology")
+
+        monkeypatch.setattr(MpiDirectTopology, "children_of", unexpected_lookup)
+        template = SpmdTaskArgs()
+        template.add_scalar([17, 23])
+        for targets in ([2, 0], [0, 2]):
+            orch.submit_next_level_group(self.handle, template, workers=targets)
+        assert len(sink.groups) == 2
+
+    def test_nested_mpi_template_only_targets_direct_chips(self, monkeypatch):
+        worker, sink, orch = self._mpi_group(monkeypatch, nested=True)
+        template = SpmdTaskArgs()
+        template.add_scalar([17, 23])
+        targets, members = orch.submit_next_level_group(self.handle, template, workers=[2, 0])
+        assert targets == [2, 0] and [member.scalar(0) for member in members] == [17, 23]
+        # ID 3 is a CPU child here and an L2 under the other L3.
+        with pytest.raises(ValueError, match="CHIP"):
+            orch.submit_next_level_group(self.handle, template, workers=[3])
+        with pytest.raises(ValueError, match="CHIP"):
+            orch.submit_next_level_group(self.handle, template, workers=[0, 8])
+        worker._mpi_direct_worker_ids.append(3)
+        with pytest.raises(ValueError, match="CHIP"):
+            orch.submit_next_level_group(self.handle, template, workers=[0, 3])
+        assert len(sink.groups) == 1
+
+    def test_template_rejects_remote_dispatcher(self):
+        sink = _GroupSink()
+        dispatcher = CallableHandle("sha256:" + "00" * 32, "PYTHON_IMPORT", "REMOTE_TASK_DISPATCHER")
+        with pytest.raises(ValueError, match="L3-to-L2 CHIP"):
+            Orchestrator(sink).submit_next_level_group(dispatcher, SpmdTaskArgs(), workers=[0])
+        assert not sink.groups
+
+    def test_nested_mpi_template_uses_only_granted_global_ranks(self, monkeypatch):
+        from dataclasses import replace
+
+        from simpler.global_comm_domain import GlobalDomainCommand, GlobalDomainPhase
+        from simpler.task_interface import GlobalCommDomainView
+        from simpler.worker import _GlobalNodeDomainState
+
+        worker, sink, orch = self._mpi_group(monkeypatch, nested=True)
+        ref = CommDomainRef(mint_owner_instance_id(), 71, 3)
+        command = GlobalDomainCommand(
+            phase=GlobalDomainPhase.COMMIT,
+            domain_id=ref.domain_id,
+            generation=ref.generation,
+            owner_instance_id=ref.owner_instance_id,
+            name="tp",
+            profile="sim",
+            window_size=4096,
+            members=(GlobalDomainMember(1, 0, 0, 0), GlobalDomainMember(0, 2, 8, 1), GlobalDomainMember(0, 0, 5, 2)),
+            buffers=(),
+        )
+        contexts = {w: ChipDomainContext("tp", r, 3, 100 + w, 0, 4096, {}) for w, r in [(2, 1), (0, 2)]}
+        view = GlobalCommDomainView(
+            name=command.name,
+            members=command.members,
+            contexts=contexts,
+            domain_id=ref.domain_id,
+            generation=ref.generation,
+            mapping_size=command.window_size,
+        )
+        view._committed = True
+        grant = _GlobalNodeDomainState(command, contexts=contexts, phase=command.phase, view=view)
+        worker._global_node_domains[ref.domain_id] = grant
+        template = SpmdTaskArgs()
+        template.add_domain_context(orch.get_domain(ref))
+        orch.submit_next_level_group(self.handle, template, workers=[0, 2])
+        assert [s.domain_contexts[0].domain_rank for s in sink.sidecars] == [2, 1]
+        with pytest.raises(ValueError, match="rank 1, worker 1"):
+            orch.submit_next_level_group(self.handle, template, workers=[0, 1])
+        for changed in (replace(command, generation=4), replace(command, owner_instance_id=mint_owner_instance_id())):
+            grant.command = changed
+            with pytest.raises(KeyError, match="no live grant"):
+                orch.submit_next_level_group(self.handle, template, workers=[0, 2])
+        assert len(sink.groups) == 1
 
     def test_scalar_conversion_can_mutate_source_list(self):
         class First:
@@ -1386,8 +1545,9 @@ class TestTaskArgs:
                     add_dependency(task)
                     assert args.snapshot_for_replay() is None
 
+            replay_entry = worker.register(replay, kind="orch")
             for run_count in (1, 2):
-                worker.run(replay)
+                worker.run(replay_entry)
                 assert output.read_bytes() == b"*" * (worker_count * run_count)
         finally:
             worker.close()
@@ -1547,6 +1707,19 @@ class TestProvenanceTable:
         args.add_tensor(_fork_ref(0x5000, (4,), DataType.INT32))
 
         assert table.check_dispatch(args, 0) is None
+
+    def test_group_identities_returns_all_distinct_backings_on_each_call(self):
+        table = ProvenanceTable()
+        first = self._registered(table)
+        second = self._registered(table, 0x2000)
+        members = [TaskArgs(), TaskArgs()]
+        for member in members:
+            member.add_tensor(first.tensor((16,), DataType.FLOAT32))
+        original = table.group_identities(members)
+        members[1].add_tensor(second.tensor((16,), DataType.FLOAT32))
+        assert table.group_identities(members) == {first.identity, second.identity}
+        assert isinstance(original, frozenset)
+        assert original == {first.identity}
 
     def test_erase_revokes_and_clear_empties(self):
         table = ProvenanceTable()
@@ -2524,10 +2697,11 @@ class TestRemoteL3SessionTaskArgsMaterialization:
             def forward(_orch, _args, _cfg):
                 worker._bind_mpi_host_buffers(forwarded)
 
-            worker.run(forward)
+            forward_entry = worker.register(forward, kind="orch")
+            worker.run(forward_entry)
             entry.close()
             with pytest.raises(ValueError, match="live Buffer"):
-                worker.run(forward)
+                worker.run(forward_entry)
 
 
 # ============================================================================

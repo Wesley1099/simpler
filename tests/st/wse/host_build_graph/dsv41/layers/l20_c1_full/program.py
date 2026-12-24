@@ -54,7 +54,10 @@ def build(
         build_dir=root / "output_ffn",
         pto_isa_root=pto_isa_root,
         publish_layer_output=publish_layer_output,
+        flash_norm=True,
+        recipes_dispatch=True,
         recipes_bf16=True,
+        compensated_wo_a=True,
         compensated_projection=True,
     )
     options = dict(platform=platform, pto_isa_root=pto_isa_root)

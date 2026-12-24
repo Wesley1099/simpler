@@ -321,9 +321,10 @@ def _queries(binding):
         locations.add((ep.child, ep.core))
         target, peers = q.tables[key]
         expected = [half.half(token) for half in qr if half is not local]
-        qr_remote += 128 * len(expected)
+        assert all(ep.nbytes == 256 for ep in expected)
+        qr_remote += 256 * len(expected)
         if local.rank is not None:
-            assert same_span(local.half(token), local.endpoint("rope").slice(128 * local.rank, 128))
+            assert same_span(local.half(token), local.endpoint("rope").slice(256 * local.rank, 256))
         weight = w.weight.slice(64 * token, 64)
         dst = index.scan_inputs["scan_weights"][key]
         if (weight.child, weight.core) == (ep.child, ep.core):
@@ -336,7 +337,7 @@ def _queries(binding):
         assert all(same_span(a, b) for a, b in zip(expected, peers, strict=True))
         _table(binding.worker, target, expected)
     assert len(locations) == len(active)
-    assert qr_remote == 128 * (
+    assert qr_remote == 256 * (
         64 * len(active) - len(locations.intersection((x.arena.child, x.arena.core) for x in qr))
     )
     assert weight_remote == 64 * (len(active) - bool(locations.intersection(w.placement)))
@@ -813,9 +814,9 @@ class LayerScope:
         self.controls = []
 
     @contextmanager
-    def observe(self, program):
+    def observe(self, deploy):
         allocate = self.worker._alloc_fixed_local
-        deploy, download = program.deploy, self.worker.copy_from
+        download = self.worker.copy_from
         self.application_reads = 0
 
         def readback(*args, **kwargs):
@@ -841,8 +842,8 @@ class LayerScope:
                     self.issued[owner] = _frame(address.identity, allocation)
             return addresses
 
-        with patch.object(self.worker, "_alloc_fixed_local", record), patch.object(program, "deploy", measured):
-            yield
+        with patch.object(self.worker, "_alloc_fixed_local", record):
+            yield measured
 
     def check_frames(self, binding, origins, retained, intervals, declared):
         assert binding.worker is self.worker
