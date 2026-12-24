@@ -265,6 +265,7 @@ def test_edge_retirement(tmp_path, outcome, wse_empty_callable):
                 scan=scan,
                 tasks=(TaskArgs(),),
                 submitted=None,
+                completed=(),
                 require_live=Mock(),
                 finish=Mock(),
             )
@@ -393,9 +394,16 @@ def test_submit_failure_releases_both_sources_without_deployment(tmp_path):
     sources = Sources(binding, [main], [index], ())
     batch = binding.batch = Mock()
     cache = SimpleNamespace(batch=batch, sources=sources, active=(), permits=ExitStack(), phase="updating")
-    prepared = SimpleNamespace(batch=batch, producer=SimpleNamespace(cache=cache), submitted=None, require_live=Mock())
+    prepared = SimpleNamespace(
+        batch=batch,
+        producer=SimpleNamespace(cache=cache),
+        tasks=(TaskArgs(),),
+        submitted=None,
+        completed=(),
+        require_live=Mock(),
+    )
 
-    def fail(root):
+    def fail(handle, args, config):
         sources.release()
         raise OSError("launch")
 

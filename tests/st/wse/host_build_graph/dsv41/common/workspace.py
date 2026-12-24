@@ -9,6 +9,7 @@
 
 """Per-Core SRAM workspace allocation for standalone operators and composed layers."""
 
+from . import fixed_global_regions
 from .deployment import allocate_frames
 from .topology import device_id
 
@@ -19,9 +20,11 @@ def require_device_order(worker, device_ids):
 
 
 def _available_bytes(worker, window):
-    """Find the largest contiguous range usable by alloc_local in this application window."""
+    """Find the largest contiguous range usable by alloc_local without overlapping fixed retained regions."""
     # Read the same reservations as alloc_local, including borrowed root inputs.
-    # The allocator remains responsible for the actual reservation and validation.
+    # alloc_local places at the lowest free gap that fits; cap each gap before
+    # any fixed_global_regions retained or active image so alloc_local never
+    # spans across a fixed cache or selection header.
     with worker._fixed_memory_lock:
         occupied = [
             (offset, size)
@@ -31,11 +34,31 @@ def _available_bytes(worker, window):
         occupied.extend(
             (offset, size) for origin, offset, size in worker._fixed_input_ranges if origin == window.identity
         )
-    cursor = largest = 0
+    fixed = fixed_global_regions.occupied_ranges(worker, window)
+    cursor = 0
+    gaps = []
     for offset, size in sorted(occupied) + [(window.nbytes, 0)]:
-        largest = max(largest, offset - cursor)
+        if offset > cursor:
+            gaps.append((cursor, offset))
         cursor = (max(cursor, offset + size) + 127) // 128 * 128
-    return largest // 128 * 128
+    best = 0
+    max_earlier = 0
+    for start, end in gaps:
+        limit = end
+        for fixed_start, fixed_end in fixed:
+            if fixed_end <= start:
+                continue
+            if fixed_start <= start:
+                limit = start
+                break
+            if fixed_start < limit:
+                limit = fixed_start
+            break
+        safe = (limit - start) // 128 * 128
+        if safe > max_earlier:
+            best = max(best, safe)
+        max_earlier = max(max_earlier, (end - start) // 128 * 128)
+    return best
 
 
 def allocate_workspaces(batch, *stages, bytes_per_stage=None):

@@ -47,7 +47,7 @@ def _sources(batch, inputs, devices, pending):
     return resident
 
 
-def _initialize(initial, address, slot, device, rank, inputs, resident):
+def _initialize(initial, address, slot, device, rank, inputs, resident, *, inline_workspace=False):
     batch = initial.batch
     child, core = slot
 
@@ -79,7 +79,18 @@ def _initialize(initial, address, slot, device, rank, inputs, resident):
             value = (address + cursor).tensor(shape, dtype)
             cursor += size
         operands.append(value)
-    return (arena.tensor, *operands), region(0, cursor).tensor
+    workspace = None
+    if inline_workspace:
+        ws_start = (cursor + L.WORKSPACE_ALIGNMENT - 1) // L.WORKSPACE_ALIGNMENT * L.WORKSPACE_ALIGNMENT
+        ws_size = L.STANDALONE_WORKSPACE_BYTES
+        ws_addr = address + ws_start
+        workspace = batch.view(ws_addr.tensor((ws_size,), DT.UINT8), address=ws_addr, child=child, core=core)
+        # Reset only the deployment marker. C++ initializes the used prefix on first launch.
+        batch.workspace(ws_addr.tensor((1,), DT.UINT8), address=ws_addr, data=0, child=child, core=core)
+        rest = ws_addr + 1
+        batch.workspace(rest.tensor((ws_size - 1,), DT.UINT8), address=rest, child=child, core=core)
+        cursor = ws_start + ws_size
+    return (arena.tensor, *operands), region(0, cursor).tensor, workspace
 
 
 def prepare(batch, inputs, *, device_ids, owners, placement, pending):
@@ -106,15 +117,20 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
                 mask |= 1 << index
             else:
                 size += count
+        if not pending:
+            size = (
+                (size + L.WORKSPACE_ALIGNMENT - 1) // L.WORKSPACE_ALIGNMENT * L.WORKSPACE_ALIGNMENT
+                + L.STANDALONE_WORKSPACE_BYTES
+            )
         masks.append(mask)
         sizes.append(size)
     addresses, cleanup = allocate_frames(batch, tuple(core for _, core in slots), sizes)
     initial = FrameInputs(batch)
     plans = [
-        _initialize(initial, address, slot, device, rank, inputs, resident)
+        _initialize(initial, address, slot, device, rank, inputs, resident, inline_workspace=not pending)
         for rank, (address, slot) in enumerate(zip(addresses, slots, strict=True))
     ]
-    blocks, frames = zip(*plans, strict=True)
+    blocks, frames, workspaces = zip(*plans, strict=True)
     initial.retain(cleanup)
     outputs = {
         name: tuple(
@@ -123,7 +139,7 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
         )
         for name, offset, size in OUTPUTS
     }
-    return dict(
+    result = dict(
         frame_bytes=L.FRAME_BYTES,
         worker=batch.worker,
         batch=batch,
@@ -143,3 +159,6 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
             name: dict(frames=frames, offset=offset, nbytes=size, placement=slots) for name, offset, size in OUTPUTS
         },
     )
+    if not pending:
+        result["workspace"] = dict(zip(slots, workspaces, strict=True))
+    return result

@@ -110,6 +110,11 @@ class Backbone:
         self.core_index = {core: index for index, core in enumerate(self.cores)}
         self.windows = tuple(memory.get_base_addr(coreid=core) for core in self.cores)
         self.cursor = min(window.nbytes for window in self.windows)
+        if len(self.steps) == 40 and self.cursor < (140 << 20):
+            raise MemoryError(
+                f"40-layer DSv4.1 backbone requires the 160 MiB single-Device profile "
+                f"(application window is only {self.cursor} bytes)"
+            )
         self.peak_bytes = {}
 
     def _check_sram(self):

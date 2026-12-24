@@ -18,6 +18,7 @@ from pathlib import Path
 from simpler_setup.tools.wse.barrier_records import associate, endpoint, read_records
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 
+from ...common.topology import CORES, physical_core_id
 from ...operators.retrieval.kernels.orchestration import layout as scan_layout
 from .graph_dependencies import assert_front_branch_independence
 
@@ -28,6 +29,19 @@ def _members(devices, cores):
 
 def _ffn_group_round_count(keep_down_shards):
     return 5 + int(keep_down_shards)
+
+
+def _check_packed_down(rounds, devices, *, keep_down_shards, first_combine, cores=None):
+    assert keep_down_shards, "Combine requires K244 keep_down_shards"
+    expected = _ffn_group_round_count(keep_down_shards)
+    assert len(rounds) == expected, f"K244 expected {expected} complete Group rounds, got {len(rounds)}"
+    ordered = sorted(rounds, key=lambda barrier: barrier["last"]["epoch"])
+    selected = tuple(physical_core_id(owner) for owner in range(CORES)) if cores is None else cores
+    members = _members(devices, selected)
+    for epoch, barrier in enumerate(ordered, start=ordered[0]["last"]["epoch"]):
+        assert barrier["last"]["epoch"] == epoch, "K244 Group epochs must be consecutive"
+        assert {endpoint(event) for event in barrier["arrivals"].values()} == members, "K244 Group membership"
+    assert ordered[-1]["last"]["monotonic_ns"] <= first_combine, "Combine started before packed Down was ready"
 
 
 def _bounds(records):
@@ -302,6 +316,23 @@ def _check_dispatch(binding, layer, path, expected):
         assert epochs.keys() == groups.keys(), (epochs.keys(), groups.keys())
         for label, found in epochs.items():
             assert len(found) == groups[label][1] == max(found) - min(found) + 1, (label, found)
+    if 136 in records:
+        ffn_group = binding.bindings.records["ffn"][0]["scalars"][0]
+        ffn_rounds = [
+            barrier
+            for barrier in rounds
+            if barrier["arrivals"][0]["kind"] == "group"
+            and barrier["arrivals"][0]["group_id"] == ffn_group
+            and tasks[str(barrier["arrivals"][0]["task_id"])][0] == 244
+        ]
+        first_combine = min(begin["monotonic_ns"] for begin, _ in records[136])
+        _check_packed_down(
+            ffn_rounds,
+            binding.device_ids,
+            keep_down_shards=binding.stages["ffn"]["keep_down_shards"],
+            first_combine=first_combine,
+            cores=expected[244],
+        )
     if 138 in records:
         _ordered([(task, _bounds(records[task])) for task in (138, 134, 26)])
     return _bounds(kernels.values())

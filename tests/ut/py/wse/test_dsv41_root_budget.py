@@ -370,7 +370,7 @@ def _standalone_inputs(operator, memory, cores, resident):
     ("operator", "placement_key", "budget"),
     [
         (hc_qa, "cores", (201, 80, 1, 13)),
-        (hc_ffn, "placement", (234, 160, 1, 22)),
+        (hc_ffn, "placement", (234, 80, 1, 22)),
         (window_cache, "cores", (20, 112, 32, 21)),
         (wo_projection, "placement", (101, 80, 64, 23)),
     ],
@@ -488,15 +488,22 @@ def test_hc_ffn_resident_carriers(worker, mode, core_callable, compile_chip, mon
     try:
         chip = _build_direct_frame_chip(worker, binding, hc_ffn, 234, core_callable, monkeypatch, tmp_path)
         (root,) = binding["root_args"]
-        if mode == "shared-paired":
-            assert "bindings" not in binding
-            assert chip.func_name == hc_ffn._ENTRY
-            _check_root(root, chip, writers=160, readers=1, scalars=22)
-            assert tuple(root.tensor(160).shapes) == (6 * (1 << 20) + 768,)
-        else:
+        if mode == "three-split":
             assert "bindings" in binding
             assert chip.func_name == "aicpu_orchestration_entry"
             _check_root(root, chip, writers=80, readers=0, scalars=0)
+        else:
+            assert "bindings" not in binding
+            assert chip.func_name == hc_ffn._ENTRY
+            readers, scalars = {
+                "shared-paired": (1, 22),
+                "paired": (80, 22),
+                "three-merged": (80, 62),
+                "two-split": (160, 16),
+            }[mode]
+            _check_root(root, chip, writers=80, readers=readers, scalars=scalars)
+            if mode != "two-split":
+                assert tuple(root.tensor(80).shapes) == (6 * (1 << 20) + 768,)
     finally:
         binding["batch"].close()
 
@@ -544,6 +551,52 @@ def test_root_budget_rejects_abi_overflow(tensors, scalars):
     root = _root(tensors, scalars)
     with pytest.raises(ValueError):
         validate_root_budget(root, physical_windows=tuple(range(min(tensors, 144))))
+
+
+def test_workspace_available_bytes_respects_fixed_global_regions():
+    import threading  # noqa: PLC0415
+    from contextlib import ExitStack  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage  # noqa: PLC0415
+    from tests.st.wse.host_build_graph.dsv41.common.workspace import _available_bytes  # noqa: PLC0415
+
+    class _DummyWorker:
+        def __init__(self):
+            self._fixed_memory_lock = threading.Lock()
+            self._fixed_allocations = {}
+            self._fixed_input_ranges = set()
+
+    dummy = _DummyWorker()
+    window = SimpleNamespace(identity="core0", base=0x1000_0000, nbytes=100 << 20)
+    # 5 MiB dynamic allocation at low SRAM.
+    dummy._fixed_allocations["alloc0"] = (None, "core0", 0, 5 << 20)
+
+    # Retained fixed cache at 32 MiB (L2 main_pages/split_k pattern) must cap workspace before 32 MiB.
+    retained = storage.Reservation(dummy, [storage.Region("main_pages", (window.base + (32 << 20),), 4096)])
+    try:
+        assert _available_bytes(dummy, window) == (27 << 20)
+    finally:
+        retained.close()
+
+    # Active fixed content Image with a reader at 42 MiB (L20 retrieve/cand_pool pattern) must cap before 42 MiB.
+    image = storage.Image(dummy, [storage.Region("retrieve", (window.base + (42 << 20),), 8192)])
+    with ExitStack() as reader:
+        image.retain(dummy, reader)
+        assert _available_bytes(dummy, window) == (37 << 20)
+    image.close()
+
+    # After release, the full 95 MiB tail is available again.
+    assert _available_bytes(dummy, window) == (95 << 20)
+
+    # A retained range at the start of an earlier gap forces skipping to a larger safe later gap.
+    dummy._fixed_allocations.clear()
+    dummy._fixed_allocations["mid"] = (None, "core0", 4 << 20, 4 << 20)
+    low = storage.Reservation(dummy, [storage.Region("low", (window.base,), 4096)])
+    try:
+        assert _available_bytes(dummy, window) == (92 << 20)
+    finally:
+        low.close()
 
 
 def test_r6_r8_structural_cleanliness():

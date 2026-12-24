@@ -30,7 +30,6 @@ from ...common.orchestration.standalone import (
 )
 from ...common.tensor_transfer import Endpoint
 from ...common.topology import device_id, placement_override
-from ...common.workspace import allocate_workspaces
 from .kernels.orchestration.deploy import prepare as prepare_binding
 
 _ORCHESTRATION = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
@@ -140,7 +139,6 @@ def prepare(
             active, encode(values), device_ids=device, owners=owners, placement=placement, pending=batch is not None
         )
         if batch is None:
-            allocate_workspaces(active, result)
             _bind_standalone(result, group_id)
         return result
 
@@ -161,7 +159,6 @@ def _group_sources(sources, writers):
 
 def _standalone_operands(binding, group, *, merge=True):
     frames = binding["rank_frames"]
-    workspaces = tuple(binding["workspace"][slot].tensor for slot in binding["placement"])
     writers = dict(zip(binding["owners"], frames, strict=True))
     resident = binding["resident"]
     fields = {field: resident[name] for field, name in enumerate(_SOURCE_FIELDS) if name in resident}
@@ -180,13 +177,12 @@ def _standalone_operands(binding, group, *, merge=True):
     offsets = pack_scalars(middle, 32)
     width = 8
     rank_words = pack_scalars(roles, width)
-    inout = (*frames, *workspaces)
-    if len(inout) + len(inputs) + 2 + len(placement) + len(rank_words) + len(offsets) + len(reuse) > 256:
+    if len(frames) + len(inputs) + 2 + len(placement) + len(rank_words) + len(offsets) + len(reuse) > 256:
         width = max(1, max(roles).bit_length())
         rank_words = pack_scalars(roles, width)
     flags = mask | width << 8 | repeats << 16 | len(middle) << 24
     scalars = (group, flags, *placement, *rank_words, *offsets, *reuse)
-    return inout, inputs, scalars
+    return frames, inputs, scalars
 
 
 def _bind_standalone(binding, group):

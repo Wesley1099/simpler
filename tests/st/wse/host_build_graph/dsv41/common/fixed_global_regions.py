@@ -128,6 +128,26 @@ def reclamation_pending(worker):
         return _session(worker).unsafe
 
 
+def occupied_ranges(worker, window):
+    """Return sorted relative [start, end) ranges in window occupied by retained or active fixed regions."""
+    base = window.base
+    limit = base + window.nbytes
+    with _lock:
+        state = _claims.get(worker)
+        if state is None:
+            return ()
+        sources = [owner.index[1] for owner in state.retained]
+        sources.extend(image.index[1] for image in state.images if image.pending or image._readers)
+        sources.extend(image.index[1] for image in state.updates)
+    ranges = []
+    for intervals in sources:
+        for start, end, _ in intervals:
+            if end <= base or start >= limit:
+                continue
+            ranges.append((max(start, base) - base, min(end, limit) - base))
+    return tuple(sorted(ranges))
+
+
 def publication(worker, address):
     """Look up an existing owner, never infer successful publication from the address."""
     with _lock:
