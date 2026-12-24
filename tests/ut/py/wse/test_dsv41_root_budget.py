@@ -620,6 +620,25 @@ def test_workspace_available_bytes_respects_fixed_global_regions():
         assert _available_bytes(dummy, window, batch=batch) == (cand_offset - (5 << 20)) // 128 * 128
     tail_image.close()
 
+    # Staged batch Image not yet passed to activate_batch must also cap workspace until closed or activated.
+    class _DummyBatch:
+        def __init__(self):
+            self.worker = dummy
+            self._roles = {}
+            self._stack = ExitStack()
+
+        def callback(self, fn, *args):
+            self._stack.callback(fn, *args)
+
+    staged_batch = _DummyBatch()
+    staged_image = storage.Image(
+        dummy, [storage.Region("staged_cache", (window.base + (30 << 20),), 4096)], batch=staged_batch
+    )
+    assert _available_bytes(dummy, window, batch=staged_batch) == (25 << 20)
+    staged_batch._stack.close()
+    assert staged_image.staged is None
+    assert _available_bytes(dummy, window, batch=staged_batch) == (95 << 20)
+
 
 def test_r6_r8_structural_cleanliness():
     """Keep retired four-part containers, R1-R5 transitional shims and runtime indirection out of DSv4.1."""

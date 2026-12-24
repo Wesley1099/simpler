@@ -87,6 +87,7 @@ class _Session:
     # stay indexed only while a plan can still name them.
     retained: set = field(default_factory=set)
     images: weakref.WeakSet = field(default_factory=weakref.WeakSet)
+    staged: weakref.WeakSet = field(default_factory=weakref.WeakSet)
     updates: set = field(default_factory=set)
     unsafe: bool = False
     registrations: dict = field(default_factory=dict)
@@ -138,6 +139,7 @@ def occupied_ranges(worker, window):
             return ()
         sources = [owner.index[1] for owner in state.retained]
         sources.extend(image.index[1] for image in state.images if image.pending or image._readers)
+        sources.extend(image.index[1] for image in state.staged)
         sources.extend(image.index[1] for image in state.updates)
     ranges = []
     for intervals in sources:
@@ -210,6 +212,8 @@ class Image:
             if deferred is not None:
                 self.full_index = _index((*self.regions, deferred))
             batch.callback(self._retire_batch, weakref.ref(batch))
+            with _lock:
+                _session(worker).staged.add(self)
 
     def _check(self, worker, revision, batch=None):
         state = _session(worker)
@@ -272,7 +276,9 @@ class Image:
                 if self.pending or self.readers:
                     raise ValueError("cannot close a fixed image during a read or in-flight update")
                 self.staged = None
-                _session(worker).images.discard(self)
+                state = _session(worker)
+                state.images.discard(self)
+                state.staged.discard(self)
 
     def publish_pool(self, worker, batch, hold):
         """Adopt the single completed GM copy while its exclusive reservation is still live."""
@@ -379,6 +385,7 @@ def activate_batch(batch, images):
         for old in _affected(worker, writes):
             state.images.discard(old)
         for image in staged:
+            state.staged.discard(image)
             state.images.add(image)
             image.staged = None
             image._readers[weakref.ref(batch)] += 1

@@ -44,9 +44,8 @@ Layer 2 replay reuses its original SRAM image without copying inputs again.
 Rebind with a changed `x` must match a fresh Worker byte for byte and pass
 the original numerical checks. The combined sink and visible-slot sample
 takes the remapped path for the same-Worker rebind and the default layout
-on a fresh Worker. It matches the fresh Worker byte for byte and exceeds the original
-tolerances for `weights` and all four `slot*_result` fields. PR #3778 records
-113 of 118 fields passing for the corresponding sample.
+on a fresh Worker. It also matches the fresh Worker byte for byte and passes
+all 118 fields under the aligned C2 reference.
 
 | Layer | Cases |
 | ----- | ----- |

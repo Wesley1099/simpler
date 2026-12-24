@@ -20,6 +20,7 @@ import pytest
 from simpler import Worker
 from simpler.task_interface import CallConfig, DataType
 
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
 from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import collect, tail_fields
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_predecessor import (
@@ -30,6 +31,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.native_predecessor import 
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_layer
 from tests.st.wse.host_build_graph.dsv41.cases.conftest import dsv41_compilation_cache  # noqa: F401
+from tests.st.wse.host_build_graph.dsv41.cases.layers import context
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l2_c2_full import golden
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l2_c2_full.runner import fields, run_case
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l3_c2_reuse import golden as successor_golden
@@ -74,6 +76,7 @@ def test_whole_layer(case, remap, tmp_path, st_platform, st_device_ids, monkeypa
 
 def test_delayed_index_writer(request, tmp_path, st_platform, st_device_ids, monkeypatch):
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
+    monkeypatch.setenv("DSV41_NATIVE_EXPORT_ROOT", str(tmp_path / "delayed_index_writer" / "native"))
     monkeypatch.setenv("SIMPLER_WSE_CAPTURE_SYNC", "1")
     monkeypatch.setenv("SIMPLER_WSE_CAPTURE_MEMORY", "0")
     if "SIMPLER_WSE_MEMORY_CAPTURE_ID" not in os.environ:
@@ -86,11 +89,44 @@ def test_delayed_index_writer(request, tmp_path, st_platform, st_device_ids, mon
         chip_level=requested_chip_level(request),
         publish_delay_iters=8_388_608,
     )
-    assert evidence["sync_checked"] and evidence["functional"]["indexer"]["k_targets"] == 128
+    assert evidence["sync_checked"] and evidence["functional"]["indexer"]["cache_targets"] == 128
 
 
-class RebindPrecisionMismatch(AssertionError):
-    """Only the measured sink and visibility deviations after byte-equivalent rebinds."""
+def _owner_norm(y, gamma):
+    """HC Norm sums two 32-lane halves per owner, then the 80 owners in rank order."""
+    halves = (y * y).reshape(8, 80, 2, 32)
+    sums = np.add.accumulate(halves, axis=-1)[..., -1]
+    total = np.add.accumulate(sums[:, :, 0] + sums[:, :, 1], axis=1)[:, -1:]
+    inverse = np.float32(1) / np.sqrt(total * np.float32(1 / 5120) + np.float32(1e-20))
+    return bf16((y * inverse) * gamma)
+
+
+def _wse_reference(sample):
+    """Evaluate L2 with WSE's 80-owner mHC and HC Norm reduction order on pure CPU inputs."""
+    hc = layer_math._recipes_hc_pre_rms
+    front_gamma = sample.front[0][3]
+    norms = []
+
+    def with_owner_norm(x, pre, fn, gamma, *args, **kwargs):
+        mix = hc(x, pre, fn, gamma, *args, **kwargs)
+        if gamma is front_gamma:
+            norm = _owner_norm(mix["y"], gamma)
+            norms.append(norm)
+            mix["norm"] = norm
+        return mix
+
+    with patch.object(layer_math, "_recipes_hc_pre_rms", with_owner_norm):
+        expected = context.reference(sample)
+    (norm,) = norms
+    return expected, norm
+
+
+def _assert_checks(checks):
+    failed = {
+        run: {name: item for name, item in results.items() if not item["passed"]}
+        for run, results in checks.items()
+    }
+    assert not any(failed.values()), failed
 
 
 def _read_layer(worker, binding, expected):
@@ -107,29 +143,12 @@ def _read_replay_fields(worker, binding, expected):
     return raw
 
 
-@pytest.mark.xfail(strict=True, raises=RebindPrecisionMismatch, reason="#3866 changed sink and visibility precision")
 def test_scan_attention_replay_and_rebind(tmp_path, st_platform, st_device_ids, monkeypatch):
-    checks = _replay_and_rebind("sink-and-visible", tmp_path, st_platform, st_device_ids, monkeypatch)
-    failures = {
-        name: [(row["owner"], row["bad"]) for row in check["owners"] if not row["passed"]]
-        for name, check in checks["rebound"].items()
-        if not check["passed"]
-    }
-    if failures:
-        assert failures == {
-            "weights": [(5, 2)],
-            "slot0_result": [(0, 1189)],
-            "slot1_result": [(0, 1337)],
-            "slot2_result": [(0, 1794)],
-            "slot3_result": [(0, 1439)],
-        }
-        raise RebindPrecisionMismatch(failures)
+    _assert_checks(_replay_and_rebind("sink-and-visible", tmp_path, st_platform, st_device_ids, monkeypatch))
 
 
 def test_scan_attention_replay_changed_input_fresh(tmp_path, st_platform, st_device_ids, monkeypatch):
-    checks = _replay_and_rebind("x", tmp_path, st_platform, st_device_ids, monkeypatch)
-    failed = {run: [name for name, item in results.items() if not item["passed"]] for run, results in checks.items()}
-    assert not any(failed.values()), failed
+    _assert_checks(_replay_and_rebind("x", tmp_path, st_platform, st_device_ids, monkeypatch))
 
 
 def _replay_and_rebind(change, tmp_path, st_platform, st_device_ids, monkeypatch):
@@ -140,7 +159,7 @@ def _replay_and_rebind(change, tmp_path, st_platform, st_device_ids, monkeypatch
         monkeypatch.setenv("SIMPLER_WSE_MEMORY_CAPTURE_ID", uuid.uuid4().hex)
     case = "l2_c2_full"
     inputs = golden.make_inputs(case)
-    expected = golden.reference(inputs)
+    expected = context.reference(inputs)
     built = program.build(build_dir=tmp_path / "build")
     execute = program._execute
 
@@ -187,7 +206,7 @@ def _replay_and_rebind(change, tmp_path, st_platform, st_device_ids, monkeypatch
             inputs,
             attention=dict(inputs.attention, sink=inputs.attention["sink"] + np.float32(0.125), visible=visible),
         )
-    changed_expected = golden.reference(sample)
+    changed_expected, changed_norm = _wse_reference(sample)
     worker_options = dict(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0])
     with Worker(**worker_options) as worker:
         worker.init()
@@ -226,6 +245,9 @@ def _replay_and_rebind(change, tmp_path, st_platform, st_device_ids, monkeypatch
             try:
                 with pytest.raises(ValueError, match="no longer live"):
                     prior.stages["scan_attention"].producer.require_live()
+                shards = rebound.stages["front"]["hc"].output_endpoints["norm"]
+                actual_norm = np.concatenate([read(worker, shards[i], "bf16", (8, 64)) for i in range(80)], axis=1)
+                np.testing.assert_array_equal(actual_norm, changed_norm, err_msg="L2 rebind HC Norm")
                 changed_actual, changed_raw = _read_layer(worker, rebound, changed_expected)
             finally:
                 rebound.batch.close()
@@ -235,6 +257,9 @@ def _replay_and_rebind(change, tmp_path, st_platform, st_device_ids, monkeypatch
         worker.init()
         fresh = deploy(worker, sample)
         try:
+            shards = fresh.stages["front"]["hc"].output_endpoints["norm"]
+            actual_norm = np.concatenate([read(worker, shards[i], "bf16", (8, 64)) for i in range(80)], axis=1)
+            np.testing.assert_array_equal(actual_norm, changed_norm, err_msg="L2 fresh HC Norm")
             fresh_actual, fresh_raw = _read_layer(worker, fresh, changed_expected)
         finally:
             fresh.batch.close()
