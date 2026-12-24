@@ -51,7 +51,7 @@ unsigned deliver_cache(
         if (primary) __builtin_trap();
         return 0;
     }
-    auto pair = wse::init_group(args, sparse_attn_layout::PAIR_GROUP + (role & 1));
+    auto pair = wse::init_group(args, static_cast<unsigned>(args[sparse_attn_layout::FIELDS + 1]) >> 8);
     pipe_sync();
     pair.sync();
     const auto *table = primary ? sparse_tensor<peer::Endpoint>(args[8]) : nullptr;
@@ -129,7 +129,7 @@ static void execute_sparse_attn_native(int64_t *args) {
     auto *query_src = meta[0] ? sparse_tensor<BF>(args[1]) : nullptr;
     if (query_src && !meta[1]) __builtin_trap();
     auto block = wse::init_block_group(args);
-    auto barrier = wse::init_group(args, args[FIELDS + 1]);
+    auto barrier = wse::init_group(args, args[FIELDS + 1] & 255);
     const unsigned rank = args[FIELDS], pe = get_pe_id(args);
     const bool paged = meta[2] == 2, reuse = meta[2] == 1;
     const unsigned root = meta[2] ? (meta[6] >> 3) & 7 : 0;

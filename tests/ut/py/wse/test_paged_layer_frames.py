@@ -17,6 +17,7 @@ import pytest
 from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import validate_c1_layout, verify_retained
 from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS
 from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import Region, Reservation, check_frame_writes
+from tests.st.wse.host_build_graph.dsv41.common.topology import physical_core_id
 
 
 class WorkerTag:
@@ -45,7 +46,7 @@ def test_internal_frame_ownership():
 def test_candidate_root_identity():
     pool = [
         SimpleNamespace(
-            child=i // 30, core=i % 30, device_id=3 - i // 30, nbytes=8196, address=SimpleNamespace(base=1024)
+            child=0, core=physical_core_id(i), device_id=0, nbytes=8196, address=SimpleNamespace(base=1024)
         )
         for i in range(120)
     ]

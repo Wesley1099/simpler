@@ -18,10 +18,10 @@ from simpler.task_interface import CallConfig
 
 from .....common import fixed_global_regions as storage
 from .....common import host_binding
-from .....common.deployment import require_die
 from .....common.fixed_global_regions import reclamation_pending
 from .....common.index_traffic import trace_handoff
 from .....common.tensor_transfer import Endpoint
+from .....common.topology import FA_GROUPS, device_id, physical_core_id
 from .....layers.l0_swa.kernels.orchestration.deploy import validate_stage_placements
 from .....layers.l20_c1_full import program as l20_program
 from .....layers.l24_c1_reindex import program as l24_program
@@ -61,7 +61,8 @@ def _trace_attention(binding, layer, fa, selection, producer):
     selected, records = {}, {}
     for key, source in selection.items():
         fields = fa["endpoints"][key]
-        owner = source.child * 30 + source.core
+        token, half, lane = key
+        owner = FA_GROUPS[2 * token + half][lane]
         if not host_binding.same_span(fields["selection"], source):
             raise ValueError(f"L{layer} attention selection differs from its producer")
         selected[owner] = source
@@ -79,17 +80,21 @@ def _resident(binding):
     }
 
 
+def _memories(worker, device_ids):
+    return (worker.device_memory(),)
+
+
 def _preflight(worker, device_ids, ledger):
-    memories = require_die(worker, device_ids)
+    memories = _memories(worker, device_ids)
     writes = []
     for entry in ledger:
         for owner in entry["owners"]:
-            child, core = divmod(owner, 30)
-            window = memories[child].get_base_addr(coreid=core)
+            core = physical_core_id(owner)
+            window = memories[0].get_base_addr(coreid=core)
             writes.append(
                 (
-                    f"L{entry['layer']}.{entry['stage']}[{child},{core}]",
-                    Endpoint(window + entry["offset"], entry["nbytes"], child, core, device_ids[child]),
+                    f"L{entry['layer']}.{entry['stage']}[0,{core}]",
+                    Endpoint(window + entry["offset"], entry["nbytes"], 0, core, device_ids[0]),
                 )
             )
     host_binding.validate(memories, device_ids, live=(), writes=writes)
@@ -138,7 +143,7 @@ def deploy(
     *,
     built,
     build_dir,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
     global_offset=160 * 1024 * 1024,
     config=None,
     pto_isa_root=None,
@@ -146,6 +151,7 @@ def deploy(
 ):
     if tuple(sorted(inputs)) != (20, 24, 25):
         raise ValueError("the resident case requires original layers 20, 24 and 25")
+    devices = (device_id(worker, device_ids),)
     placements = _layer_placements(stage_placements)
     values = {layer: dict(sample if isinstance(sample, dict) else vars(sample)) for layer, sample in inputs.items()}
     for layer, sample in values.items():
@@ -160,8 +166,8 @@ def deploy(
     if values[20]["attention"]["pool"].shape != (CONTEXT, 320) or values[20]["attention"]["table"].shape != (PAGES,):
         raise ValueError("the resident cache requires 1024 rows and eight main pages")
     stage_offsets, ledger, _ = allocate(values[20])
-    _preflight(worker, tuple(device_ids), ledger)
-    binding = Binding(worker, tuple(device_ids), allocation_ledger=ledger)
+    _preflight(worker, devices, ledger)
+    binding = Binding(worker, devices, allocation_ledger=ledger)
     with ExitStack() as retained:
         try:
             _launch(
@@ -300,7 +306,7 @@ def _launch(
             pool_bytes=selected["pool"]["nbytes"],
         )
     )
-    memories = require_die(worker, device_ids)
+    memories = _memories(worker, device_ids)
     for entry in binding.gm_ledger:
         if (
             entry["end"] < entry["start"]

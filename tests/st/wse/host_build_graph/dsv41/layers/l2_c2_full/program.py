@@ -7,18 +7,16 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Build the L2 C2 decode layer and issue one native four-Device invocation."""
+"""Build the L2 C2 decode layer and submit it once on the executing Device."""
 
 import logging
 from pathlib import Path
 
-from simpler.task_interface import ChipCallable
 from simpler.wse import SramBinding
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common import fixed_global_regions, indexer_qw
-from ...common.deployment import require_die
 from ...common.indexer_build import qw_children
 from ...operators.c2_compressor import program as compressor
 from ...operators.k import program as index_key
@@ -76,20 +74,14 @@ def _compile(binding):
     header = binding.bindings.generate(root, namespace="l2_bindings")
     front = mla_program.binding_header(binding.stages["front"], header.parent / "front_bindings")
     children = layer_children(descriptor, binding.bindings, header, binding.built["children"])
-    source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
+    source = Path(__file__).parent / "kernels/orchestration" / ("orchestration.cpp")
     binary = KernelCompiler(descriptor.platform).compile_orchestration(
         "host_build_graph",
         str(source),
         build_dir=str(header.parent),
         extra_include_dirs=[str(header.parent), str(front.parent)],
     )
-    return ChipCallable.build(
-        signature=binding.bindings.signature(),
-        func_name="aicpu_orchestration_entry",
-        config_name="aicpu_orchestration_config",
-        binary=binary,
-        children=children,
-    )
+    return binding.bindings.build_callable(binary, children)
 
 
 def _prepare(binding, inputs, sources, placement):
@@ -113,7 +105,6 @@ def _prepare(binding, inputs, sources, placement):
         front,
         scan_plan=placement,
         device_ids=binding.device_ids,
-        q_placement=placement.q_placement,
         group_ids=(3, 4),
     )
     binding.stages.update(
@@ -160,13 +151,10 @@ def _execute(binding, prepared, handle, *, config=None):
     if config is None:
         config = binding.config_for("layer")
 
-    def root(orch, _args, _config):
-        orch.submit_next_level_group(handle, prepared.tasks, config, workers=list(range(4)))
-
     cache_producers.begin_updates(cache)
     run = None
     try:
-        run = prepared.batch.launch(root)
+        run = prepared.batch.launch(handle, prepared.tasks[0], config)
         prepared.submitted = run
         cache_producers.submitted(cache, run)
         binding.complete(run, retry_timeout=True)
@@ -185,7 +173,8 @@ def _execute(binding, prepared, handle, *, config=None):
 
 def _prepare_and_run(binding, inputs, placement):
     worker = binding.worker
-    sources = edge.reserve_sources(binding, inputs, require_die(worker, binding.device_ids))
+    memories = (worker.device_memory(),)
+    sources = edge.reserve_sources(binding, inputs, memories)
     with SramBinding(worker) as batch:
         binding.batch = batch
         batch.callback(sources.release)
@@ -208,7 +197,7 @@ def deploy(
     *,
     built,
     build_dir,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
     global_offset=160 * MIB,
     config=None,
     stage_placements=None,
@@ -231,6 +220,7 @@ def deploy(
         config=config,
         pto_isa_root=pto_isa_root,
         stage_placements={k: v for k, v in placements.items() if k not in ("scan", "q", "attention")},
+        extra_placements=((placement.q_placement, placement.receiver_core_ids)),
     )
     binding.layer_contract = dict(index_cache_basis=indexer_qw.index_cache_basis(options))
     with deployment(binding):

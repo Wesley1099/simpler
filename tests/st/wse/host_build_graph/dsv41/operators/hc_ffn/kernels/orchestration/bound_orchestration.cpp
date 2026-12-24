@@ -8,18 +8,14 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#pragma once
-
-#include "orchestration/native_arguments.h"
-#include "orchestration/composition.h"
-#include "indexer_exchange.h"
+#include "deploy.h"
 #include "bindings.h"
 
-namespace dsv41::indexer {
-inline constexpr int RootWindows = 4 * 30;
-static_assert(RootWindows <= CHIP_MAX_TENSOR_ARGS);
-inline void validate(const ChipTaskArgs &args) {
-    if (args.tensor_count() != RootWindows || args.scalar_count())
-        throw std::invalid_argument("Indexer root requires all 120 physical windows");
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
+    return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
-}  // namespace dsv41::indexer
+
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
+    dsv41::orchestration::Composition graph;
+    dsv41::hc_ffn::deploy(graph, *native_bindings::hc_ffn(root));
+}

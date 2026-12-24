@@ -22,6 +22,7 @@ from simpler_setup.tools.wse.barrier_records import associate, endpoint, read_re
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 
 from ...common.exchange.native import upload
+from ...common.topology import DEVICE_CORES
 from .dispatch_counts import capture_counts
 from .native_validation import read
 
@@ -39,49 +40,44 @@ class Stage:
 
 
 def decode(record, role, child, devices):
+    assert child == 0 and len(devices) == 1, f"{role} requires single-Device L2 capture"
     scalars, tensors = record["scalars"], record["tensors"]
     if not scalars:
         assert not tensors, f"{role} has no native placement"
         return None
 
     def row(count, first):
-        result = tuple((scalars[first + i // 12] >> (5 * (i % 12))) & 31 for i in range(count))
-        assert len(set(result)) == count and all(site < 30 for site in result), f"{role} invalid Core placement"
+        result = tuple((scalars[first + i // 8] >> (8 * (i % 8))) & 0xFF for i in range(count))
+        assert len(set(result)) == count and all(site < 144 for site in result), f"{role} invalid Core placement"
         return result
 
     if role in ("idx_qb", "idx_post", "qb", "post"):
         count, phase, kernel = scalars[:3]
         assert phase == (2 if role.endswith("post") else 1)
-        assert len(scalars) in (6, 11)
-        if len(scalars) == 11:
-            assert count == 30 and phase == 2 and tuple(scalars[7:]) == tuple(devices)
-        stage = Stage(
-            role, kernel, row(count, 3), scalars[6] if len(scalars) == 11 else None, 2 if len(scalars) == 11 else 0
-        )
+        stage = Stage(role, kernel, row(count, 3))
         expected = [(core, tag) for core in stage.sites for tag in (2, 0, 0)]
     elif role in ("idx_weights", "weights"):
-        assert len(scalars) == 20 and scalars[:2] == [20, 0] and tuple(scalars[4:8]) == tuple(devices)
-        stage = Stage(role, scalars[2], row(20, 8 + 3 * child), scalars[3], 3)
+        count, kernel, group = scalars[0], scalars[2], scalars[3]
+        stage = Stage(role, kernel, row(count, 4), group, 3)
         expected = [(core, tag) for core in stage.sites for tag in (2, 0)]
     elif role == "key":
-        assert child == 0
         if len(scalars) == 4:
             stage = Stage(role, 0, row(1, 1))
             expected = [(stage.sites[0], tag) for tag in (0,) * 5 + (2,) * 5]
         else:
-            assert len(scalars) == 11 and scalars[0] == 8 and scalars[6] == 0
-            stage = Stage(role, scalars[5], row(8, 8), scalars[4], 3)
+            stage = Stage(role, scalars[5], row(scalars[0], 6), scalars[4], 3)
             expected = [(core, tag) for core in stage.sites for tag in (2, 0)]
     elif role == "qa":
-        assert len(scalars) == 6 and scalars[0] == child
-        n = (10 * scalars[2] + 3 - child) // 4
+        n = 10 * scalars[2]
         stage = Stage(role, 14, row(n, 3))
-        expected = [(stage.sites[i % n], tag) for tag in (2, 0) for i in range(20)]
+        expected = [(stage.sites[i % n], tag) for tag in (2, 0) for i in range(80)]
     else:
-        assert len(scalars) == 24 and tuple(scalars[4:8]) == tuple(devices)
-        count = scalars[8 + child]
-        stage = Stage(role, scalars[0], row(count, 12 + 3 * child), scalars[1], 2)
-        mask = scalars[3]
+        mask_words = (DEVICE_CORES + 63) // 64
+        header_words = 4 + mask_words
+        count = scalars[3]
+        assert len(scalars) == header_words + (count + 7) // 8, f"{role} wrong scalar count"
+        stage = Stage(role, scalars[0], row(count, header_words), scalars[1], 2)
+        mask = sum(scalars[4 + word] << (64 * word) for word in range(mask_words))
         assert mask >> count == 0
         expected = [(core, 0) for i, core in enumerate(stage.sites) if mask & (1 << i)]
         assert all(t["shapes"][0] % (ENDPOINT.size * scalars[2]) == 0 for t in tensors)

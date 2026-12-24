@@ -27,7 +27,7 @@ from simpler.worker import RunReclamationUnconfirmed
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from . import fixed_global_regions as storage
-from .host_binding import core_words, pack_cores, registering
+from .host_binding import core_words, physical_core_words, registering
 from .peer_binding import _shared_home, prepare_publications, sram_visible
 
 MAX_BATCH = 80
@@ -43,7 +43,7 @@ class Endpoint:
 
     def __post_init__(self):
         if (
-            not 0 <= self.child < 4
+            self.child != 0
             or type(self.core) is not int
             or self.core < 0
             or self.nbytes <= 0
@@ -218,7 +218,7 @@ class Plan:
                     invocation.add_tensor(source, TensorArgType.INPUT)
                     invocation.add_tensor(target, TensorArgType.INOUT)
                     chosen.append(core)
-                cores = pack_cores(chosen, capacity=MAX_BATCH, distinct=False)
+                cores = physical_core_words(chosen, capacity=MAX_BATCH, distinct=False)
                 for value in (len(batch), phase, *cores):
                     invocation.add_scalar(value)
                 for dependency in dependencies:
@@ -228,7 +228,7 @@ class Plan:
                 count_handles.append(handles[len(batch)])
             # Native grouped submission accepts one handle per member.
             if any(value != count_handles[0] for value in count_handles):
-                raise ValueError("transfer group batch widths must match across selected Devices")
+                raise ValueError("transfer group batch widths must match on the selected Device")
             completions.append(orch.submit_next_level_group(count_handles[0], args, config, workers=workers))
         return tuple(completions)
 
@@ -249,7 +249,9 @@ class Plan:
 
 def _groups(operations):
     # Group each equal-width batch by Device; every ready member submits together.
-    local = {child: operations.get(child, []) for child in range(4)}
+    if any(child != 0 for child in operations):
+        raise ValueError("tensor transfers must target the selected Device")
+    local = {0: operations.get(0, [])}
     groups = []
     for first in range(0, max(map(len, local.values()), default=0), MAX_BATCH):
         by_width = {}
@@ -266,7 +268,7 @@ def _validate_edges(edges, memories, devices):
     for edge in edges:
         for endpoint in (edge.source, edge.target):
             if endpoint.device_id != devices[endpoint.child]:
-                raise ValueError("endpoint physical Device differs from its L3 child binding")
+                raise ValueError("endpoint physical Device differs from the selected Device")
             location = (endpoint.child, endpoint.core)
             if location not in windows:
                 windows[location] = memories[endpoint.child].get_base_addr(coreid=endpoint.core)
@@ -310,17 +312,17 @@ def prepare(
     memories,
     *,
     global_offset,
-    device_ids=(0, 1, 2, 3),
+    device_ids=(0,),
     grant_allocator=None,
     permit=None,
     generation=None,
 ):
     """Bind source spans and reserve disjoint home-GM pages for invisible readers."""
-    if global_offset < 0 or global_offset % 64 or len(memories) != 4:
-        raise ValueError("resident transfer requires four home-GM views and aligned storage")
+    if global_offset < 0 or global_offset % 64 or len(memories) != 1:
+        raise ValueError("resident transfer requires one home-GM view and aligned storage")
     devices = tuple(device_ids)
-    if len(devices) != 4 or len(set(devices)) != 4:
-        raise ValueError("resident transfers require four distinct physical Devices")
+    if len(devices) != 1:
+        raise ValueError("resident transfers require one physical Device")
     edges = tuple(edges)
     publications, consumptions = {}, {}
     snapshots = {}

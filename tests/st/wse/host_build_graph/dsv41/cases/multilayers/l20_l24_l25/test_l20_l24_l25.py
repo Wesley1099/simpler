@@ -9,7 +9,6 @@
 
 """Run the original whole-chain case on the caller's serialized WSE resource."""
 
-import os
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -24,8 +23,9 @@ from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.runner im
     selection_source,
     verify_selection,
 )
-from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS
+from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS, expert_owners
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id, interleaved_owner
 from tests.st.wse.host_build_graph.dsv41.layers.l20_c1_full import program as l20
 from tests.st.wse.host_build_graph.dsv41.layers.l24_c1_reindex import program as l24
 from tests.st.wse.host_build_graph.dsv41.layers.l25_c1_reuse import program as l25
@@ -35,7 +35,7 @@ pytestmark = [
     pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(4, aligned=True),
+    pytest.mark.device_count(1),
 ]
 
 
@@ -180,10 +180,10 @@ def _check_page_and_selection_lifetime(chain, inputs):
     published.selection.verify(worker, producer.device_ids, incoming)
 
 
-def test_l20_l24_l25(request, wse_layer_worker, st_device_ids):
-    work = Path(os.environ["DSV41_MULTI_WORK"]) / "l20_l24_l25"
+def test_l20_l24_l25(request, wse_chain_worker, st_device_ids, wse_chain_work):
+    work = wse_chain_work / "l20_l24_l25"
     chain, inputs, expected, *_ = run_with_worker(
-        wse_layer_worker,
+        wse_chain_worker,
         "l20_l24_l25",
         work,
         chip_level=requested_chip_level(request),
@@ -201,7 +201,7 @@ def test_l20_l24_l25(request, wse_layer_worker, st_device_ids):
     del options["index_history_basis"]
     with pytest.raises(ValueError, match="index K history"):
         l20.deploy(
-            wse_layer_worker,
+            wse_chain_worker,
             dict(vars(inputs[20]), options=options),
             built=producer.built,
             build_dir=producer.build_dir,
@@ -210,7 +210,7 @@ def test_l20_l24_l25(request, wse_layer_worker, st_device_ids):
     changed = dict(inputs[24].options, li_hadamard_transpose=np.zeros((128, 128), "<u2"))
     with pytest.raises(ValueError, match="index K history"):
         l24.deploy(
-            wse_layer_worker,
+            wse_chain_worker,
             dict(vars(inputs[24]), options=changed, incoming=consumer.resident_inputs),
             built=consumer.built,
             build_dir=consumer.build_dir,
@@ -225,31 +225,30 @@ def test_l20_l24_l25(request, wse_layer_worker, st_device_ids):
             assert not measure_owner(changed, zeros, atol=atol, rtol=rtol, max_nrms=0.008)["passed"]
 
 
-def test_remapped_multilayer_outputs(request, wse_layer_worker, st_device_ids):
+def test_remapped_multilayer_outputs(request, wse_chain_worker, st_device_ids, wse_chain_work):
+    cores = tuple(physical_core_id(owner) for owner in range(CORES))
+    remapped = (143, *cores[1:])
     placements = {
         layer: {
-            "wo_projection": tuple(tuple((layer + child + 7 * b) % 30 for b in range(20)) for child in range(4)),
-            "gate": tuple(tuple((layer + child + 7 * b) % 30 for b in range(30)) for child in range(4)),
-            "ffn": tuple(tuple((layer + child - b) % 30 for b in range(30)) for child in range(4)),
+            "wo_projection": tuple(remapped[(7 * owner + layer) % CORES] for owner in range(CORES)),
+            "gate": remapped,
+            "ffn": tuple(cores[(layer - owner) % CORES] for owner in range(CORES)),
         }
         for layer in (20, 24, 25)
     }
     chain, *_ = run_with_worker(
-        wse_layer_worker,
+        wse_chain_worker,
         "l20_l24_l25",
-        Path(os.environ["DSV41_MULTI_WORK"]) / "remapped",
+        wse_chain_work / "remapped",
         device_ids=st_device_ids,
         chip_level=requested_chip_level(request),
         stage_placements=placements,
     )
     request.addfinalizer(lambda: _check_release(chain))
-    for layer, rows in placements.items():
+    for layer, layouts in placements.items():
         stages = chain.layers[layer].stages
-        for child in range(4):
-            assert (
-                tuple(core for c, core in stages["wo_projection"]["placement"] if c == child)
-                == rows["wo_projection"][child]
-            )
-            for stage in ("gate", "ffn"):
-                owners = stages[stage]["owners"]
-                assert tuple(owner % 30 for owner in owners if owner // 30 == child) == rows[stage][child]
+        assert tuple(core for _, core in stages["wo_projection"]["placement"]) == tuple(
+            layouts["wo_projection"][interleaved_owner(rank)] for rank in range(80)
+        )
+        for stage in ("gate", "ffn"):
+            assert stages[stage]["owners"] == expert_owners(placement=layouts[stage])

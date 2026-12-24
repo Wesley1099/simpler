@@ -13,66 +13,55 @@
 #include <stdexcept>
 #include <vector>
 #include "../../../../common/orchestration/composition.h"
+
 namespace dsv41::hc_ffn {
 #include "layout.h"
-inline constexpr unsigned Tensors = 20 + 60, Scalars = 6 + 80;
+inline constexpr unsigned Owners = 80, Tensors = 4 * Owners;
 
-// Each rank word gives the physical owner and the three incoming peer transfers.
-inline void deploy(const ChipTaskArgs &args) {
-    if (args.tensor_count() != Tensors || args.scalar_count() != Scalars) throw std::invalid_argument("HC FFN ABI");
-    const unsigned child = args.scalar<unsigned>(0), id = args.scalar<unsigned>(5);
-    unsigned devices[4];
-    for (unsigned i = 0; i < 4; ++i)
-        devices[i] = args.scalar<unsigned>(1 + i);
-    if (child >= 4 || devices[child] != rt_wse_device_id() || id >= 8)
-        throw std::invalid_argument("HC FFN placement/Group");
-
-    std::array<CoreTaskArgs, 20> blocks;
-    std::array<simpler::hbg::Tensor, Tensors> views;
-    std::array<bool, 120> seen{};
-    std::vector<wse::GroupEndpoint> members;
-    WseLaunchSpec launch;
-    launch.thread_num = 4;
-    launch.group_ids = {id};
-    unsigned slot = 0;
-    for (unsigned rank = 0; rank < 80; ++rank) {
-        const unsigned word = args.scalar<unsigned>(6 + rank), owner = word & 255, mask = word >> 8;
-        if (owner >= seen.size() || seen[owner] || mask >= 8) throw std::invalid_argument("HC owner");
-        seen[owner] = true;
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({devices[owner / 30], owner % 30, pe});
-        if (owner / 30 != child) continue;
-        if (slot >= blocks.size()) throw std::invalid_argument("HC Block count");
-        auto &block = blocks[slot];
-        auto &frame = views[slot];
-        frame = args.tensor(slot).ref();
-        frame.manual_dep = true;
-        block.add_inout(frame);
-        unsigned extent = layout::INPUTS;
-        constexpr unsigned bytes[] = {4096, 1024, 768};
-        for (unsigned field = 0; field < 3; ++field) {
-            const auto index = 20 + 3 * slot + field;
-            auto &source = views[index];
-            source = args.tensor(index).ref();
-            if (!source.is_contiguous || source.nbytes() != bytes[field] ||
-                source.dtype != (field == 2 ? DataType::FLOAT32 : DataType::BFLOAT16))
-                throw std::invalid_argument("HC activation");
-            if (mask & (1u << field)) extent += bytes[field];
-            source.manual_dep = true;
-            block.add_input(source);
-        }
-        if (frame.nbytes() != extent || frame.dtype != DataType::UINT8 || !frame.is_contiguous)
-            throw std::invalid_argument("HC frame");
-        block.add_scalar(rank, devices[child], id, mask);
-        launch.placement.emplace_back(owner % 30);
-        launch.block_args.push_back(&block);
-        ++slot;
-    }
-    if (slot != blocks.size()) throw std::invalid_argument("HC local Block count");
-    orchestration::define_group(id, members, true);
-    CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(20);
-    invocation.launch_spec.set_require_sync_start(true);
-    orchestration::submit(234, invocation, launch);
+inline orchestration::Tasks deploy(
+    orchestration::Composition &graph, const orchestration::RootViewArguments &args,
+    const orchestration::Tasks &incoming = {}
+) {
+    return graph.call(
+        args,
+        [&](const ChipTaskArgs &) {
+            if (args.tensor_count() != Tensors || args.scalar_count() != 1 + Owners)
+                throw std::invalid_argument("invalid HC FFN stage views");
+            const auto device = rt_wse_device_id(), id = args.scalar<unsigned>(0);
+            if (id >= WSE_GROUP_COUNT) throw std::invalid_argument("invalid HC FFN Group");
+            std::vector<wse::GroupEndpoint> members;
+            std::vector<CoreTaskArgs> blocks(Owners);
+            std::vector<std::array<Tensor, 4>> views(Owners);
+            WseLaunchSpec launch;
+            launch.thread_num = 4;
+            launch.group_ids = {id};
+            for (unsigned rank = 0; rank < Owners; ++rank) {
+                const unsigned word = args.scalar<unsigned>(1 + rank);
+                const unsigned core = word & 255u, mask = word >> 8;
+                if (mask >= 8) throw std::invalid_argument("invalid HC FFN peer mask");
+                for (unsigned pe = 0; pe < 4; ++pe)
+                    members.push_back({device, core, pe});
+                auto &v = views[rank];
+                v[0] = args.tensor(rank).ref();
+                for (unsigned field = 0; field < 3; ++field)
+                    v[field + 1] = args.tensor(Owners + 3 * rank + field).ref();
+                for (auto &field : v)
+                    field.manual_dep = true;
+                auto &block = blocks[rank];
+                block.add_inout(v[0]);
+                block.add_input(v[1], v[2], v[3]);
+                block.add_scalar(rank, device, id, mask);
+                launch.placement.emplace_back(core);
+                launch.block_args.push_back(&block);
+            }
+            orchestration::define_group(id, members, true);
+            CoreTaskArgs invocation;
+            invocation.launch_spec.set_block_num(blocks.size());
+            invocation.launch_spec.set_require_sync_start(true);
+            orchestration::submit(234, invocation, launch);
+        },
+        incoming
+    );
 }
+
 }  // namespace dsv41::hc_ffn

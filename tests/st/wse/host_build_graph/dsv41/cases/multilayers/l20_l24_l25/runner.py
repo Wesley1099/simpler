@@ -12,6 +12,7 @@
 import json
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from simpler.task_interface import CallConfig
@@ -22,15 +23,17 @@ from ....common.host_binding import same_span, tensor_endpoint
 from ....multilayers.l20_l24_l25 import program
 from ....operators.ffn import program as ffn_program
 from ...common.combine import verify_combine
+from ...common.dispatch_counts import host_counts
 from ...common.layer_outputs import (
+    audit_layer_arguments,
     collect,
-    deploy_checked,
     measure_owner,
     tail_fields,
     verify_c1_fetch,
     verify_candidate_pool,
     verify_indexer,
 )
+from ...common.measurement import collect as measure_host
 from ...common.native_validation import read, scan_roles, verify_full_scan, verify_scan_sources
 from ...common.task_barrier import check_layer
 from ...layers.l20_c1_full.application import candidate_pool
@@ -133,8 +136,6 @@ def verify_selection(binding, token, stripe):
 def verify_resident(binding, inputs):
     """Check the exact views wired between the three native programs."""
     l20, l24, l25 = (binding.layers[layer] for layer in (20, 24, 25))
-    for number, layer in binding.layers.items():
-        verify_combine(layer, inputs[number].remote_expert_outputs, layer.actual_roots)
     for source, target in ((l20, l24), (l24, l25)):
         operands = target.stages["front"]["hc"]["operands"]
         for name in ("x", "pre_mix"):
@@ -146,14 +147,15 @@ def verify_resident(binding, inputs):
     assert verify_scan_sources(binding.worker, scan, l20.outputs["index_cache"]) > 0
     pages = inputs[20].index["history"][0]
     for token, group in enumerate(LI_GROUPS):
-        child = token // 2
+        child = 0
         memory = binding.worker.device_memory(worker_id=child)
         for stripe, owner in enumerate(group):
             if 0 < stripe < 10:
                 verify_selection(binding, token, stripe)
-            args = scan.task_args[child]
-            first = 5 * (15 * (token % 2) + stripe)
-            location = dict(child=child, core=owner % 30, device_id=binding.device_ids[child])
+            args = scan.task_args
+            first = 5 * (15 * token + stripe)
+            core = scan.frames[token, stripe].site[1]
+            location = dict(child=child, core=core, device_id=binding.device_ids[child])
             local = tensor_endpoint(args.tensor(first + 4), memory, **location)
             assert same_span(local, l20.outputs["cand_pool"][owner])
             if (token, stripe) in scan.cache_sources:
@@ -167,11 +169,10 @@ def verify_resident(binding, inputs):
     pool = l20.outputs["main_cache"]["pool"]
     for layer in (l20, l24, l25):
         fa = layer.stages["attention"]
-        for child, args in enumerate(fa["tasks"]):
-            native = pool["home_tensors"][child]
-            actual = args.tensor(80)
-            assert actual.buffer == native.buffer and actual.byte_offset == native.byte_offset == pool["global_offset"]
-            assert tuple(actual.shapes) == tuple(pool["shape"])
+        native = pool["home_tensors"][0]
+        actual = fa["tasks"].tensor(320)
+        assert actual.buffer == native.buffer and actual.byte_offset == native.byte_offset == pool["global_offset"]
+        assert tuple(actual.shapes) == tuple(pool["shape"])
         readers = {key: row["pages"] for key, row in fa["endpoints"].items() if "pages" in row}
         assert set(readers) == set(l24.resident_inputs["page_bindings"])
         for key, ep in readers.items():
@@ -179,6 +180,34 @@ def verify_resident(binding, inputs):
         producer = l20 if layer is l20 else l24
         for key, row in fa["endpoints"].items():
             assert same_span(row["selection"], producer.outputs["selection_fa"][key])
+
+
+def _deploy_chain(worker, inputs, **kwargs):
+    submit = worker.submit
+    captures = []
+
+    def observe(handle, args, config):
+        captures.append((config.output_prefix, args))
+        return submit(handle, args, config)
+
+    with patch.object(worker, "submit", side_effect=observe):
+        binding = program.deploy(worker, inputs, **kwargs)
+    assert len(captures) == len(binding.runs) == 3
+    for (number, layer), (prefix, args) in zip(binding.layers.items(), captures, strict=True):
+        assert tuple(layer.runs) == (layer.completion,) and layer.completion.finalized
+        assert prefix == layer.capture_prefix + "-layer"
+        capture = Path(prefix)
+        graph = json.loads((capture / "deps.json").read_text())
+        calendar = json.loads((capture / "calendar.json").read_text())
+        assert len(calendar["cores"]) == 144
+        assert 120 <= sum(bool(steps) for steps in calendar["cores"]) <= 144
+        for kernel, width in ((134, 80), (136, 80)):
+            (task,) = (stage for stage in graph["tasks"] if stage["kernel_ids"][0] == kernel)
+            assert task["block_num"] == width
+        assert sum(stage["kernel_ids"][0] == 138 for stage in graph["tasks"]) == (number != 25)
+        audit_layer_arguments(layer, args)
+        verify_combine(layer, inputs[number].remote_expert_outputs, (args,))
+    return binding
 
 
 def run_with_worker(
@@ -191,9 +220,9 @@ def run_with_worker(
     built=None,
     config=None,
     pto_isa_root=None,
-    device_ids=(0, 1, 2, 3),
+    device_ids=None,
 ):
-    """Execute one original case using the caller's exclusive four-Device Worker."""
+    """Execute one original case using the caller's exclusive Worker."""
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     inputs = context_1k.make_inputs(case)
@@ -206,17 +235,20 @@ def run_with_worker(
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
     config.enable_dep_gen = True
-    binding = deploy_checked(
-        program.deploy,
-        worker,
-        inputs,
-        built=built,
-        stage_placements=stage_placements,
-        build_dir=work / "build",
-        config=config,
-        pto_isa_root=pto_isa_root,
-        device_ids=device_ids,
-    )
+    with measure_host(work):
+        binding = _deploy_chain(
+            worker,
+            inputs,
+            built=built,
+            stage_placements=stage_placements,
+            build_dir=work / "build",
+            config=config,
+            pto_isa_root=pto_isa_root,
+            device_ids=device_ids,
+        )
+    host = host_counts(work / "measurement.json")
+    assert host["host_submissions"] == 3
+    assert host["grouped"] == host["singles"] == 0 and host["h2d_calls"] > 0
     specs = fields(binding, expected)
     actual = collect(worker, binding, expected, specs=specs)
     checks = check(case, actual, expected)

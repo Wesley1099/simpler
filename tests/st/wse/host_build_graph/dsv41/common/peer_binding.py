@@ -318,7 +318,7 @@ class Publications:
 
 def _validate_source(source, memories, devices):
     if source.device_id != devices[source.child]:
-        raise ValueError("source physical Device differs from its selected child binding")
+        raise ValueError("source physical Device differs from the selected Device")
     window = memories[source.child].get_base_addr(coreid=source.core)
     if source.address.identity.owner_instance_id != window.identity.owner_instance_id:
         raise ValueError("source endpoint belongs to a different Worker session")
@@ -380,7 +380,7 @@ def prepare_publications(
     domain = None
     if unique:
         domain = grant_allocator(
-            members=list(range(4)),
+            members=[0],
             bindings={
                 entry["name"]: dict(source=entry["source"], reader_ranks=sorted(entry["readers"]))
                 for entry in unique.values()
@@ -405,7 +405,7 @@ def prepare_publications(
 
 
 def _shared_home(memories):
-    return len({memory.get_base_addr(memory="global").identity for memory in memories}) == 1
+    return len(memories) == 1
 
 
 def prepare_peers(
@@ -415,7 +415,7 @@ def prepare_peers(
     *,
     consumer_devices,
     global_offset,
-    device_ids=(0, 1, 2, 3),
+    device_ids=(0,),
     consumer_devices_by_source=None,
     grant_allocator=None,
     temporary_buffers=None,
@@ -429,13 +429,13 @@ def prepare_peers(
     """
     sources, memories = tuple(sources), tuple(memories)
     consumers = frozenset(int(device) for device in consumer_devices)
-    if not sources or len(memories) != 4 or not consumers or global_offset < 0 or global_offset % 64:
-        raise ValueError("mixed collective requires sources, four home-GM views and aligned storage")
+    if not sources or len(memories) != 1 or not consumers or global_offset < 0 or global_offset % 64:
+        raise ValueError("mixed collective requires sources, one home-GM view and aligned storage")
     if grant_allocator is not None and temporary_buffers is None:
         raise ValueError("callback metadata uploads need caller-owned temporary Buffers until run completion")
     devices = tuple(int(device) for device in device_ids)
-    if len(devices) != 4 or len(set(devices)) != 4 or not consumers.issubset(devices):
-        raise ValueError("collective consumer Devices must belong to the selected child map")
+    if len(devices) != 1 or len(set(devices)) != 1 or not consumers.issubset(devices):
+        raise ValueError("collective consumers must use the selected Device")
     visible = tuple(tuple(sram_visible(memory, source) for source in sources) for memory in memories)
     per_source = (
         ([consumers] * len(sources))
@@ -542,7 +542,7 @@ def prepare_regions(
     members,
     consumer_devices_by_region,
     source_aliases=(),
-    device_ids=(0, 1, 2, 3),
+    device_ids=(0,),
     global_offset,
     grant_allocator=None,
     temporary_buffers=None,
@@ -557,13 +557,13 @@ def prepare_regions(
         or len(regions) != len(readers)
         or type(members) is not int
         or members <= 0
-        or len(memories) != 4
-        or len(devices) != 4
-        or len(set(devices)) != 4
+        or len(memories) != 1
+        or len(devices) != 1
+        or len(set(devices)) != 1
         or global_offset < 0
         or global_offset % 64
     ):
-        raise ValueError("source regions require logical members, four memory views and aligned GM storage")
+        raise ValueError("source regions require logical members, one memory view and aligned GM storage")
     if grant_allocator is not None and temporary_buffers is None:
         raise ValueError("callback metadata uploads need caller-owned temporary Buffers until run completion")
     visible = tuple(tuple(sram_visible(memory, region.endpoint) for region in regions) for memory in memories)
