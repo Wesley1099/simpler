@@ -598,6 +598,28 @@ def test_workspace_available_bytes_respects_fixed_global_regions():
     finally:
         low.close()
 
+    # Root-aliased batch views (e.g. L20 cand_pool 516-byte live write prefix before stable tail)
+    # must cap workspace before the live prefix even before Publication retains the full region.
+    class _DummyView:
+        def __init__(self, view_window, buffer_identity, offset, span):
+            self.window = view_window
+            self.tensor = SimpleNamespace(buffer=SimpleNamespace(identity=buffer_identity))
+            self.offset = offset
+            self.span = span
+
+    dummy._fixed_allocations.clear()
+    dummy._fixed_allocations["alloc0"] = (None, "core0", 0, 5 << 20)
+    cand_offset = (64 << 20) + 140800
+    root_live = _DummyView(window, "core0", cand_offset, 516)
+    other_alloc_view = _DummyView(window, "sub_alloc", 10 << 20, 4096)
+    other_core_view = _DummyView(SimpleNamespace(identity="core1"), "core1", 8 << 20, 516)
+    batch = SimpleNamespace(_roles={root_live: "output", other_alloc_view: "output", other_core_view: "output"})
+    tail_image = storage.Image(dummy, [storage.Region("cand_pool", (window.base + cand_offset + 516,), 7680)])
+    with ExitStack() as reader:
+        tail_image.retain(dummy, reader)
+        assert _available_bytes(dummy, window, batch=batch) == (cand_offset - (5 << 20)) // 128 * 128
+    tail_image.close()
+
 
 def test_r6_r8_structural_cleanliness():
     """Keep retired four-part containers, R1-R5 transitional shims and runtime indirection out of DSv4.1."""

@@ -237,6 +237,10 @@ def check_directory(raw, items):
 
 def check_qw_tables(worker, binding, counts):
     producer = binding.projection
+    half_widths = {frame.half_bytes for frame in producer.frames.values()}
+    assert len(half_widths) == 1
+    (width,) = half_widths
+    assert width in (128, 256)
     stages = {}
     for site, frame in producer.frames.items():
         if frame.rank is None:
@@ -255,12 +259,12 @@ def check_qw_tables(worker, binding, counts):
         expected = []
         for rank in range(64):
             owner, arena, offsets = stages[rank]
-            src = arena.slice(int(offsets[token]), 128)
+            src = arena.slice(int(offsets[token]), width)
             if site == owner:
-                assert src == f.endpoint("rope").slice(rank * 128, 128)
+                assert src == f.endpoint("rope").slice(rank * width, width)
             else:
                 expected.append(src)
-                counts["post_half"] += 128
+                counts["post_half"] += width
         if site != (weight.child, weight.core):
             expected.append(weight.slice(64 * token, 64))
             counts["post_weight"] += 64
@@ -273,8 +277,9 @@ def check_qw_tables(worker, binding, counts):
         counts["directory"] += target.nbytes
     consumers = {(ep.child, ep.core) for ep in binding.scan_inputs["scan_q"].values()}
     assert len(consumers) == len(producer.tables)
-    assert counts["post_half"] == 128 * (64 * len(consumers) - len(consumers & {row[0] for row in stages.values()}))
+    assert counts["post_half"] == width * (64 * len(consumers) - len(consumers & {row[0] for row in stages.values()}))
     assert counts["post_weight"] == 64 * (len(consumers) - int((weight.child, weight.core) in consumers))
+    return width
 
 
 def _audit_tables(binding):
@@ -297,8 +302,8 @@ def _audit_tables(binding):
             counts["directory"] += table.nbytes
         assert not wanted
     if hasattr(binding, "projection"):
-        check_qw_tables(worker, binding, counts)
-        assert counts["post_half"] == 974848 and counts["post_weight"] == 7616
+        width = check_qw_tables(worker, binding, counts)
+        assert counts["post_half"] == 7616 * width and counts["post_weight"] == 7616
     return dict(counts)
 
 

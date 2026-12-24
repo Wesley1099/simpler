@@ -164,8 +164,8 @@ def _replay_and_rebind(change, tmp_path, st_platform, st_device_ids, monkeypatch
 
     replay_path = tmp_path / "capture-replay"
 
-    def run_twice(binding, prepared, handle):
-        first = execute(binding, prepared, handle)
+    def run_twice(binding, prepared, handle, *, config=None):
+        first = execute(binding, prepared, handle, config=config)
         initial = _read_replay_fields(binding.worker, binding, expected)
         with patch.object(binding.worker, "copy_to", side_effect=AssertionError("replay attempted H2D")):
             replay = execute(binding, prepared, handle, config=capture(replay_path))

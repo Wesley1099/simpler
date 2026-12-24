@@ -19,12 +19,13 @@ def require_device_order(worker, device_ids):
     return (device_id(worker, device_ids),)
 
 
-def _available_bytes(worker, window):
-    """Find the largest contiguous range usable by alloc_local without overlapping fixed retained regions."""
+def _available_bytes(worker, window, *, batch=None):
+    """Find the largest contiguous range usable by alloc_local without overlapping fixed or root-aliased ranges."""
     # Read the same reservations as alloc_local, including borrowed root inputs.
     # alloc_local places at the lowest free gap that fits; cap each gap before
-    # any fixed_global_regions retained or active image so alloc_local never
-    # spans across a fixed cache or selection header.
+    # any fixed_global_regions retained/active image or root-aliased batch view
+    # (e.g. cand_pool / selection_fa fixed outputs) so alloc_local never spans
+    # across a fixed cache or selection header.
     with worker._fixed_memory_lock:
         occupied = [
             (offset, size)
@@ -34,7 +35,16 @@ def _available_bytes(worker, window):
         occupied.extend(
             (offset, size) for origin, offset, size in worker._fixed_input_ranges if origin == window.identity
         )
-    fixed = fixed_global_regions.occupied_ranges(worker, window)
+    fixed = list(fixed_global_regions.occupied_ranges(worker, window))
+    if batch is not None:
+        fixed.extend(
+            (view.offset, view.offset + view.span)
+            for view in batch._roles
+            if view.window.identity == window.identity
+            and view.tensor.buffer.identity == window.identity
+            and view.span > 0
+        )
+        fixed.sort()
     cursor = 0
     gaps = []
     for offset, size in sorted(occupied) + [(window.nbytes, 0)]:
@@ -90,7 +100,7 @@ def allocate_workspaces(batch, *stages, bytes_per_stage=None):
         if bytes_per_stage is not None:
             sizes.append(bytes_per_stage * len(requests[core]))
             continue
-        size = _available_bytes(batch.worker, memory.get_base_addr(coreid=core))
+        size = _available_bytes(batch.worker, memory.get_base_addr(coreid=core), batch=batch)
         if size < 128 * len(requests[core]):
             raise MemoryError(f"No aligned workspace on Core {core}")
         sizes.append(size)

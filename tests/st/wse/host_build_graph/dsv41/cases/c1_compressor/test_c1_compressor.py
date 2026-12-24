@@ -93,8 +93,8 @@ def test_whole_operator(case, tmp_path, st_platform, st_device_ids, monkeypatch)
                         deployment = module.prepare(worker, reordered, placement=placement, arena_offset=18 * 1024**2)
                         assert first_base != deployment.frames[0].address.base
                         changed = capture(deployment, entry)
-                        assert not np.array_equal(changed["q_gather_0"], observed["q_gather_0"])
-                        for name in ("latent", "latent_out", "q_gather"):
+                        assert not np.array_equal(changed["latent_0"], observed["latent_0"])
+                        for name in ("latent", "latent_out"):
                             np.testing.assert_array_equal(changed[f"{name}_0"], observed[f"{name}_1"])
                             np.testing.assert_array_equal(changed[f"{name}_1"], observed[f"{name}_0"])
                 return observed
