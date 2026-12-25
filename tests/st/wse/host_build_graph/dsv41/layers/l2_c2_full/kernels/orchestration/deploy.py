@@ -336,6 +336,7 @@ def prepare_attention(binding, inputs, cache, index, placement):
         device_ids=binding.device_ids,
         group_id=2,
         placement=(placement.receiver_core_ids),
+        publish=True,
     )
     abi.add("scan", scan.task_args)
     abi.add("attention", attended.task_args_by_device)

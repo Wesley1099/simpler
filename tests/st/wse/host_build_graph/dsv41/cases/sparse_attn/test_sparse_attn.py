@@ -9,13 +9,15 @@
 """Check Sparse Attention on one Device."""
 
 import json
-from contextlib import ExitStack
+import os
+import uuid
 
 import pytest
 from simpler import Worker
-from simpler.task_interface import CallConfig, DataType
+from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_attention_groups
 from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn import golden
 from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, FA_GROUPS, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn import program
@@ -29,12 +31,16 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("case", ["dense128", "hybrid640"])
-def test_sparse_attn(case, tmp_path, st_platform, st_device_ids):
+def test_sparse_attn(case, tmp_path, st_platform, st_device_ids, monkeypatch):
     inputs = golden.make_inputs(case)
     cores = None
     if case == "hybrid640":
         cores = [physical_core_id(owner) for owner in range(CORES)]
         cores[FA_GROUPS[-1][-1]] = 143
+        monkeypatch.setenv("SIMPLER_WSE_CAPTURE_SYNC", "1")
+        if "SIMPLER_WSE_MEMORY_CAPTURE_ID" not in os.environ:
+            monkeypatch.setenv("SIMPLER_WSE_CAPTURE_MEMORY", "0")
+            monkeypatch.setenv("SIMPLER_WSE_MEMORY_CAPTURE_ID", uuid.uuid4().hex)
     device = st_device_ids[0]
     with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=device) as worker:
         worker.init()
@@ -52,9 +58,11 @@ def test_sparse_attn(case, tmp_path, st_platform, st_device_ids):
         }
         errors, count = golden.check_precision(case, views)
         assert count > 0 and not errors, "\n".join(errors)
+        check_attention_groups(tmp_path / "capture", (device,))
         calendar = json.loads((tmp_path / "capture/calendar.json").read_text())
         assert {job["task"] for row in calendar["cores"] for job in row} == {0}
         active = [core for core, row in enumerate(calendar["cores"]) if row]
         assert active == sorted(physical_core_id(owner, cores) for row in FA_GROUPS for owner in row)
-        assert len(active) == 80 and calendar["groups"][0]["scope"] == "cross"
+        assert len(active) == 80 and len(calendar["groups"]) == 16
+        assert all(group["scope"] == "local" for group in calendar["groups"])
         binding["batch"].close()

@@ -93,6 +93,36 @@ def check_index_publication(kernels, rounds, roles, key, physical_cores):
     assert latest <= min(releases), "Scan passed its entry barrier before K finished publishing"
 
 
+def check_attention_groups(path, devices):
+    """Each standalone K134 reduces sixteen independent five-Block cohorts on one Device."""
+    if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
+        return
+    path = Path(path)
+    folders = [p.parent for p in dispatch_files(path, "dispatch_identity.json")]
+    if not folders and (path / "calendar.json").is_file():
+        folders = [path]
+    rows, headers, issues = read_records(
+        path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID")
+    )
+    _, rounds = associate(rows, issues)
+    assert not issues and len(headers) == len(devices), issues
+    observed = Counter()
+    for barrier in rounds:
+        assert barrier["complete"]
+        sample = barrier["arrivals"][0]
+        if sample["kind"] != "group":
+            continue
+        assert sample["group_device_count"] == 1, sample
+        if sample["member_count"] != 20:
+            continue
+        device, head = sample["device_id"], sample["block_idx"] // 5
+        assert {(a["device_id"], a["block_idx"], a["pe_id"]) for a in barrier["arrivals"].values()} == _members(
+            (device,), range(5 * head, 5 * head + 5)
+        )
+        observed[device, head] += 1
+    assert observed == Counter({(d, h): 20 for d in devices for h in range(16)})
+
+
 def _host_orders(binding, layer, combine):
     """Return the planned physical Core of every Block in submission order."""
     stages = binding.stages
@@ -179,7 +209,9 @@ def _layer_groups(binding, orders):
         paired = [orders[134][token * 10 + lane] for lane in range(10) if roles & (1 << (10 * (token % 2) + lane))]
         if paired:
             add(134, 16 + token, 2, paired)
-    add(134, 2, 20)
+    for head in range(16):
+        add(134, 32 + head, 19, orders[134][5 * head : 5 * head + 5])
+    add(134, 2, 1)
     packet_group = scalar("wo_input")
     if scalar("wo_input", 2):
         for panel in range(4):
@@ -268,6 +300,26 @@ def _paged_graph(layer, folder, expected, doc=None):
         tid: len(expected[kernel]) for kernel, tid in ids.items()
     }
     return {tid: (kernel, expected[kernel]) for kernel, tid in ids.items()}
+
+
+def _check_paged_attention(rounds, devices, cores):
+    (device,) = devices
+    flat = tuple(chain.from_iterable(cores))
+    publications = 0
+    reductions = Counter()
+    for barrier in rounds:
+        sample = barrier["arrivals"][0]
+        members = {endpoint(a) for a in barrier["arrivals"].values()}
+        group_id = sample["group_id"]
+        if group_id == 2:
+            assert members == _members(devices, flat)
+            publications += 1
+        elif 32 <= group_id < 48:
+            head = group_id - 32
+            assert members == _members((device,), flat[5 * head : 5 * head + 5])
+            reductions[device, head] += 1
+    assert publications == 1
+    assert reductions == Counter({(device, head): 19 for head in range(16)})
 
 
 def _check_dispatch(binding, layer, path, expected):
@@ -392,18 +444,19 @@ def check_chain(binding, submission=None):
         if role[1] in (136, 201):
             boundaries[role].append((begin, end))
     assert actual == Counter((role, core, pe) for role, cores in tasks.values() for core in cores for pe in range(4))
-    packed_down_rounds = defaultdict(list)
+    group_rounds = defaultdict(list)
     for barrier in rounds:
         assert barrier["complete"]
         participants = barrier["arrivals"].values()
         roles = {tasks[str(a["task_id"])][0] for a in participants}
         assert len(roles) == 1
-        ((number, kernel),) = roles
-        if kernel == 244 and next(iter(participants))["kind"] == "group":
-            packed_down_rounds[number].append(barrier)
+        (role,) = roles
+        if next(iter(participants))["kind"] == "group":
+            group_rounds[role].append(barrier)
     for number, layer in binding.layers.items():
+        _check_paged_attention(group_rounds[number, 134], binding.device_ids, layer.stages["attention"]["cores"])
         _check_packed_down(
-            packed_down_rounds[number],
+            group_rounds[number, 244],
             binding.device_ids,
             keep_down_shards=layer.stages["ffn"]["keep_down_shards"],
             first_combine=_bounds(boundaries[number, 136])[0],

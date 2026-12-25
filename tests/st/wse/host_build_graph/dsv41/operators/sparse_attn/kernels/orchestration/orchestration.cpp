@@ -19,5 +19,5 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ro
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     auto stage = native_bindings::attention(root);
     dsv41::orchestration::Composition graph;
-    dsv41::sparse_attn::deploy(graph, *stage);
+    dsv41::sparse_attn::deploy<false>(graph, *stage);
 }

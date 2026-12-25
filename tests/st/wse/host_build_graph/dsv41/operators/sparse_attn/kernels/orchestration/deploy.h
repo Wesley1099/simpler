@@ -70,11 +70,17 @@ inline void bind_paged_fields(
     }
 }
 
+template <bool Publish = true>
 inline orchestration::Tasks deploy(
     orchestration::Composition &graph, const orchestration::RootViewArguments &args,
     const orchestration::Tasks &incoming = {}
 ) {
     constexpr unsigned Fields = sparse_attn_layout::FIELDS;
+    constexpr unsigned HeadCores = sparse_attn_layout::HEAD_CORES;
+    constexpr unsigned HeadGroups = Blocks / HeadCores;
+    constexpr unsigned HeadBase = sparse_attn_layout::HEAD_GROUP_BASE;
+    constexpr unsigned FirstPair = 16;
+    static_assert(HeadBase + HeadGroups <= WSE_GROUP_COUNT);
     const auto device = rt_wse_device_id();
     const bool paged = args.tensor_count() == PagedTensors;
     const unsigned placement_start = paged ? 5 : 1;
@@ -99,14 +105,17 @@ inline orchestration::Tasks deploy(
     std::vector<CoreTaskArgs> blocks(Blocks);
     std::vector<std::array<Tensor, Fields>> views(Blocks);
     std::vector<wse::GroupEndpoint> members;
+    std::array<std::vector<wse::GroupEndpoint>, HeadGroups> heads;
+    std::array<std::vector<wse::GroupEndpoint>, 8> pairs;
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    launch.group_ids = {group};
-    std::array<std::vector<wse::GroupEndpoint>, 8> pairs;
-    constexpr unsigned FirstPair = 16;
+    if constexpr (Publish) launch.group_ids.push_back(group);
+    for (unsigned head = 0; head < HeadGroups; ++head)
+        launch.group_ids.push_back(HeadBase + head);
     for (unsigned index = 0; index < Blocks; ++index) {
-        const unsigned shard = index / 20, local = index % 20, lane = local % 5;
-        const unsigned owner = region_owner(shard, 3 * (local / 10) + (local / 5) % 2 + 6 * lane);
+        const unsigned shard = index / 20, local = index % 20, lane = local % HeadCores;
+        const unsigned head = index / HeadCores;
+        const unsigned owner = region_owner(shard, 3 * (local / 10) + (local / HeadCores) % 2 + 6 * lane);
         const auto core = physical_core_id(args, placement_start, index, owner);
         const unsigned token = index / 10;
         const uint64_t roles = paged ? args.scalar<uint64_t>(1 + shard) : 0;
@@ -114,8 +123,10 @@ inline orchestration::Tasks deploy(
         if (active && (!lane || !(roles & (1ull << (local % 10 < 5 ? local + 5 : local - 5)))))
             throw std::invalid_argument("incomplete paged Attention pair");
         for (unsigned pe = 0; pe < 4; ++pe) {
-            members.push_back({device, core, pe});
-            if (active) pairs[token].push_back(members.back());
+            const wse::GroupEndpoint ep{device, core, pe};
+            if constexpr (Publish) members.push_back(ep);
+            heads[head].push_back(ep);
+            if (active) pairs[token].push_back(ep);
         }
         for (unsigned field = 0; field < Fields; ++field) {
             views[index][field] = get_field(index * Fields + field);
@@ -125,9 +136,11 @@ inline orchestration::Tasks deploy(
         block.add_inout(views[index][0]);
         for (unsigned field = 1; field < Fields; ++field)
             block.add_input(views[index][field]);
-        block.add_scalar(lane, group | ((FirstPair + token) << 8));
-        for (unsigned i = 0; i < 5; ++i) {
-            const auto peer = get_field((5 * (index / 5) + i) * Fields);
+        const unsigned reduction = HeadBase + head;
+        const unsigned publication = Publish ? group : reduction;
+        block.add_scalar(reduction, publication | ((FirstPair + token) << 8));
+        for (unsigned i = 0; i < HeadCores; ++i) {
+            const auto peer = get_field((HeadCores * head + i) * Fields);
             block.add_scalar(peer.buffer.addr + peer.start_offset);
         }
         launch.placement.emplace_back(core);
@@ -139,7 +152,9 @@ inline orchestration::Tasks deploy(
             CoreTaskArgs invocation;
             invocation.launch_spec.set_block_num(Blocks);
             invocation.launch_spec.set_require_sync_start(true);
-            orchestration::define_group(group, members, true);
+            if constexpr (Publish) orchestration::define_group(group, members, true);
+            for (unsigned head = 0; head < HeadGroups; ++head)
+                orchestration::define_group(HeadBase + head, heads[head]);
             for (unsigned token = 0; token < pairs.size(); ++token) {
                 if (pairs[token].empty()) continue;
                 orchestration::define_group(FirstPair + token, pairs[token], true);

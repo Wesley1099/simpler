@@ -221,17 +221,19 @@ def _workspace(batch, field, initialized, *, compact, root):
         batch.output(field(GATHERED_O, (WORKSPACE_BYTES - GATHERED_O,)))
 
 
-def _prepare_paged(batch, inputs, device_ids, cores, memories, group_id, placement, initialized):
+def _prepare_paged(batch, inputs, device_ids, cores, memories, group_id, placement, initialized, *, publish=False):
     from . import paged, reuse  # noqa: PLC0415
 
     if group_id != 2:
-        raise ValueError("paged attention requires the complete die Group 2")
+        raise ValueError("paged attention requires base Group ID 2")
     inputs = dict(inputs, core_ids=placement)
     if "scan" in inputs:
-        plan = paged.fields(batch, inputs, device_ids, cores, memories, _workspace, initialized)
+        plan = paged.fields(batch, inputs, device_ids, cores, memories, _workspace, initialized, publish=publish)
     else:
         fixed = placement is not None or inputs.get("scope_owners") is not None
-        plan = reuse.fields(batch, inputs, device_ids, cores, memories, _workspace, initialized, fixed=fixed)
+        plan = reuse.fields(
+            batch, inputs, device_ids, cores, memories, _workspace, initialized, fixed=fixed, publish=publish
+        )
     prepared = _package(plan.bindings, plan.workspaces, device_ids, plan.cores, group_id, paged=plan)
     binding = Binding(
         worker=batch.worker,
@@ -251,7 +253,7 @@ def _prepare_paged(batch, inputs, device_ids, cores, memories, group_id, placeme
     return binding
 
 
-def prepare(batch, inputs, *, device_ids, group_id, placement):
+def prepare(batch, inputs, *, device_ids, group_id, placement, publish=False):
     _validate_group(group_id)
     initialized = []
     if inputs.get("scope_owners") is not None:
@@ -268,7 +270,9 @@ def prepare(batch, inputs, *, device_ids, group_id, placement):
         ):
             raise ValueError("attention Device differs from the Worker selection")
     if "scan" in inputs or any(k in inputs for k in ("selection_fa", "selection_sources", "ids")):
-        return _prepare_paged(batch, inputs, device_ids, cores, memories, group_id, placement, initialized)
+        return _prepare_paged(
+            batch, inputs, device_ids, cores, memories, group_id, placement, initialized, publish=publish
+        )
     plans, sizes, query, cache, sink = _plan(batch, inputs, device_ids, cores)
     flat, cleanup = allocate_frames(
         batch, tuple(core for row in cores for core in row), tuple(n for row in sizes for n in row)

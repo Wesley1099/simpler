@@ -64,7 +64,7 @@ def publish_pool(binding):
     binding.validate()
 
 
-def prepare(worker, inputs, *, device_ids=None, group_id=2, placement=None, batch=None):
+def prepare(worker, inputs, *, device_ids=None, group_id=2, placement=None, batch=None, publish=False):
     devices = (device_id(worker, device_ids),)
     placement = placement_override(placement)
     values = {name: value.data if hasattr(value, "axes") else value for name, value in inputs.items()}
@@ -73,7 +73,9 @@ def prepare(worker, inputs, *, device_ids=None, group_id=2, placement=None, batc
     if "front" not in values and not isinstance(values["query"], dict):
         values["query"] = encode_query(values["query"])
     with host_binding.preparation(worker, batch) as active:
-        binding = deployment.prepare(active, values, device_ids=devices, group_id=group_id, placement=placement)
+        binding = deployment.prepare(
+            active, values, device_ids=devices, group_id=group_id, placement=placement, publish=publish
+        )
         physical = tuple(physical_core_id(owner, placement) for owner in range(CORES))
         sources = values["front"]["outputs"] if "front" in values else values
         source_cores = (

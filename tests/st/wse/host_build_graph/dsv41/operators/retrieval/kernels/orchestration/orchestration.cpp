@@ -37,7 +37,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     const auto selected = retrieval::deploy(graph, *scan);
     const auto attention = native_bindings::attention(root);
     if (attention->tensor_count()) {
-        sparse_attn::deploy(graph, *attention, selected);
+        sparse_attn::deploy<false>(graph, *attention, selected);
     }
 #else
     constexpr unsigned Tokens = 8, Stripes = 15, Lanes = 4;

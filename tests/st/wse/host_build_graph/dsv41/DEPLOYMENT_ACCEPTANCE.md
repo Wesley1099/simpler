@@ -20,11 +20,16 @@ placement, tolerance policy and actual observations for each revision.
   Verify that each reused physical Group slot has retired all prior users.
   The default layout selects 120 Cores. The explicit placement tests use
   noncontiguous Cores, including Core 143.
-- Before initialization, reject Scan placements requiring more than eight
-  cross-region Group slots. Layer Scan accounts for one Group per crossing
-  token and the whole-layer barrier. Full-history Retrieval accounts for
-  four PE Groups per crossing token. Paged Attention accounts for the
-  whole Attention Group and each token's actual active cache-pair members.
+- Before initialization, reject Scan and Attention placements requiring more
+  than eight cross-region Group slots. Layer Scan accounts for one Group per
+  crossing token and the whole-layer barrier. Full-history Retrieval accounts
+  for four PE Groups per crossing token. Paged Attention accounts for each
+  crossing five-Core reduction Group, each token's active cache-pair members,
+  and (in composed layers) the single whole-attention publication Group.
+- In K134, each of the sixteen five-Core attention head Groups (20 PEs) runs
+  19 reduction rounds on its own local Group; standalone attention finishes
+  the final round locally, while composed layers publish all 16 roots once on
+  the shared attention Group before WO reads them.
 - Enable `SIMPLER_WSE_CAPTURE_SYNC=1` for barrier evidence. Match
   `deps.json`, `calendar.json`, the SRAM report and synchronization events
   from the same dispatch. Inspect arrivals, releases and epochs against the

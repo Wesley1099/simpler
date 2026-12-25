@@ -23,7 +23,7 @@ inline orchestration::Tasks deploy(
     namespace b = paged_bindings;
     const auto front = l0_swa::deploy_input_window(graph, root, incoming, use_engram);
     const auto attention = b::attention(root);
-    const auto attended = sparse_attn::deploy(graph, *attention, orchestration::joined(front, attention_inputs));
+    const auto attended = sparse_attn::deploy<true>(graph, *attention, orchestration::joined(front, attention_inputs));
     return l0_swa::deploy_output_ffn(graph, root, attended);
 }
 

@@ -198,41 +198,48 @@ def _pages(batch, memory, cleanup, plan, child, core, table, pages, initialized)
     return page_view.tensor
 
 
-def allocate_fields(batch, memories, rows, sizes, roles):
+def allocate_fields(batch, memories, rows, sizes, roles, *, publish=False):
     if len(memories) != 1:
         raise ValueError("paged attention requires one Device memory view")
-    check_groups(rows, roles)
+    check_groups(rows, roles, publish=publish)
     flat, cleanup = allocate_frames(
         batch, tuple(k for row in rows for k in row), tuple(n for row in sizes for n in row)
     )
     return tuple(flat[i : i + 20] for i in range(0, 80, 20)), cleanup
 
 
-def check_groups(rows, roles):
+def check_groups(rows, roles, *, publish=False):
     """Count the K134 Groups that share the cross-region pool in this Task."""
     capacity = 8
     all_regions = {core // REGION_CORES for row in rows for core in row}
-    crossing = {}
+    crossing_pairs = {}
+    crossing_heads = {}
     for panel, (row, mask) in enumerate(zip(rows, roles, strict=True)):
+        for head in range(4):
+            start = 5 * head
+            regions = {row[i] // REGION_CORES for i in range(start, start + 5)}
+            if len(regions) > 1:
+                crossing_heads[4 * panel + head] = sorted(regions)
         for token in range(2):
             start = 10 * token
             regions = {row[i] // REGION_CORES for i in range(start, start + 10) if mask & (1 << i)}
             if len(regions) > 1:
-                crossing[2 * panel + token] = sorted(regions)
-    required = len(crossing) + int(len(all_regions) > 1)
+                crossing_pairs[2 * panel + token] = sorted(regions)
+    required = len(crossing_pairs) + len(crossing_heads) + int(publish and len(all_regions) > 1)
     if required > capacity:
         raise ValueError(
             f"K134 needs {required} cross-region Group slots, capacity {capacity}. "
-            f"Token pair regions: {crossing}. Attention Group regions: {sorted(all_regions)}"
+            f"Head regions: {crossing_heads}. Token pair regions: {crossing_pairs}. "
+            f"Attention Group regions: {sorted(all_regions)}"
         )
 
 
-def fields(batch, inputs, devices, cores, memories, workspace, initialized):
+def fields(batch, inputs, devices, cores, memories, workspace, initialized, *, publish=False):
     sink = np.asarray(inputs["sink"], "<f4")
     if sink.shape != (64,):
         raise ValueError("paged attention requires a sink per head")
     plans, rows, sizes, roles = _plan(batch, inputs, devices, cores)
-    frames, cleanup = allocate_fields(batch, memories, rows, sizes, roles)
+    frames, cleanup = allocate_fields(batch, memories, rows, sizes, roles, publish=publish)
     workspaces = {}
     for t, h, lane in plans:
         panel, local = t // 2, 10 * (t % 2) + 5 * h + lane

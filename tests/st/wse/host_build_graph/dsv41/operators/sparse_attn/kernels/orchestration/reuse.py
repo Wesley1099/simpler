@@ -590,14 +590,14 @@ def _store_window(plan, extra, static, allocate, unused):
     return window.tensor
 
 
-def fields(batch, inputs, devices, cores, memories, workspace, initialized, *, fixed):
+def fields(batch, inputs, devices, cores, memories, workspace, initialized, *, fixed, publish=False):
     source, slots, sink, table, sel = _inputs(batch, inputs, devices, memories, initialized)
     plans, rows, sizes, roles = _plan(batch, inputs, devices, cores, sel, table, fixed)
     if "page_bindings" in inputs and source.producer is not None:
         readers = {key: 4 * plan["metadata"][3] for key, plan in plans.items() if plan["metadata"][3]}
         if readers != {key: ep.nbytes for key, ep in inputs["page_bindings"].items()}:
             raise ValueError("resident prefixes differ from the actual compressed readers")
-    frames, cleanup = paged.allocate_fields(batch, memories, rows, sizes, roles)
+    frames, cleanup = paged.allocate_fields(batch, memories, rows, sizes, roles, publish=publish)
     roots = _roots(batch, source, cleanup, memories, sel)
     spaces = {(t, h, lane): frames[t // 2][10 * (t % 2) + 5 * h + lane] for t, h, lane in _keys()}
     for key, plan in plans.items():
