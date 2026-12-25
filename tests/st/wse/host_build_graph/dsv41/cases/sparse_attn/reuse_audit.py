@@ -85,28 +85,32 @@ def poison_records(worker, binding, upload):
 
 
 def check_reuse(worker, binding, inputs, placement=None):
-    """Check each standalone FA panel against its Host owners and actual SRAM operands."""
+    """Check the standalone single-Device FA stage against its Host owners and SRAM operands."""
     (device,) = binding["device_ids"]
     check_cache_readers(worker, [(worker.device_memory().get_base_addr(memory="global"), inputs["pool"].nbytes)])
-    for panel, task in enumerate(binding["tasks"]):
-        assert task.tensor_count() == 81
-        assert task.scalar_count() in (2, 5) and int(task.scalar(0)) == 2
-        assert task.tensor(80) == binding["plans"].pool[0] and task.tag(80) == TensorArgType.INPUT
-        roles = int(task.scalar(1))
+    task = binding["tasks"]
+    assert task.tensor_count() == 321
+    assert task.scalar_count() in (5, 15) and int(task.scalar(0)) == 2
+    assert task.tensor(320) == binding["plans"].pool[0] and task.tag(320) == TensorArgType.INPUT
+    for shard in range(4):
+        roles = int(task.scalar(1 + shard))
         assert roles >> 40 == 1
         for local in range(20):
-            token, half, lane = 2 * panel + local // 10, local % 10 // 5, local % 5
-            index = 4 * local
+            block = 20 * shard + local
+            token, half, lane = 2 * shard + local // 10, local % 10 // 5, local % 5
+            index = 4 * block
             owner = FA_GROUPS[2 * token + half][lane]
             core = physical_core_id(owner, placement)
-            encoded = core if task.scalar_count() == 2 else int(task.scalar(2 + local // 8)) >> (8 * (local % 8)) & 255
-            if task.scalar_count() == 2:
-                encoded = physical_core_id(owner)
-            assert encoded == binding["cores"][panel][local] == core
+            encoded = (
+                physical_core_id(owner)
+                if task.scalar_count() == 5
+                else int(task.scalar(5 + block // 8)) >> (8 * (block % 8)) & 255
+            )
+            assert encoded == binding["cores"][shard][local] == core
             work, query, window, pages = (task.tensor(index + i) for i in range(4))
             assert task.tag(index) == TensorArgType.INOUT
             assert all(task.tag(index + i) == TensorArgType.INPUT for i in (1, 2, 3))
-            base = binding["allocations"][panel][local]
+            base = binding["allocations"][shard][local]
             assert _physical(worker, work, device, core) == (base.base, base.nbytes)
             assert _physical(worker, query, device, core) == (base.base + layout.QUERY, 65536)
             assert query.dtype == DataType.BFLOAT16.value
