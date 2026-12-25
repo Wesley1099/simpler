@@ -17,7 +17,7 @@ from simpler.task_interface import DataType
 from tests.st.wse.host_build_graph.dsv41.common import indexer_runtime
 from tests.st.wse.host_build_graph.dsv41.common.deployment import allocate_frames
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
-from tests.st.wse.host_build_graph.dsv41.common.topology import physical_core_id, interleaved_owner
+from tests.st.wse.host_build_graph.dsv41.common.topology import interleaved_owner, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.qa_norm_input import pending_source
 from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program as qa_norm
 

@@ -36,7 +36,6 @@ from ...common.layer_outputs import (
     verify_candidate_pool,
     verify_indexer,
 )
-from ...common.measurement import collect as measure_host
 from ...common.native_validation import read, scan_roles, verify_full_scan, verify_scan_sources
 from ...common.task_barrier import check_chain
 from ...layers.l20_c1_full.application import candidate_pool

@@ -17,7 +17,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 from tests.st.wse.host_build_graph.dsv41.cases.c1_compressor import runner as c1_runner
 from tests.st.wse.host_build_graph.dsv41.cases.c2_compressor import application as c2_case
 from tests.st.wse.host_build_graph.dsv41.cases.c2_compressor import runner as c2_runner
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id, interleaved_owner
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, interleaved_owner, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program as c2
 
 pytestmark = [

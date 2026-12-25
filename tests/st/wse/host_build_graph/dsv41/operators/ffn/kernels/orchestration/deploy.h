@@ -40,10 +40,8 @@ inline void bind_combine_block(
 }
 
 template <class Args>
-inline orchestration::Tasks deploy(
-    orchestration::Composition &graph, const Args &root,
-    const orchestration::Tasks &incoming = {}
-) {
+inline orchestration::Tasks
+deploy(orchestration::Composition &graph, const Args &root, const orchestration::Tasks &incoming = {}) {
     constexpr unsigned Blocks = 120, Header = 3;
     if (unsigned(root.tensor_count()) < Blocks || unsigned(root.scalar_count()) < Header + Blocks / 2)
         throw std::invalid_argument("invalid ffn root arguments");
@@ -91,10 +89,8 @@ inline orchestration::Tasks deploy(
 }
 
 template <class Args>
-inline orchestration::Tasks deploy_combine(
-    orchestration::Composition &graph, const Args &args,
-    const orchestration::Tasks &incoming
-) {
+inline orchestration::Tasks
+deploy_combine(orchestration::Composition &graph, const Args &args, const orchestration::Tasks &incoming) {
     constexpr unsigned Blocks = 80;
     if (unsigned(args.tensor_count()) != 2 * Blocks || unsigned(args.scalar_count()) != 1)
         throw std::invalid_argument("invalid Combine arguments");

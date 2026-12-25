@@ -49,6 +49,7 @@ class Program:
     def children(self):
         return [(234, self.core)]
 
+
 def build(platform="wsesim", *, build_dir, pto_isa_root=None, standalone=True):
     compiler = KernelCompiler(platform)
     root = Path(__file__).parent / "kernels"

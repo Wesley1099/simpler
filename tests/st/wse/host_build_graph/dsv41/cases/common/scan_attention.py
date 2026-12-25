@@ -11,7 +11,7 @@
 
 import json
 import struct
-from collections import Counter, defaultdict
+from collections import defaultdict
 from hashlib import sha256
 from pathlib import Path
 
@@ -131,7 +131,7 @@ def unpack(words, count):
     for i, word in enumerate(words):
         live = min(8, max(0, count - 8 * i))
         assert int(word) >> (8 * live) == 0
-        result.extend((int(word) >> (8 * j)) & 0xff for j in range(live))
+        result.extend((int(word) >> (8 * j)) & 0xFF for j in range(live))
     assert len(result) == len(set(result)) == count and max(result) < 144
     return tuple(result)
 

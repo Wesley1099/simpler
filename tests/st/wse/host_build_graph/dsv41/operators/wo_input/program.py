@@ -92,9 +92,7 @@ def prepare(worker, inputs, *, device_ids=None, placement=None, batch=None, grou
 def _fill_root(args, binding, *, group_id, local_packets=False, explicit_placement=True):
     if type(group_id) is not int or group_id not in range(8):
         raise ValueError("WO input requires its actual 64-owner Group ID")
-    if type(local_packets) is not bool or (
-        local_packets and (len(binding["attention"]) != 16 or binding["remote"])
-    ):
+    if type(local_packets) is not bool or (local_packets and (len(binding["attention"]) != 16 or binding["remote"])):
         raise ValueError("local WO packet groups require synchronized attention roots and local rotation")
     for address in binding["windows"]:
         args.add_tensor(address.tensor((binding["frame_bytes"],), DataType.UINT8), TensorArgType.INOUT)

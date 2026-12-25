@@ -78,7 +78,9 @@ def prepare(batch, weights, activations, *, device_ids, placement=None, sources=
     worker = batch.worker
     device = device_id(worker, device_ids)
     devices = (device,)
-    rows = tuple(tuple(physical_core_id(region_owner(shard, block), placement) for block in range(20)) for shard in range(4))
+    rows = tuple(
+        tuple(physical_core_id(region_owner(shard, block), placement) for block in range(20)) for shard in range(4)
+    )
     memory = worker.device_memory()
     slots = tuple((0, rows[child][block]) for block in range(20) for child in range(4))
     if memory.get_base_addr(coreid=0).identity != memory.get_base_addr(coreid=0, deviceid=device).identity:

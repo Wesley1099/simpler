@@ -147,7 +147,9 @@ def test_indexer_transfer_requires_exact_receivers_and_members():
     assert rows == ((29, 36, 40),) and tuple(receivers) == ((0, 36),)
     assert targets == (dst, twin)
     with pytest.raises(ValueError, match="share the receiving Core"):
-        indexer_exchange._layout(((src, dst, Endpoint(SimpleNamespace(base=8704, nbytes=128), 128, 0, 37, 0)),), devices, members)
+        indexer_exchange._layout(
+            ((src, dst, Endpoint(SimpleNamespace(base=8704, nbytes=128), 128, 0, 37, 0)),), devices, members
+        )
     with pytest.raises(ValueError, match="missing a source"):
         indexer_exchange._layout(((src, dst, twin),), devices, members[1:])
     with pytest.raises(ValueError, match="ranges overlap"):

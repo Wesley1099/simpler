@@ -16,8 +16,8 @@ from simpler.task_interface import CallConfig
 from tests.st.wse.host_build_graph.dsv41.common import c1_cache
 from tests.st.wse.host_build_graph.dsv41.common.compressor_writeback import program
 
-from . import golden
 from ...common.topology import interleaved_owner
+from . import golden
 
 INTERFACE_VERSION = 2
 cases = ("single_page", "cross_page_two_batches", "key_midpoints")

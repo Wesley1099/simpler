@@ -71,7 +71,9 @@ def audit_layer_arguments(binding, arguments, *, writes_pool=None):
         assert arguments.tag(index) == TensorArgType.INOUT
     if abi._homes:
         assert arguments.tensor(len(cores)) == abi._homes[0]
-        expected = TensorArgType.INOUT if (abi._writers if writes_pool is None else writes_pool) else TensorArgType.INPUT
+        expected = (
+            TensorArgType.INOUT if (abi._writers if writes_pool is None else writes_pool) else TensorArgType.INPUT
+        )
         assert arguments.tag(len(cores)) == expected
     _check_stage_arguments(abi, arguments)
 
@@ -89,7 +91,6 @@ def verify_retained(specs):
             sources = specs[blocks]
             assert list(receivers["owners"]) == list(range(120))
             assert list(sources["owners"]) == [g[0] for g in LI_GROUPS]
-            direct = len({ep.device_id for ep in receivers["endpoints"]}) == 1
             for rank, endpoint in zip(sources["owners"], sources["endpoints"], strict=True):
                 assert endpoint is receivers["endpoints"][rank] and endpoint.nbytes == 8196
                 assert (endpoint.child, endpoint.core) == (0, physical_core_id(rank))
@@ -371,10 +372,7 @@ def verify_indexer(binding):
     front = binding.stages["front"]["qkv"]
     # Qb's native stage views follow QR rank order on the single Device.
     qb_stage = index.arguments["idx_qblock"]
-    projection_inputs = (
-        (qb_stage.tensor(i + 1), qb_stage.tensor(i + 2))
-        for i in range(0, qb_stage.tensor_count(), 3)
-    )
+    projection_inputs = ((qb_stage.tensor(i + 1), qb_stage.tensor(i + 2)) for i in range(0, qb_stage.tensor_count(), 3))
     for rank, (payload, scale) in zip(range(64), projection_inputs, strict=True):
         core = front["query_cores"][rank]
         assert index.projection.frames[0, core].rank == rank

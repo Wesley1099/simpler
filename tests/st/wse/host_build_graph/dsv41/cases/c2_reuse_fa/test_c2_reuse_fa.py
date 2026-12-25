@@ -18,7 +18,13 @@ from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.reuse_audit import (
     measure_initialization,
     run_reuse,
 )
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, FA_GROUPS, LI_GROUPS, physical_core_id, region_owner
+from tests.st.wse.host_build_graph.dsv41.common.topology import (
+    CORES,
+    FA_GROUPS,
+    LI_GROUPS,
+    physical_core_id,
+    region_owner,
+)
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn import program as attention
 
 pytestmark = [
@@ -42,7 +48,9 @@ def test_c2_reuse_fa(case, remap, tmp_path, st_platform, st_device_ids, monkeypa
     placement = None
     if remap or case == "full_640":
         placement = tuple(
-            physical_core_id(region_owner(panel, (29 - 7 * local + panel) % 30)) for panel in range(4) for local in range(30)
+            physical_core_id(region_owner(panel, (29 - 7 * local + panel) % 30))
+            for panel in range(4)
+            for local in range(30)
         )
     if case == "full_640":
         inputs = dict(inputs, roots=tuple(group[-1] for group in LI_GROUPS[2:] + LI_GROUPS[:2]))

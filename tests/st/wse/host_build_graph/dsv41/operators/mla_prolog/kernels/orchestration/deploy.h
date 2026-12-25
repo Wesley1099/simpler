@@ -89,8 +89,7 @@ inline orchestration::Tasks deploy_hidden(
     launch.thread_num = 4;
     launch.group_ids = {group};
     for (unsigned rank = 0; rank < receivers; ++rank) {
-        const auto core =
-            physical_core_id(args, 1, rank, region_owner(rank % ReticleCount, 20 + rank / ReticleCount));
+        const auto core = physical_core_id(args, 1, rank, region_owner(rank % ReticleCount, 20 + rank / ReticleCount));
         for (unsigned pe = 0; pe < 4; ++pe)
             members.push_back({device, core, pe});
         auto &v = views[rank];

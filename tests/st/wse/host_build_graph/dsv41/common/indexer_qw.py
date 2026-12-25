@@ -150,7 +150,9 @@ class Prepared:
             tuple(
                 (
                     name,
-                    storage.arguments(tasks) if hasattr(tasks, "tensor_count") else tuple(map(storage.arguments, tasks)),
+                    storage.arguments(tasks)
+                    if hasattr(tasks, "tensor_count")
+                    else tuple(map(storage.arguments, tasks)),
                 )
                 for name, tasks in self.arguments.items()
             ),

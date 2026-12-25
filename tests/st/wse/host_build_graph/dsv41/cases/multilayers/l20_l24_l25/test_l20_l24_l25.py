@@ -27,7 +27,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.runner im
 from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS, expert_owners
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id, interleaved_owner
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, interleaved_owner, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.layers.l20_c1_full import program as l20
 from tests.st.wse.host_build_graph.dsv41.layers.l24_c1_reindex import program as l24
 from tests.st.wse.host_build_graph.dsv41.layers.l25_c1_reuse import program as l25

@@ -61,8 +61,7 @@ def _available_bytes(worker, window, *, batch=None):
             if fixed_start <= start:
                 limit = start
                 break
-            if fixed_start < limit:
-                limit = fixed_start
+            limit = min(limit, fixed_start)
             break
         safe = (limit - start) // 128 * 128
         if safe > max_earlier:

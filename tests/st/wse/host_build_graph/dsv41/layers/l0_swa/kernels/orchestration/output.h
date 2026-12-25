@@ -15,9 +15,8 @@
 
 namespace dsv41::l0_swa {
 
-inline orchestration::Tasks deploy_output_ffn(
-    orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &attended
-) {
+inline orchestration::Tasks
+deploy_output_ffn(orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &attended) {
     namespace b = l0_bindings;
     const auto wo_input_args = b::wo_input(root);
     const auto wo = b::wo(root);

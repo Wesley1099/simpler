@@ -90,7 +90,10 @@ def revalidate(worker: Worker, view: SramOperand) -> None:
     """Tensor descriptors and layouts are immutable. Suballocations can be revoked independently."""
     memory = worker.device_memory(worker_id=view.child)
     window = memory.get_base_addr(memory="local", coreid=view.core)
-    if window.identity != view.window.identity or worker._fixed_memory_source_device(memory._worker_id, -1) != view.device:
+    if (
+        window.identity != view.window.identity
+        or worker._fixed_memory_source_device(memory._worker_id, -1) != view.device
+    ):
         raise ValueError("SRAM window or physical Device changed")
     if view.address is not None and view.address.base != view.base:
         raise ValueError("SRAM write address changed")

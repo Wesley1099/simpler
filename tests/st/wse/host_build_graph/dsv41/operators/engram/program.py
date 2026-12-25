@@ -21,7 +21,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 from ...common import fixed_global_regions as storage
 from ...common import host_binding
 from ...common.tensor_transfer import Endpoint
-from ...common.topology import placement_override, device_id
+from ...common.topology import device_id, placement_override
 from .kernels.orchestration import deploy as stages
 from .kernels.orchestration import layout as L
 

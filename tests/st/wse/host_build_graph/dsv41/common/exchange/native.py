@@ -203,12 +203,12 @@ class Plan:
 
 
 def _group(operations):
-    by_child = {0: []}
+    by_child = {}
     for child, operation in operations:
-        if child != 0:
-            raise ValueError("native exchange operations must target the selected Device")
-        by_child[0].append(operation)
-    batches = {0: []}
+        if type(child) is not int or child < 0:
+            raise ValueError("native exchange operations require non-negative child indices")
+        by_child.setdefault(child, []).append(operation)
+    batches = {child: [] for child in sorted(by_child)}
     for child, values in by_child.items():
         pending = []
         cores = set()
@@ -398,8 +398,16 @@ def prepare(
     All producer completion dependencies and all consumer acknowledgements must
     enclose Plan.launch before arena or GM reuse.
     """
-    if global_offset < 0 or global_offset % 64 or group_base not in (0, 4) or len(tuple(device_ids)) != 1:
-        raise ValueError("native exchange requires aligned storage and one four-lane Group range")
+    devices = tuple(device_ids)
+    if (
+        global_offset < 0
+        or global_offset % 64
+        or group_base not in (0, 4)
+        or not memories
+        or len(memories) != len(devices)
+        or len(set(devices)) != len(devices)
+    ):
+        raise ValueError("native exchange requires aligned storage, matching Devices and one four-lane Group range")
     publications = []
     gathers = []
     cursor = global_offset
@@ -513,8 +521,8 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
     receivers = tuple(receivers)
     memories = tuple(memories)
     devices = tuple(device_ids)
-    if len(devices) != 1:
-        raise ValueError("native region exchange requires one Device")
+    if not devices or len(memories) != len(devices) or len(set(devices)) != len(devices):
+        raise ValueError("native region exchange requires distinct Devices matching memory views")
     if not regions or group_base not in (0, 4) or global_offset < 0 or global_offset % 64:
         raise ValueError("region gather requires bounded regions and an aligned Group range")
     if len(receivers) != members or {rank for rank, _, _, _ in receivers} != set(range(members)):

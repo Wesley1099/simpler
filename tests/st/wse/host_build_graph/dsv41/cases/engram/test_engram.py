@@ -14,7 +14,7 @@ from simpler import Worker
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.engram import application as engram_case
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id, interleaved_owner
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, interleaved_owner, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.operators.engram import program as engram
 
 pytestmark = [

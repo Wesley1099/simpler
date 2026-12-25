@@ -21,7 +21,7 @@ from ...common.host_binding import physical_core_words, preparation
 from ...common.orchestration.native_arguments import StageViews
 from ...common.orchestration.standalone import bind_root, build_entry, input_carrier, require_entry
 from ...common.tensor_transfer import Endpoint
-from ...common.topology import physical_core_id, placement_override, device_id, interleaved_owner
+from ...common.topology import device_id, interleaved_owner, physical_core_id, placement_override
 from ..wo_input import program as input_program
 from .kernels.orchestration import deploy as N
 from .kernels.orchestration import layout as L

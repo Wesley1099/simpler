@@ -18,7 +18,6 @@ from .topology import (
     CORES,
     FA_GROUPS,
     LI_GROUPS,
-    LOGICAL_OWNERS_PER_REGION,
     RETICLES,
     ROWS,
     coordinate,
@@ -52,7 +51,9 @@ __all__ = [
 SOURCE_REVISION = "1e53e700343148eaa3e2558e289881e531afcf97"
 PHYSICAL_CORE_WORDS = 15
 ROUTED_UP = tuple(tuple(range(region_owner(r, 0), region_owner(r, 24))) for r in range(3))
-SHARED_UP = tuple(range(region_owner(3, 0), CORES)) + tuple(region_owner(r, lane) for r in range(3) for lane in (24, 25))
+SHARED_UP = tuple(range(region_owner(3, 0), CORES)) + tuple(
+    region_owner(r, lane) for r in range(3) for lane in (24, 25)
+)
 EXPERT_UP = (*ROUTED_UP, SHARED_UP)
 EXPERT_DOWN = tuple(tuple(range(region_owner(r, 0), region_owner(r, 20))) for r in range(RETICLES))
 

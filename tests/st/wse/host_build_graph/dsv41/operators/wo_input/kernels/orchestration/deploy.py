@@ -62,7 +62,9 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
         if existing.base != view.base or existing.tensor.buffer != view.tensor.buffer:
             raise ValueError("conflicting rotation replicas on one Core")
     active = tuple(cores[region_owner(index // 16, index % 16)] for index in range(64))
-    sizes = tuple(L.FRAME_BYTES + (2048 if coefficients is not None and (0, core) not in local else 0) for core in active)
+    sizes = tuple(
+        L.FRAME_BYTES + (2048 if coefficients is not None and (0, core) not in local else 0) for core in active
+    )
     windows, cleanup = allocate_frames(batch, active, sizes)
     initial = FrameInputs(batch)
     ordered = tuple(
@@ -70,11 +72,7 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
         for start in (0, 8)
         for reticle in range(4)
         for block in range(start, start + 8)
-    ) + tuple(
-        (0, cores[region_owner(reticle, block)])
-        for block in range(16, 30)
-        for reticle in range(4)
-    )
+    ) + tuple((0, cores[region_owner(reticle, block)]) for block in range(16, 30) for reticle in range(4))
     tables = [None] * 64
     remote = 0
     outputs = dict(codes=[], scales=[])

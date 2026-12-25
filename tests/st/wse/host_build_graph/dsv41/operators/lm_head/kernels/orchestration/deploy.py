@@ -18,7 +18,7 @@ from .....common.deployment import allocate_frames
 from .....common.host_binding import physical_core_words
 from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
-from .....common.topology import physical_core_id, interleaved_owner, region_owner
+from .....common.topology import interleaved_owner, physical_core_id, region_owner
 
 VOCAB = 129280
 HIDDEN = 5120

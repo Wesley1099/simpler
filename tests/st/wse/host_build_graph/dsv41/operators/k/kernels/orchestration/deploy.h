@@ -50,8 +50,8 @@ inline void submit_pipeline(const Args &args) {
                cache = args.template scalar<unsigned>(6);
     const auto delay = args.template scalar<uint64_t>(8);
     if (delay > 16777216 || (delay && !cache) || !rows || rows > 8 || owner >= 8 || mode > 2 || group >= 8 ||
-        cache > 1 || args.template scalar<uint64_t>(7) > 131072 - rows || args.tensor_count() != unsigned(16 + 24 * cache) ||
-        (cache && ((rows != 4 && rows != 8) || kernel != Kernel)))
+        cache > 1 || args.template scalar<uint64_t>(7) > 131072 - rows ||
+        args.tensor_count() != unsigned(16 + 24 * cache) || (cache && ((rows != 4 && rows != 8) || kernel != Kernel)))
         throw std::invalid_argument("invalid K pipeline placement or writeback");
     const auto device = rt_wse_device_id();
     auto core_at_rank = [&](unsigned rank) {
@@ -102,11 +102,22 @@ inline void submit_pipeline(const Args &args) {
 }
 
 template <class Args>
-inline orchestration::Tasks deploy(
-    orchestration::Composition &graph, const Args &args, const orchestration::Tasks &incoming = {}, bool = false
-) {
+inline orchestration::Tasks
+deploy(orchestration::Composition &graph, const Args &args, const orchestration::Tasks &incoming = {}, bool = false) {
     if (args.tensor_count() == 10)
-        return graph.call(args, [&](const Args &bound) { submit_post(bound); }, incoming);
-    return graph.call(args, [&](const Args &bound) { submit_pipeline(bound); }, incoming);
+        return graph.call(
+            args,
+            [&](const Args &bound) {
+                submit_post(bound);
+            },
+            incoming
+        );
+    return graph.call(
+        args,
+        [&](const Args &bound) {
+            submit_pipeline(bound);
+        },
+        incoming
+    );
 }
 }  // namespace dsv41::k

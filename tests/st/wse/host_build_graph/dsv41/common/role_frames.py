@@ -13,8 +13,8 @@ import struct
 
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from .deployment import FrameInputs, allocate_frames
 from . import host_binding
+from .deployment import FrameInputs, allocate_frames
 from .peer_binding import prepare_sram_peers
 from .tensor_transfer import Endpoint
 from .topology import device_id
@@ -141,7 +141,5 @@ def root_arguments(binding, header, sources):
         raise ValueError("rank words must use the single 32-bit Root encoding")
     for lo, hi in zip(words[::2], words[1::2], strict=True):
         root.add_scalar((lo & 0xFFFFFFFF) | ((hi & 0xFFFFFFFF) << 32))
-    host_binding.validate_root_budget(
-        root, physical_windows=binding["owners"], check_direction_order=True
-    )
+    host_binding.validate_root_budget(root, physical_windows=binding["owners"], check_direction_order=True)
     return root

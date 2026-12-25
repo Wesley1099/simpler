@@ -14,7 +14,7 @@ import numpy as np
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.frontend_plan import default_plan
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Edge, Endpoint
-from tests.st.wse.host_build_graph.dsv41.common.topology import physical_core_id, interleaved_owner, region_owner
+from tests.st.wse.host_build_graph.dsv41.common.topology import interleaved_owner, physical_core_id, region_owner
 
 
 def input_spec():

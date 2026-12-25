@@ -22,12 +22,11 @@ namespace dsv41::wo_input {
 #include "layout.h"
 
 template <class Args>
-inline orchestration::Tasks deploy(
-    orchestration::Composition &graph, const Args &root,
-    const orchestration::Tasks &incoming = {}
-) {
+inline orchestration::Tasks
+deploy(orchestration::Composition &graph, const Args &root, const orchestration::Tasks &incoming = {}) {
     const auto device = rt_wse_device_id();
-    if (unsigned(root.tensor_count()) < 192 || (unsigned(root.scalar_count()) != 4 && unsigned(root.scalar_count()) != 12))
+    if (unsigned(root.tensor_count()) < 192 ||
+        (unsigned(root.scalar_count()) != 4 && unsigned(root.scalar_count()) != 12))
         throw std::invalid_argument("invalid WO input root arguments");
     const unsigned group = root.template scalar<unsigned>(0);
     const unsigned attention = root.template scalar<unsigned>(1);

@@ -33,6 +33,8 @@ def test_single_key_rounding():
     sink = np.array([3.511698007583618], dtype=np.float32)
     output = recipes_attention_rows(query, [np.ones_like(query)], sink)
     np.testing.assert_array_equal(output, np.full_like(query, 0.0289306640625))
+
+
 @pytest.mark.parametrize("case", application.cases)
 def test_swa(case, tmp_path, st_platform, st_device_ids, monkeypatch):
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))

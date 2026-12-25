@@ -12,7 +12,6 @@
 import hashlib
 import json
 import logging
-import os
 import shutil
 import subprocess
 import tempfile
@@ -27,8 +26,8 @@ from ...common.deployment import (
     FA_GROUPS,
     LI_GROUPS,
     SOURCE_REVISION,
-    expert_owners,
     coordinate,
+    expert_owners,
 )
 from ...common.topology import DEVICE_CORES, physical_core_id, region_owner
 from .golden.backbone import slot_rows

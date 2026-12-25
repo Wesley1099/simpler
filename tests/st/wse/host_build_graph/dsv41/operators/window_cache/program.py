@@ -20,7 +20,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 from ...common.host_binding import encode_bf16, physical_core_words, preparation, resident_dependencies
 from ...common.orchestration.standalone import bind_root, build_entry, require_entry
 from ...common.rotation import bf16_rotation
-from ...common.topology import placement_override, device_id
+from ...common.topology import device_id, placement_override
 from .kernels.orchestration import deploy as deployment
 from .kernels.orchestration.deploy import arguments
 

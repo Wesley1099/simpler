@@ -24,7 +24,7 @@ from .....common.index_cache_binding import index_target_spans
 from .....common.index_traffic import track_transfers
 from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
-from .....common.topology import LOGICAL_OWNERS_PER_REGION, DEVICE_CORES, physical_core_id, placement_override
+from .....common.topology import DEVICE_CORES, LOGICAL_OWNERS_PER_REGION, physical_core_id, placement_override
 from .latent_binding import validate_latent_k64, validate_latent_source
 
 X_BYTES = 128 * 64 * 2

@@ -17,13 +17,9 @@ inline constexpr unsigned ReticleCount = 4;
 inline constexpr unsigned LogicalCoresPerRegion = 30;
 inline constexpr unsigned PhysicalCoresPerRegion = 36;
 
-constexpr unsigned region_owner(unsigned region, unsigned local) {
-    return region * LogicalCoresPerRegion + local;
-}
+constexpr unsigned region_owner(unsigned region, unsigned local) { return region * LogicalCoresPerRegion + local; }
 
-constexpr unsigned interleaved_owner(unsigned rank) {
-    return region_owner(rank % ReticleCount, rank / ReticleCount);
-}
+constexpr unsigned interleaved_owner(unsigned rank) { return region_owner(rank % ReticleCount, rank / ReticleCount); }
 
 constexpr unsigned physical_core_id(unsigned owner) {
     if (owner >= 120) throw std::invalid_argument("logical owner outside DSv4.1 range");
@@ -37,8 +33,7 @@ constexpr unsigned core_words(unsigned count) { return (count + CoresPerWord - 1
 
 template <class Args>
 inline unsigned physical_core_id(const Args &args, unsigned first_word, unsigned index, unsigned owner) {
-    if (unsigned(args.scalar_count()) <= first_word + index / CoresPerWord)
-        return physical_core_id(owner);
+    if (unsigned(args.scalar_count()) <= first_word + index / CoresPerWord) return physical_core_id(owner);
     const auto word = args.template scalar<uint64_t>(first_word + index / CoresPerWord);
     const auto core = static_cast<unsigned>((word >> (PhysicalCoreBits * (index % CoresPerWord))) & 0xffu);
     if (core >= PhysicalCoreCount) throw std::invalid_argument("physical Core outside DSv4.1 range");

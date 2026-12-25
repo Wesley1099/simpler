@@ -15,8 +15,8 @@
 #include <vector>
 
 namespace dsv41::window_qkv {
-inline constexpr unsigned Frames = 104, QueryBytes = 696640, KvBytes = 89152, QueryKernel = 17,
-                         CompensatedKernel = 137, KvKernel = 18;
+inline constexpr unsigned Frames = 104, QueryBytes = 696640, KvBytes = 89152, QueryKernel = 17, CompensatedKernel = 137,
+                          KvKernel = 18;
 
 template <class Args>
 inline orchestration::Tasks deploy_phase(

@@ -147,7 +147,9 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
             if not remapped:
                 return None
             return tuple(
-                cores[region_owner(panel, (7 * local + shift + panel) % 30)] for panel in range(4) for local in range(30)
+                cores[region_owner(panel, (7 * local + shift + panel) % 30)]
+                for panel in range(4)
+                for local in range(30)
             )
 
         for repetition in range(2):
@@ -197,7 +199,9 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
             assert bool(transfer_bytes) == remapped == second["exchange"]
             for deployment, count, shift in ((first, 30, 1), (second, 20, 5), (third, 20, 11)):
                 layout = placement(shift) or cores
-                expected = {core for panel in range(4) for core in layout[region_owner(panel, 0) : region_owner(panel, count)]}
+                expected = {
+                    core for panel in range(4) for core in layout[region_owner(panel, 0) : region_owner(panel, count)]
+                }
                 assert {core for _, core in deployment["placement"]} == expected
             config.enable_dep_gen = True
             _chain(worker, platform, work, bindings, children, batch, config, arguments)

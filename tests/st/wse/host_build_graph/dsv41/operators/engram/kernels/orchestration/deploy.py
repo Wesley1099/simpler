@@ -19,7 +19,7 @@ from .....common.host_binding import physical_core_words
 from .....common.orchestration.native_arguments import StageViews
 from .....common.peer_binding import SramPeerBinding, prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
-from .....common.topology import physical_core_id, interleaved_owner
+from .....common.topology import interleaved_owner, physical_core_id
 from . import layout as L
 
 TOKENS = 8

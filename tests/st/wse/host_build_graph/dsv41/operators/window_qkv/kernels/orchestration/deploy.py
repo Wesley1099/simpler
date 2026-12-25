@@ -12,7 +12,8 @@
 from simpler.task_interface import DataType, TensorArgType
 
 from .....common.deployment import FrameInputs, allocate_frames, logical_core_rows
-from .....common.host_binding import physical_core_words, tensor_endpoint as endpoint
+from .....common.host_binding import physical_core_words
+from .....common.host_binding import tensor_endpoint as endpoint
 from .....common.orchestration.native_arguments import StageViews
 from .....common.peer_binding import prepare_sram_peers
 from .....common.rotation import RotationReplica
@@ -53,9 +54,7 @@ def prepare(  # noqa: PLR0912
     query = tuple(
         physical_core_id(region_owner(rank % 4, query_rows[rank % 4][rank // 4]), core_ids) for rank in range(64)
     )
-    kv = tuple(
-        physical_core_id(region_owner(rank % 4, kv_rows[rank % 4][rank // 4]), core_ids) for rank in range(40)
-    )
+    kv = tuple(physical_core_id(region_owner(rank % 4, kv_rows[rank % 4][rank // 4]), core_ids) for rank in range(40))
     cores = query + kv
     sizes = (QUERY_BYTES,) * 64 + (KV_BYTES + 1600,) * 32 + (KV_BYTES - 2048 + 1600,) * 8
     flat, cleanup = allocate_frames(batch, cores, sizes)

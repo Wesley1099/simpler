@@ -288,7 +288,7 @@ def _paged_graph(layer, folder, expected, doc=None):
     if 136 in expected:
         required.append((244, 136))
     assert set(ids) == expected.keys(), (set(ids), expected.keys())
-    assert (set(ids.values()) == set(orders) if standalone else set(ids.values()) <= set(orders))
+    assert set(ids.values()) == set(orders) if standalone else set(ids.values()) <= set(orders)
     assert len(ids) == len(doc["tasks"])
     for a, b in required:
         assert (ids[a], ids[b]) in edges, (a, b)
@@ -393,7 +393,7 @@ def _check_dispatch(binding, layer, path, expected):
     return _bounds(kernels.values())
 
 
-def check_chain(binding, submission=None):
+def check_chain(binding, submission=None):  # noqa: PLR0912 -- whole-chain submission audit.
     """Join the shared single-Device submission to the combined DAG and optional PE records."""
     assert len(binding.runs) == 1
     expected_dense = [(0, physical_core_id(interleaved_owner(r))) for r in range(80)]

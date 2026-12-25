@@ -76,7 +76,6 @@ def _register_results(batch, view):
 
 def prepare(batch, inputs, *, device_ids, cores, rms_epsilon, group_id, pending_x=False):
     devices = (device_id(batch.worker, device_ids),)
-    direct = batch.worker.level == 2
     rows = _group(cores, rms_epsilon, group_id, inputs, pending_x)
     sources = _sources(batch, inputs, devices)
     flat, cleanup = allocate_frames(batch, tuple(core for row in rows for core in row), ARENA_BYTES + 3200)

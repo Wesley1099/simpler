@@ -49,7 +49,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
         v[1] = external_x ? root.tensor(Owners + rank).ref() : frame.slice(0, arena + Shard, arena + 2 * Shard);
         v[2] = frame.slice(0, frame.nbytes() - directory, frame.nbytes());
         v[3] = frame.slice(0, arena, arena + Shard);
-        for (auto &tensor : v) tensor.manual_dep = true;
+        for (auto &tensor : v)
+            tensor.manual_dep = true;
         auto &block = blocks[rank];
         block.add_inout(v[0]);
         block.add_input(v[1], v[2]);

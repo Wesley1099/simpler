@@ -18,7 +18,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.indexer_checks import chec
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.hc_qa import golden as hc_golden
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import encode_bf16, same_span
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id, interleaved_owner
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, interleaved_owner, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program as hc_program
 from tests.st.wse.host_build_graph.dsv41.operators.weights import program
 

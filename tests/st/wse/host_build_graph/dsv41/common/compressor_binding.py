@@ -24,7 +24,7 @@ from . import host_binding
 from .deployment import allocate_frames
 from .orchestration.native_arguments import NativeBindings, StageViews
 from .tensor_transfer import Endpoint
-from .topology import physical_core_id, placement_override, device_id, interleaved_owner
+from .topology import device_id, interleaved_owner, physical_core_id, placement_override
 
 
 def activation(source, worker, batch):
@@ -79,7 +79,10 @@ def frames(worker, memories, devices, sites, ranks, sizes, batch, offset, activa
         if type(offset) is not int or offset < 0 or offset % 64:
             raise ValueError("compressor arena offset must be nonnegative and 64-byte aligned")
         allocated = tuple(memories[0].get_base_addr(coreid=k) + offset for k in cores)
-    frames = [Endpoint(address, size, 0, core, devices[0]) for address, size, core in zip(allocated, sizes, cores, strict=True)]
+    frames = [
+        Endpoint(address, size, 0, core, devices[0])
+        for address, size, core in zip(allocated, sizes, cores, strict=True)
+    ]
     host_binding.validate(
         memories,
         devices,

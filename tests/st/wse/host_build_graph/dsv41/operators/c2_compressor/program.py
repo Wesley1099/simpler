@@ -18,8 +18,6 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, CoreCallable
 from simpler.worker import RunHandle, RunReclamationUnconfirmed
 
-from simpler_setup.kernel_compiler import KernelCompiler
-
 from ...common import compressor_binding, host_binding
 from ...common import fixed_global_regions as storage
 from ...common.compiler import flash_norm_compiler

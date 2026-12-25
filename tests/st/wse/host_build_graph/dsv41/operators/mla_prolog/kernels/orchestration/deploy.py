@@ -344,9 +344,7 @@ def prepare(
         operands = {}
         for core, operand in zip(qkv["query_cores"], qkv["activations"][name], strict=True):
             start = operand.address
-            operands[core] = batch.view(
-                start.tensor(shape, DataType.UINT8), child=0, core=core, address=start
-            )
+            operands[core] = batch.view(start.tensor(shape, DataType.UINT8), child=0, core=core, address=start)
         result["outputs"][name] = dict(
             windows=({core: v.tensor for core, v in operands.items()},),
             operands=(operands,),

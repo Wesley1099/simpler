@@ -27,8 +27,8 @@ inline orchestration::Tasks deploy(
     if (!args.scalar_count() && !args.tensor_count()) return incoming;
     const unsigned n = args.scalar<unsigned>(0), stage = args.scalar<unsigned>(1);
     const auto kernel = args.scalar<unsigned>(2);
-    if (!n || n > MaxBlocks || args.tensor_count() != n * Fields ||
-        args.scalar_count() != 3 + (n + 7) / 8 || (stage != 1 && stage != 2))
+    if (!n || n > MaxBlocks || args.tensor_count() != n * Fields || args.scalar_count() != 3 + (n + 7) / 8 ||
+        (stage != 1 && stage != 2))
         throw std::invalid_argument("invalid Q stage views");
     std::vector<CoreTaskArgs> blocks(n);
     std::vector<std::array<Tensor, Fields>> views(n);

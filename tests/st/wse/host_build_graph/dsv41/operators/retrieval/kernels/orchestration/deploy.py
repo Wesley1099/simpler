@@ -20,7 +20,6 @@ from simpler.task_interface import DataType, TensorArgType
 
 from .....common import fixed_global_regions as storage
 from .....common import host_binding
-from .....common.orchestration.native_arguments import StageViews
 from .....common.candidate_pool import require_candidates
 from .....common.deployment import CORES, LI_GROUPS
 from .....common.index_scan_inputs import (
@@ -32,11 +31,13 @@ from .....common.index_scan_inputs import (
     scan_page_slice,
 )
 from .....common.index_traffic import track_transfers
+from .....common.orchestration.native_arguments import StageViews
 from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
 from .....common.topology import REGION_CORES, device_id, physical_core_id, placement_override
 from . import layout as L
 from .cache import PoolUpload, bind_cache, cache_operand, plan_cache
+
 
 def check_scan_groups(token_sites, *, lanes=1, layer_barrier=False):
     """Account for the K138 token Groups and the optional whole-layer barrier."""

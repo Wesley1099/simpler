@@ -123,8 +123,7 @@ def _wse_reference(sample):
 
 def _assert_checks(checks):
     failed = {
-        run: {name: item for name, item in results.items() if not item["passed"]}
-        for run, results in checks.items()
+        run: {name: item for name, item in results.items() if not item["passed"]} for run, results in checks.items()
     }
     assert not any(failed.values()), failed
 

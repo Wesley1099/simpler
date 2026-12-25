@@ -29,7 +29,7 @@ from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import nati
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import validate_root_budget
 from tests.st.wse.host_build_graph.dsv41.common.orchestration.native_arguments import NativeBindings, StageViews
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id, interleaved_owner, region_owner
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, interleaved_owner, physical_core_id, region_owner
 from tests.st.wse.host_build_graph.dsv41.operators.engram import program as engram
 from tests.st.wse.host_build_graph.dsv41.operators.ffn import program as ffn
 from tests.st.wse.host_build_graph.dsv41.operators.gate import program as gate

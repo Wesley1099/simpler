@@ -69,7 +69,6 @@ def _sources(batch, front, devices, name, shape, dtype):
     ):
         raise ValueError("attention producer belongs to another Worker or mapping")
     sources = {}
-    direct = True
     for group in FA_GROUPS:
         for owner in group:
             core = physical_core_id(owner, front.get("physical_cores"))
@@ -115,7 +114,6 @@ def _plan(batch, inputs, devices, cores):
     visible = np.asarray(inputs["visible"])
     if visible.shape != (8, 128) or visible.dtype.kind not in "iu" or np.any(visible < -1) or np.any(visible >= 256):
         raise ValueError("Window slots must be -1 or row indices in the producer's 256 records")
-    direct = True
     rows, sizes = [[] for _ in cores], [[] for _ in cores]
     roles = [0] * len(cores)
     plans = {}

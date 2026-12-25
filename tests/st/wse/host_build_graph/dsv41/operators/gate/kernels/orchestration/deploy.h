@@ -21,10 +21,8 @@
 namespace dsv41::gate {
 
 template <class Args>
-inline orchestration::Tasks deploy(
-    orchestration::Composition &graph, const Args &root,
-    const orchestration::Tasks &incoming = {}
-) {
+inline orchestration::Tasks
+deploy(orchestration::Composition &graph, const Args &root, const orchestration::Tasks &incoming = {}) {
     constexpr unsigned Blocks = 120, Header = 4;
     if (unsigned(root.tensor_count()) < Blocks || unsigned(root.scalar_count()) < Header + Blocks / 2)
         throw std::invalid_argument("invalid gate root arguments");
@@ -48,8 +46,7 @@ inline orchestration::Tasks deploy(
         const unsigned slot = static_cast<unsigned>((word >> 16) & 7u);
         const unsigned lane = static_cast<unsigned>((word >> 19) & 127u);
         if (slot > 4) throw std::invalid_argument("invalid gate role slot");
-        if (slot >= 1 && slot <= 3 && lane == 0)
-            word |= ((rows >> (16 * (slot - 1))) & 0xffffull) << 26;
+        if (slot >= 1 && slot <= 3 && lane == 0) word |= ((rows >> (16 * (slot - 1))) & 0xffffull) << 26;
         const unsigned core = static_cast<unsigned>(word & 255u);
         if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid gate owner");
         seen[core] = true;

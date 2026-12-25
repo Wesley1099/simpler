@@ -37,6 +37,7 @@ from .layout import (
     WORKSPACE_BYTES,
 )
 
+
 @dataclass
 class Deployment:
     task_args_by_device: list

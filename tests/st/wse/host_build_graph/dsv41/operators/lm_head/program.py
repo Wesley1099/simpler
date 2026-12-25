@@ -20,8 +20,7 @@ from simpler.task_interface import ChipCallable, CoreCallable, DataType, TaskArg
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common import fixed_global_regions as storage
-from ...common.host_binding import encode_bf16, preparation
-from ...common.host_binding import physical_core_words
+from ...common.host_binding import encode_bf16, physical_core_words, preparation
 from ...common.topology import CORES, device_id, physical_core_id, placement_override
 from .kernels.orchestration import deploy
 

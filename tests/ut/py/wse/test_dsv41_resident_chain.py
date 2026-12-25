@@ -178,9 +178,7 @@ def test_activation_handoff_requires_original_combine():
 
 def test_pending_candidates_are_batch_local():
     batch = SimpleNamespace(worker=object())
-    scan = Mock(
-        spec=retrieval.Deployment, batch=batch, device_ids=(0,), outputs={"cand_pool": {0: object()}}
-    )
+    scan = Mock(spec=retrieval.Deployment, batch=batch, device_ids=(0,), outputs={"cand_pool": {0: object()}})
     scan.candidate_cache = {}
     scan.frames = {(t, 0): SimpleNamespace(visible=1017 + t) for t in range(8)}
     scan.signature = scan._signature()

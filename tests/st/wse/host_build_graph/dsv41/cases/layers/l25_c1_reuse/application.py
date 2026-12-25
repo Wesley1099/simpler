@@ -10,7 +10,7 @@
 """Original full layer comparison and native public build/deploy entry."""
 
 from ....common.deployment import EXPERT_UP, FA_GROUPS, expert_owners
-from ....common.topology import physical_core_id, interleaved_owner
+from ....common.topology import interleaved_owner, physical_core_id
 from ....layers.l25_c1_reuse.program import build
 from ....layers.l25_c1_reuse.program import deploy as deploy_component
 from ...common.layer_outputs import assemble, validate_c1_layout

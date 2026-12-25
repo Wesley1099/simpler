@@ -29,12 +29,10 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     for (unsigned rank = 0; rank < Blocks; ++rank) {
         const auto frame = root.tensor(2 * rank).ref();
         const auto weight = root.tensor(2 * rank + 1).ref();
-        const unsigned width = 16 * (((rank + 1) * (129280 / 16)) / Blocks -
-                                     (rank * (129280 / 16)) / Blocks);
+        const unsigned width = 16 * (((rank + 1) * (129280 / 16)) / Blocks - (rank * (129280 / 16)) / Blocks);
         const auto source = frame.slice(0, 0, 8 * 5120 * 2);
         const auto partial = frame.slice(0, 8 * 5120 * 2, 8 * 5120 * 2 + 16 * width);
-        const auto directory = frame.slice(0, 8 * 5120 * 2 + 16 * width,
-                                           8 * 5120 * 2 + 16 * width + 40);
+        const auto directory = frame.slice(0, 8 * 5120 * 2 + 16 * width, 8 * 5120 * 2 + 16 * width + 40);
         auto &block = blocks[rank];
         block.add_input(source);
         block.add_inout(partial);

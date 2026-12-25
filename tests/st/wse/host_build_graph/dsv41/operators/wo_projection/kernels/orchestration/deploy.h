@@ -28,9 +28,8 @@ inline orchestration::Tasks deploy(
         args,
         [&](const ChipTaskArgs &) {
             constexpr unsigned Header = 4, RankWords = Projections / 8, PlacementWords = Slots / 8;
-            if (args.tensor_count() != Tensors ||
-                (args.scalar_count() != Header + RankWords &&
-                 args.scalar_count() != Header + RankWords + PlacementWords))
+            if (args.tensor_count() != Tensors || (args.scalar_count() != Header + RankWords &&
+                                                   args.scalar_count() != Header + RankWords + PlacementWords))
                 throw std::invalid_argument("invalid WO projection stage views");
             const auto device = rt_wse_device_id();
             const unsigned group = args.scalar<unsigned>(0);

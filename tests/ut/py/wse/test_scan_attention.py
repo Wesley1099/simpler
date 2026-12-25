@@ -9,7 +9,6 @@
 
 """Checks for the DSV4.1 Scan and attention ABI, placement constraints and consumer lifetimes."""
 
-import json
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from types import SimpleNamespace

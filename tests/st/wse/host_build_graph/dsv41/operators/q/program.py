@@ -115,11 +115,7 @@ def prepare(
             kernels["producer"] = fixture.kernel
         stages = binding.stages()
         stages["producer"] = indexer_runtime.arguments(fixture, 1)
-        stages["qa"] = (
-            (qa_norm.arguments(qa, 0),)
-            if qa is not None
-            else indexer_runtime.empty(1)
-        )
+        stages["qa"] = (qa_norm.arguments(qa, 0),) if qa is not None else indexer_runtime.empty(1)
         binding.root = indexer_runtime.Root(
             batch,
             devices,

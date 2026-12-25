@@ -25,9 +25,8 @@ inline BoundFront bind_front(const Args &root) {
 }
 
 template <class Args>
-inline orchestration::Tasks deploy_bound(
-    orchestration::Composition &graph, const Args &root, const orchestration::Tasks &incoming = {}
-) {
+inline orchestration::Tasks
+deploy_bound(orchestration::Composition &graph, const Args &root, const orchestration::Tasks &incoming = {}) {
     const auto front = bind_front(root);
     return deploy(
         graph, *front.hc, *front.qa, *front.qkv, *front.cache, *front.hidden, *front.qr, *front.query, incoming

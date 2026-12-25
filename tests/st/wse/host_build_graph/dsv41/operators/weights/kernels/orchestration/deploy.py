@@ -20,7 +20,7 @@ from .....common import host_binding, indexer_exchange, indexer_runtime, peer_bi
 from .....common.deployment import allocate_frames
 from .....common.host_binding import physical_core_words
 from .....common.tensor_transfer import Endpoint
-from .....common.topology import CORES, physical_core_id, interleaved_owner
+from .....common.topology import CORES, interleaved_owner, physical_core_id
 from . import layout as L
 
 OWNER = 37

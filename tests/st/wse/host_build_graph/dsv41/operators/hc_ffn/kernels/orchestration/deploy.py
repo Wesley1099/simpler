@@ -119,9 +119,8 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
                 size += count
         if not pending:
             size = (
-                (size + L.WORKSPACE_ALIGNMENT - 1) // L.WORKSPACE_ALIGNMENT * L.WORKSPACE_ALIGNMENT
-                + L.STANDALONE_WORKSPACE_BYTES
-            )
+                size + L.WORKSPACE_ALIGNMENT - 1
+            ) // L.WORKSPACE_ALIGNMENT * L.WORKSPACE_ALIGNMENT + L.STANDALONE_WORKSPACE_BYTES
         masks.append(mask)
         sizes.append(size)
     addresses, cleanup = allocate_frames(batch, tuple(core for _, core in slots), sizes)

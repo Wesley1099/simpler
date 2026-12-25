@@ -14,8 +14,6 @@ import numpy as np
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CoreCallable
 
-from simpler_setup.kernel_compiler import KernelCompiler
-
 from ...common import host_binding
 from ...common.compiler import compiler_with_flags
 from ...common.deployment import PHYSICAL_CORE_WORDS

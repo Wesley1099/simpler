@@ -209,7 +209,10 @@ def _host_selection(inputs, selected, table, slots):
     if len(mapping) != 8 or any(type(r) is not int or not 0 <= r < 120 for r in mapping) or len(set(mapping)) != 8:
         raise ValueError("roots must name eight distinct logical Cores")
     return Selection(
-        TOKEN_ROOT, counts, headers, tuple((0, physical_core_id(owners[rank], inputs.get("core_ids"))) for rank in mapping)
+        TOKEN_ROOT,
+        counts,
+        headers,
+        tuple((0, physical_core_id(owners[rank], inputs.get("core_ids"))) for rank in mapping),
     )
 
 

@@ -52,9 +52,7 @@ def test_internal_frame_ownership():
 
 def test_candidate_root_identity():
     pool = [
-        SimpleNamespace(
-            child=0, core=physical_core_id(i), device_id=0, nbytes=8196, address=SimpleNamespace(base=1024)
-        )
+        SimpleNamespace(child=0, core=physical_core_id(i), device_id=0, nbytes=8196, address=SimpleNamespace(base=1024))
         for i in range(120)
     ]
     roots = [g[0] for g in LI_GROUPS]

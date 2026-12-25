@@ -3,7 +3,7 @@
  * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
  * CANN Open Software License Agreement Version 2.0 (the "License").
  * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
  * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
@@ -21,8 +21,7 @@ template <class Args>
 inline void submit(const Args &args) {
     constexpr unsigned Cores = 144;
     constexpr unsigned HeaderWords = 4 + (Cores + 63) / 64;
-    if (args.scalar_count() < HeaderWords)
-        throw std::invalid_argument("missing Indexer exchange placement");
+    if (args.scalar_count() < HeaderWords) throw std::invalid_argument("missing Indexer exchange placement");
     const unsigned group = args.template scalar<unsigned>(1), fields = args.template scalar<unsigned>(2);
     const unsigned count = args.template scalar<unsigned>(3);
     if (group >= WSE_GROUP_COUNT || (fields != 2 && fields != 3) || !count || count > Cores ||
@@ -62,14 +61,19 @@ inline void submit(const Args &args) {
 }
 
 template <class Args>
-inline orchestration::Tasks deploy(
-    orchestration::Composition &graph, const Args &args, const orchestration::Tasks &ready = {}
-) {
+inline orchestration::Tasks
+deploy(orchestration::Composition &graph, const Args &args, const orchestration::Tasks &ready = {}) {
     if (!args.scalar_count()) {
         if (args.tensor_count()) throw std::invalid_argument("exchange has no placement");
         return ready;
     }
-    return graph.call(args, [&](const Args &bound) { submit(bound); }, ready);
+    return graph.call(
+        args,
+        [&](const Args &bound) {
+            submit(bound);
+        },
+        ready
+    );
 }
 
 }  // namespace dsv41::indexer_exchange
