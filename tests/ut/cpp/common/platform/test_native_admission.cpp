@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
 #include <functional>
 #include <new>
 #include <limits>
@@ -1717,7 +1718,6 @@ TEST_F(NativeAdmissionTest, ReusedSlotReleasesCallerBorrowOnlyAfterItsOwnBoundar
                 ChipStorageTaskArgs args;
                 args.add_tensor(tensor);
                 CallConfig config{};
-                config.set_outer_calendar_hash(0u);
                 auto actual_state = [&]() {
                     require(worker.native_runs_.size() == 1, 2);
                     return static_cast<NativeRunContext<DeviceRunnerBase> *>(
@@ -1865,7 +1865,6 @@ TEST_F(NativeAdmissionTest, LaneObserverErrorsSurviveCompletedProgramDownloads) 
             std::vector<uint8_t> first_host(16384 * sizeof(float), 0x71);
             std::vector<uint8_t> second_host(first_host.size(), 0x71);
             CallConfig config{};
-            config.set_outer_calendar_hash(0u);
             auto submit = [&](std::vector<uint8_t> &host, uint32_t slot, uint64_t run_id, uint8_t result) {
                 ChipTensor tensor;
                 const uint32_t shape[] = {static_cast<uint32_t>(host.size())};
@@ -2322,6 +2321,57 @@ TEST_F(NativeAdmissionTest, RepeatedReadOnlyHostInputReusesDeviceStaging) {
         ASSERT_EQ(simpler_launch_run(&runner, input.storage), 0);
         ASSERT_EQ(simpler_wait_run(&runner, input.storage), 0);
         ASSERT_EQ(simpler_finalize_run(&runner, input.storage), 0);
+    }
+}
+
+TEST_F(NativeAdmissionTest, ProgramRefreshesHostOperandsAndReusesResidentInput) {
+    class MixedRunner : public FencedCompletionRunner {
+    public:
+        MixedRunner() { callables_.at(1).signature = {ArgDirection::IN, ArgDirection::INOUT, ArgDirection::IN}; }
+    } runner;
+    std::array<uint8_t, 16> input{}, inout{}, resident{};
+    const uint32_t shape[] = {input.size()};
+    ChipTensor source, state, weight;
+    source.init_external(input.data(), input.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
+    state.init_external(inout.data(), inout.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
+    weight.init_external(resident.data(), resident.size(), shape, 1, DataType::UINT8, AddressSpace::DEVICE);
+    resident.fill(3);
+    for (uint64_t epoch : {1u, 2u}) {
+        SCOPED_TRACE(epoch);
+        const auto value = static_cast<uint8_t>(5 + 2 * epoch);
+        input.fill(value);
+        inout.fill(value + 1);
+        Attempt active(runner, 0, epoch);
+        active.args.tensor(0) = source;
+        active.args.add_tensor(state);
+        active.args.add_tensor(weight);
+        control().uploads.clear();
+        ASSERT_EQ(active.prepare(), 0);
+        const auto &bound = bound_runtime(active).get_orch_args();
+        auto *x = bound.tensor(0).data_as<uint8_t>();
+        auto *y = bound.tensor(1).data_as<uint8_t>();
+        auto *w = bound.tensor(2).data_as<uint8_t>();
+        EXPECT_NE(x, input.data());
+        EXPECT_NE(y, inout.data());
+        EXPECT_EQ(std::memcmp(x, input.data(), input.size()), 0);
+        EXPECT_EQ(std::memcmp(y, inout.data(), inout.size()), 0);
+        ASSERT_EQ(w, resident.data());
+        ASSERT_EQ(simpler_launch_run(&runner, active.storage), 0);
+        // Emulate the kernel before the completion event makes the host result visible.
+        for (size_t i = 0; i < inout.size(); ++i) {
+            y[i] += x[i] + w[i];
+        }
+        control().events_complete = true;
+        ASSERT_EQ(simpler_poll_run(&runner, active.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+        ASSERT_EQ(simpler_wait_run(&runner, active.storage), 0);
+        ASSERT_EQ(simpler_finalize_run(&runner, active.storage), 0);
+        for (const auto &copy : control().uploads) {
+            EXPECT_NE(copy.first, resident.data());
+            EXPECT_NE(copy.second, resident.data());
+        }
+        EXPECT_TRUE(std::all_of(inout.begin(), inout.end(), [value](uint8_t b) {
+            return b == 2 * value + 4;
+        }));
     }
 }
 
@@ -3232,7 +3282,6 @@ static void check_retirement_pending_program_lane(bool blocking) {
     {
         ChipRunLane lane(worker);
         CallConfig config{};
-        config.set_outer_calendar_hash(0u);
         std::array<std::vector<uint8_t>, 3> host{
             std::vector<uint8_t>(64, 0x71), std::vector<uint8_t>(64, 0x71), std::vector<uint8_t>(64, 0x71)
         };
@@ -3918,47 +3967,49 @@ TEST_F(NativeAdmissionTest, InvalidCalendarPgoModeRejectedAndContextRemainsReusa
     EXPECT_EQ(runner.workspace_live_consumers(), 0u);
 }
 
+class CalendarHostRunner : public Runner {
+public:
+    using Runner::Runner;
+
+    // Only a registered Host orchestration image owns a Calendar cache.
+    void attach_image() {
+        auto &image = callables_.at(1).host_dlopen_handle;
+        image = dlopen(nullptr, RTLD_NOW | RTLD_LOCAL);
+        ASSERT_NE(image, nullptr);
+    }
+};
+
 TEST_F(NativeAdmissionTest, OuterCalendarHashRequiredInAllModesWhenA5HbgCacheIsEnabled) {
-    Runner runner;
+    CalendarHostRunner runner;
     const auto platform = std::string_view(SIMPLER_PLATFORM_NAME);
     const bool a5_hbg =
         (platform == "a5" || platform == "a5sim") && std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph";
+    if (a5_hbg) ASSERT_NO_FATAL_FAILURE(runner.attach_image());
 
-    Attempt omitted(runner, 0, 10);
-    omitted.config.clear_outer_calendar_hash();
-    if (a5_hbg) {
-        EXPECT_EQ(omitted.prepare(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
-        EXPECT_TRUE(omitted.empty());
+    omit_outer_calendar_hash = true;
+    for (int32_t mode :
+         {CallConfig::kCalendarPgoDefault, CallConfig::kCalendarPgoGraphOnly, CallConfig::kCalendarPgoDisabled}) {
+        SCOPED_TRACE(mode);
+        Attempt omitted(runner, 0, 10 + mode);
+        omitted.config.calendar_pgo_mode = mode;
+        if (a5_hbg) {
+            const int prior = callbacks;
+            ASSERT_EQ(omitted.prepare(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+            EXPECT_EQ(callbacks, prior + 1);
+            ASSERT_TRUE(omitted.consume_release());
+        }
         EXPECT_EQ(
             simpler_run(&runner, omitted.storage, 1, &omitted.args, &omitted.config, &omitted.descriptor),
-            PTO_RUNTIME_ERR_INVALID_ARGUMENT
+            a5_hbg ? PTO_RUNTIME_ERR_INVALID_ARGUMENT : 0
         );
+        if (a5_hbg) ASSERT_TRUE(omitted.consume_release());
         EXPECT_TRUE(omitted.empty());
-
-        for (int32_t mode : {CallConfig::kCalendarPgoGraphOnly, CallConfig::kCalendarPgoDisabled}) {
-            omitted.config.calendar_pgo_mode = mode;
-            EXPECT_EQ(omitted.prepare(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
-            EXPECT_TRUE(omitted.empty());
-            EXPECT_EQ(
-                simpler_run(&runner, omitted.storage, 1, &omitted.args, &omitted.config, &omitted.descriptor),
-                PTO_RUNTIME_ERR_INVALID_ARGUMENT
-            );
-            EXPECT_TRUE(omitted.empty());
-        }
-
-        Attempt explicit_zero(runner, 0, 12);
-        explicit_zero.config.set_outer_calendar_hash(0u);
-        EXPECT_EQ(
-            simpler_run(
-                &runner, explicit_zero.storage, 1, &explicit_zero.args, &explicit_zero.config, &explicit_zero.descriptor
-            ),
-            0
-        );
-
-        Runner pgo_off_runner;
+    }
+    if (a5_hbg) {
+        CalendarHostRunner pgo_off_runner;
+        ASSERT_NO_FATAL_FAILURE(pgo_off_runner.attach_image());
         pgo_off_runner.disable_calendar_pgo();
         Attempt worker_disabled(pgo_off_runner, 0, 13);
-        worker_disabled.config.clear_outer_calendar_hash();
         EXPECT_EQ(
             simpler_run(
                 &pgo_off_runner, worker_disabled.storage, 1, &worker_disabled.args, &worker_disabled.config,
@@ -3966,8 +4017,15 @@ TEST_F(NativeAdmissionTest, OuterCalendarHashRequiredInAllModesWhenA5HbgCacheIsE
             ),
             0
         );
-    } else {
-        EXPECT_EQ(simpler_run(&runner, omitted.storage, 1, &omitted.args, &omitted.config, &omitted.descriptor), 0);
+
+        omit_outer_calendar_hash = false;
+        Attempt explicit_zero(runner, 0, 14);
+        EXPECT_EQ(
+            simpler_run(
+                &runner, explicit_zero.storage, 1, &explicit_zero.args, &explicit_zero.config, &explicit_zero.descriptor
+            ),
+            0
+        );
     }
     EXPECT_EQ(runner.reservations(), 0u);
     EXPECT_EQ(runner.workspace_live_consumers(), 0u);
@@ -5104,10 +5162,10 @@ TEST_F(NativeAdmissionTest, CalendarRetriesAndCancelsTheSavedGraphUnderOnePoolQu
     if ((platform != "a5" && platform != "a5sim") || std::string_view(SIMPLER_RUNTIME_NAME) != "host_build_graph")
         GTEST_SKIP() << "A5 HBG calendar counter quota";
 
-    class QuotaRunner : public Runner {
+    class QuotaRunner : public CalendarHostRunner {
     public:
         QuotaRunner() :
-            Runner(true, AdmissionMode::FixedGrant) {}
+            CalendarHostRunner(true, AdmissionMode::FixedGrant) {}
         scheduler_notification_test::Fixture notifications;
         int acquire_scheduler_notifications(
             uint32_t slot, SchedulerNotificationPurpose purpose, size_t count, SchedulerDoneNotifications *out
@@ -5122,6 +5180,7 @@ TEST_F(NativeAdmissionTest, CalendarRetriesAndCancelsTheSavedGraphUnderOnePoolQu
         SCOPED_TRACE(automatic);
         SCOPED_TRACE(cancel);
         QuotaRunner runner;
+        ASSERT_NO_FATAL_FAILURE(runner.attach_image());
         ASSERT_TRUE(runner.set_run_resource_grant(2));
         if (automatic) runner.enable_automatic_admission();
         ASSERT_EQ(runner.automatic_admission_enabled(), automatic);
@@ -7037,92 +7096,45 @@ size_t uploads_to(const void *target) {
 }
 }  // namespace
 
-#if defined(SIMPLER_TEST_LINKER_WRAP) && defined(CONTEXT_ARCH_A5)
-static int cmo_query_error = 0;
-static uintptr_t abandoned_cmo_owner = 0;
-extern "C" int __real_dma_workspace_provision(uint32_t, uint64_t *, int, void **, int32_t);
-extern "C" int __wrap_dma_workspace_provision(uint32_t mask, uint64_t *slots, int count, void **owner, int32_t ms) {
-    const int rc = __real_dma_workspace_provision(mask, slots, count, owner, ms);
-    if (rc != 0 || !(mask & kSdmaCmoBit) || !cmo_query_error) return rc;
-    std::fill_n(slots, count, 0);
-    return cmo_query_error;
-}
-
-extern "C" void __real_dma_workspace_abandon_after_reset(void *);
-extern "C" void __wrap_dma_workspace_abandon_after_reset(void *owner) {
-    if (cmo_query_error) abandoned_cmo_owner = reinterpret_cast<uintptr_t>(owner);
-    __real_dma_workspace_abandon_after_reset(owner);
-}
-
-TEST_F(NativeAdmissionTest, CmoQueryDeviceFaultReachesFatalClose) {
+#ifdef CONTEXT_ARCH_A5
+TEST_F(NativeAdmissionTest, ProgramRequiresAnSdmaQueueForEveryLaunchLaneBeforePublishing) {
     struct InitRunner : GateRecoveryRunner {
+        using GateRecoveryRunner::dma_workspace_addr_;
         using GateRecoveryRunner::dma_workspace_handle_;
+        using GateRecoveryRunner::sdma_channel_count_;
         InitRunner() {
             device_id_ = -1;
             worker_layout_.reset();
             reset_succeeds = true;
+            max_block_dim_ = 32;
         }
     };
-    auto restore = RAIIScopeGuard([] {
-        cmo_query_error = 0;
-        abandoned_cmo_owner = 0;
-    });
     control().loader_start_rc = 0;
     auto env = test_runtime_env();
-    env.sdma_cmo = 1;
     const uint8_t binary = 1;
-    for (int rc : {static_cast<int>(COMM_RECLAMATION_UNCONFIRMED), 507018}) {
+    for (uint32_t width : {48U, 64U, 72U, 0U}) {
         InitRunner runner;
-        cmo_query_error = rc;
-        abandoned_cmo_owner = 0;
+        control().sdma_channels = width;
+        control().sdma_query_rc = width == 0 ? 507018 : 0;
+        const int expected = width == 48 ? PTO_RUNTIME_ERR_UNSUPPORTED : control().sdma_query_rc;
         ASSERT_EQ(
             simpler_init(
                 &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(),
                 aicore_executor.size(), &binary, 1, &env, nullptr, 0
             ),
-            rc
+            expected
         );
-        EXPECT_EQ(runner.quarantine_rc, rc == 507018 ? rc : 0);
-        const auto owner = reinterpret_cast<uintptr_t>(runner.dma_workspace_handle_);
-        ASSERT_NE(owner, 0U);
-        EXPECT_EQ(runner.dma_workspace_owner(), nullptr);
-        EXPECT_EQ(abandoned_cmo_owner, 0U);
+        EXPECT_EQ(runner.quarantine_rc, control().sdma_query_rc);
+        ASSERT_NE(runner.dma_workspace_handle_, nullptr);
+        EXPECT_EQ(runner.dma_workspace_owner() != nullptr, expected == 0);
+        EXPECT_EQ(runner.dma_workspace_addr_[DMA_WORKSPACE_SDMA] != 0, expected == 0);
+        if (!expected) EXPECT_EQ(runner.sdma_channel_count_, width);
         EXPECT_EQ(finalize_device(&runner), 0);
-        EXPECT_EQ(runner.terminal_reset_confirmed(), rc == 507018);
-        EXPECT_EQ(abandoned_cmo_owner, rc == 507018 ? owner : 0U);
+        EXPECT_EQ(runner.terminal_reset_confirmed(), width == 0);
         EXPECT_EQ(runner.dma_workspace_handle_, nullptr);
     }
 }
 #endif
-
-TEST_F(NativeAdmissionTest, KernelValidatesCapacitiesBeforeRejectingCmo) {
-    ColdKernelRunner runner;
-    auto env = test_runtime_env();
-    auto initialize = [&] {
-        return simpler_kernel_mode_init(
-            &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(), aicore_executor.size(),
-            nullptr, 0, &env, 1
-        );
-    };
-
-    env.sdma_cmo = 2;
-    EXPECT_EQ(initialize(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
-    env.sdma_cmo = 1;
-    env.ring_task_window[0] = 3;
-    EXPECT_EQ(initialize(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
-    // Each window passes structural validation, but their layout exceeds both HBG and TMR limits.
-    env.ring_task_window[0] = env.ring_task_window[1] = uint64_t{1} << 30;
-    ASSERT_NO_THROW(env.validate());
-    EXPECT_EQ(initialize(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
-
-    env = test_runtime_env();
-    env.sdma_cmo = 1;
-    EXPECT_EQ(initialize(), PTO_RUNTIME_ERR_UNSUPPORTED);
-    EXPECT_EQ(runner.layout(), nullptr);
-    EXPECT_EQ(runner.device_id(), -1);
-    EXPECT_EQ(runner.kernel_execution_state().phase(), KernelContextPhase::New);
-    EXPECT_EQ(control().stream_create_calls, 0u);
-}
 
 TEST_F(NativeAdmissionTest, ProgramSizingRefusalPrecedesAllocationAndAllowsInitRetry) {
     ColdKernelRunner runner;
@@ -9528,7 +9540,6 @@ TEST_F(NativeAdmissionTest, WorkerFirstWaitBindRefusalRetriesBackendAndPreserves
         ChipStorageTaskArgs args;
         args.add_tensor(tensor);
         CallConfig config{};
-        config.set_outer_calendar_hash(0u);
 
         const size_t upload_begin = control().uploads.size();
         const ChipWorkerNativeRun run =

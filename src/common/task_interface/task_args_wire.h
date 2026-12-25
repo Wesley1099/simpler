@@ -76,6 +76,26 @@ struct TensorStorageReference {
 
 inline bool access_permits(const BufferDescriptor &buffer, TensorArgType tag);
 
+// Dependency tags do not authorize the reads and writes declared by the callable.
+inline bool needs_host_grant_check(const BufferDescriptor &buffer, TensorTransfer request) {
+    return buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST) &&
+           (request != TensorTransfer::H2D || is_host_window(buffer) ||
+            buffer.access != static_cast<uint8_t>(AccessMode::READWRITE));
+}
+
+inline bool host_access_permits(AccessMode access, ArgDirection direction) {
+    switch (direction) {
+    case ArgDirection::IN:
+        return access == AccessMode::READ || access == AccessMode::READWRITE;
+    case ArgDirection::OUT:
+        return access == AccessMode::WRITE || access == AccessMode::READWRITE;
+    case ArgDirection::INOUT:
+        return access == AccessMode::READWRITE;
+    default:
+        return false;
+    }
+}
+
 // A scheduler resolves these opaque bytes in its own registration scope.
 using CallableReference = std::array<uint8_t, 32>;
 static_assert(
@@ -109,7 +129,7 @@ public:
             const auto space = static_cast<AddressSpace>(t.buffer.address_space);
             const auto kind = static_cast<BackendKind>(t.buffer.backend_kind);
             map |= request == TensorTransfer::MAP;
-            host_control |= space == AddressSpace::HOST && (request != TensorTransfer::H2D || is_host_window(t.buffer));
+            host_control |= needs_host_grant_check(t.buffer, request);
             device_allocation |= kind == BackendKind::DEVICE_MALLOC || kind == BackendKind::VMM_WINDOW;
             device_reference |= space == AddressSpace::DEVICE && kind == BackendKind::REMOTE_SIDECAR;
         }
@@ -202,7 +222,8 @@ public:
         }
         auto &old = tensors_.at(i);
         dynamic_views_ |= old.buffer.address_space != value.buffer.address_space ||
-                          old.buffer.backend_kind != value.buffer.backend_kind;
+                          old.buffer.backend_kind != value.buffer.backend_kind ||
+                          old.buffer.access != value.buffer.access;
         recheck_ = true;
         old = value;
         if (i < storage_references_.size()) storage_references_[i].reset();
@@ -234,6 +255,15 @@ public:
             view.byte_offset = tensor_add_sat(storage->byte_origin, view.byte_offset);
         }
         return view;
+    }
+
+    // Check the compact metadata columns without walking tensor descriptors.
+    bool supports_local_device_order(int32_t worker_id) const {
+        if (!ccu_bindings_.empty() || tensor_usage().map) return false;
+        for (const auto &ref : storage_references_) {
+            if (ref && ref->source_worker_id != worker_id) return false;
+        }
+        return true;
     }
 
     bool has_storage_references() const {

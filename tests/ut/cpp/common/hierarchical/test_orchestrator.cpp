@@ -12,11 +12,15 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <future>
 #include <new>
 #include <utility>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 
 #include "call_config.h"
 #include "ring.h"
@@ -25,6 +29,20 @@
 #include "tensormap.h"
 #include "types.h"
 #include "task_args.h"
+
+#ifdef __linux__
+// Fail only the reservation made by this test on the calling thread.
+static thread_local std::string *failed_reservation_path = nullptr;
+extern "C" int __real_posix_fallocate(int fd, off_t offset, off_t len);
+extern "C" int __wrap_posix_fallocate(int fd, off_t offset, off_t len) {
+    if (!failed_reservation_path) return __real_posix_fallocate(fd, offset, len);
+    char path[256];
+    const auto link = "/proc/self/fd/" + std::to_string(fd);
+    const ssize_t size = ::readlink(link.c_str(), path, sizeof(path));
+    if (size > 0) failed_reservation_path->assign(path, static_cast<size_t>(size));
+    return ENOSPC;
+}
+#endif
 
 // Producers under `key` whose written view overlaps `view`, in registration order.
 static std::vector<TaskSlot> map_hits(const TensorMap &tm, RunId run_id, TensorKey key, const TensorFootprint &view) {
@@ -88,6 +106,19 @@ struct OrchestratorFixture : public ::testing::Test {
 
     // Per-slot accessor -- slot state lives inside the Ring now.
     TaskSlotState &S(TaskSlot id) { return *allocator.slot_state(id); }
+
+    // All members accepted and the terminal self-release. The caller still
+    // holds the scope reference, so normal scope_end drives consumption.
+    void finish_feedback_group(TaskSlot slot) {
+        TaskSlot ready;
+        ASSERT_TRUE(S(slot).is_group() ? rq_next_level.try_pop_group(run_id, ready) : rq.try_pop(run_id, ready));
+        ASSERT_EQ(ready, slot);
+        for (int i = 0; i < S(slot).group_size(); ++i)
+            orch.mark_task_accepted(slot);
+        S(slot).state.store(TaskState::COMPLETED, std::memory_order_release);
+        S(slot).completion->succeed();
+        S(slot).fanout_released.fetch_add(1, std::memory_order_relaxed);
+    }
 
     static CallableIdentity C(uint8_t seed) {
         CallableIdentity c;
@@ -291,6 +322,105 @@ TEST_F(OrchestratorFixture, DependentTaskIsPending) {
 
     TaskSlot extra;
     EXPECT_FALSE(rq.try_pop(extra));  // B should NOT be in ready queue
+}
+
+TEST_F(OrchestratorFixture, SharedTemplateRejectsReadOnlyInoutBeforeDispatch) {
+    auto tensor = single_tensor_args(22, TensorArgType::INPUT).tensor(0);
+    tensor.buffer.magic = BUFFER_DESCRIPTOR_MAGIC;
+    tensor.buffer.address_space = static_cast<uint8_t>(AddressSpace::HOST);
+    tensor.buffer.body_len = 1;
+    tensor.buffer.body[0] = 't';
+    tensor.buffer.identity.generation = 1;
+    auto read_only = tensor;
+    read_only.buffer.access = static_cast<uint8_t>(AccessMode::READ);
+    SpmdTaskArgs plan;
+    plan.tensors.push_back({{tensor, read_only}, true, TensorArgType::INOUT, std::nullopt, 0, 0, "state"});
+    try {
+        (void)LocalSpmdGroup::prepare(plan, {1, 0}, {}, "9a805ff1");
+        FAIL() << "accepted a read-only INOUT on the second rank";
+    } catch (const std::invalid_argument &e) {
+        EXPECT_NE(std::string(e.what()).find("rank 1, worker 0"), std::string::npos);
+        EXPECT_NE(std::string(e.what()).find("access not granted"), std::string::npos);
+    }
+}
+
+#ifdef __linux__
+TEST_F(OrchestratorFixture, FailedTemplateReservationUnlinksBeforeSlotAllocation) {
+    SpmdTaskArgs plan;
+    plan.scalars.emplace_back(uint64_t{7});
+    const auto prepared = LocalSpmdGroup::prepare(plan, {0, 1}, {}, "9a805ff1");
+    ASSERT_TRUE(prepared);
+    const auto before = allocator.next_task_id();
+    std::string path;
+    failed_reservation_path = &path;
+    EXPECT_THROW(orch.submit_local_spmd(C(3), *prepared, cfg, {}), std::runtime_error);
+    failed_reservation_path = nullptr;
+    ASSERT_NE(path.find("sp-9a805ff1-g-"), std::string::npos);
+    EXPECT_EQ(::access(path.c_str(), F_OK), -1);
+    EXPECT_EQ(errno, ENOENT);
+    EXPECT_EQ(allocator.next_task_id(), before);
+}
+#endif
+
+TEST_F(OrchestratorFixture, PreparedTemplateOwnsItsValidatedColumns) {
+    auto tensor = single_tensor_args(42, TensorArgType::INPUT).tensor(0);
+    tensor.buffer.magic = BUFFER_DESCRIPTOR_MAGIC;
+    tensor.buffer.address_space = static_cast<uint8_t>(AddressSpace::HOST);
+    tensor.buffer.body_len = 1;
+    tensor.buffer.body[0] = 't';
+    tensor.buffer.identity.generation = 1;
+    SpmdTaskArgs plan;
+    plan.tensors.push_back({{tensor, tensor}, true, TensorArgType::INOUT, std::nullopt, 0, 0, "state"});
+    plan.scalars.emplace_back(uint64_t{7});
+    auto &source = plan.tensors[0].sources[1];
+    auto &scalar = plan.scalars[0];
+    std::vector<int32_t> targets{0, 1};
+    auto &target = targets[1];
+    const auto prepared = LocalSpmdGroup::prepare(std::move(plan), std::move(targets), {}, "9a805ff1");
+    ASSERT_TRUE(prepared);
+    source.buffer.access = static_cast<uint8_t>(AccessMode::READ);
+    scalar = uint64_t{8};
+    target = 3;
+    EXPECT_EQ(prepared->targets()[1], 1);
+    EXPECT_EQ(prepared->snapshot().tensors[0].sources[1].buffer.access, static_cast<uint8_t>(AccessMode::READWRITE));
+    EXPECT_EQ(std::get<uint64_t>(prepared->snapshot().scalars[0]), 7u);
+    EXPECT_NO_THROW(orch.submit_local_spmd(C(3), *prepared, cfg, {}));
+}
+
+TEST_F(OrchestratorFixture, SharedTemplateTracksNonzeroRankAndReleasesOnCancellation) {
+    auto view = [&](size_t offset, TensorArgType tag) {
+        auto args = row_view_args(21, offset, 3, tag);
+        auto &buffer = args.tensor(0).buffer;
+        buffer.magic = BUFFER_DESCRIPTOR_MAGIC;
+        buffer.address_space = static_cast<uint8_t>(AddressSpace::HOST);
+        buffer.body_len = 1;
+        buffer.body[0] = 't';
+        buffer.identity.generation = 1;
+        return args;
+    };
+    const auto producer = orch.submit_next_level(C(1), view(1, TensorArgType::OUTPUT), cfg, 0);
+    const auto gate = orch.submit_next_level(C(2), TaskArgs{}, cfg, 1);
+    SpmdTaskArgs plan;
+    auto row = view(0, TensorArgType::INOUT).tensor(0);
+    plan.dependencies.add_dep_wait(gate);
+    plan.tensors.push_back({{row}, false, TensorArgType::INOUT, std::nullopt, 0, 1, "rows"});
+    const auto prepared = LocalSpmdGroup::prepare(plan, {1, 0}, {}, "9a805ff1");
+    ASSERT_TRUE(prepared);
+    const auto group = orch.submit_local_spmd(C(3), *prepared, cfg, {});
+    const auto &slot = S(group.task_slot);
+    ASSERT_EQ(slot.group_size(), 2);
+    EXPECT_TRUE(slot.task_args_list.empty());
+    std::weak_ptr<PosixShmHolder> storage = slot.spmd_payload;
+    ASSERT_FALSE(storage.expired());
+    EXPECT_EQ(slot.fanin_count, 2);
+    EXPECT_EQ(slot.fanin_producers, (std::vector<TaskSlot>{producer.task_slot}));
+    auto next = orch.submit_next_level(C(4), view(1, TensorArgType::INPUT), cfg, 0);
+    EXPECT_EQ(S(next.task_slot).fanin_producers, (std::vector<TaskSlot>{group.task_slot}));
+    auto disjoint = orch.submit_next_level(C(5), view(2, TensorArgType::INPUT), cfg, 0);
+    EXPECT_EQ(S(disjoint.task_slot).fanin_count, 0);
+
+    orch.fail_run_submission(run_id, std::make_exception_ptr(std::runtime_error("cancel")));
+    EXPECT_TRUE(storage.expired());
 }
 
 TEST_F(OrchestratorFixture, GroupDuplicateInputsKeepOneProducer) {
@@ -739,6 +869,207 @@ TEST_F(OrchestratorFixture, ScopeRegistersAndReleasesRef) {
     EXPECT_EQ(S(slot).state.load(), TaskState::CONSUMED);
 }
 
+TEST_F(OrchestratorFixture, FeedbackLoopReclaimsGroupsAndKeepsOldHandlesSatisfied) {
+    orch.scope_begin();
+    TaskHandle first, last;
+    std::weak_ptr<TaskCompletion> old_result;
+    for (int step = 0; step < 128; ++step) {
+        orch.scope_begin();
+        auto done = std::make_shared<TaskCompletion>();
+        auto args = single_tensor_args(0x777, TensorArgType::INOUT);
+        if (step > 0) {
+            args.add_dep(first);
+            args.add_dep_wait(last);
+        }
+        last = orch.submit_next_level_group(C(40), {args, TaskArgs{}}, cfg, {0, 1}, {}, {}, done);
+        if (step == 0) {
+            first = last;
+            old_result = done;
+        }
+        finish_feedback_group(last.task_slot);
+        orch.scope_end();
+        EXPECT_EQ(allocator.active_count(), 0);
+        EXPECT_TRUE(tm.empty());
+    }
+
+    EXPECT_TRUE(old_result.expired());
+    EXPECT_EQ(allocator.slot_state(first.task_slot), nullptr);
+    EXPECT_GT(last.task_slot, first.task_slot);
+    orch.mark_task_ended(first.task_slot, 1);
+    TaskArgs unknown;
+    unknown.add_dep({run_id, last.task_slot + 1});
+    EXPECT_THROW(orch.submit_next_level(C(1), unknown, cfg, 0), std::invalid_argument);
+    orch.scope_end();
+    orch.close_run_submission(run_id);
+    ASSERT_TRUE(orch.run_done(run_id));
+    orch.release_run(run_id);
+
+    run_id = orch.begin_run();
+    TaskArgs stale;
+    stale.add_dep(first);
+    EXPECT_THROW(orch.submit_next_level(C(1), stale, cfg, 0), std::invalid_argument);
+}
+
+TEST_F(OrchestratorFixture, FeedbackLoopRetiresSingleMemberGroupsAndTheirSuccessors) {
+    orch.scope_begin();
+    TaskHandle first, single, successor;
+    for (int step = 0; step < 128; ++step) {
+        orch.scope_begin();
+        std::vector<int32_t> workers{0};
+        if ((step > 0 && step < 32) || step == 33) workers.push_back(1);
+        std::vector<TaskArgs> args(workers.size());
+        if (step > 32) args.front().add_dep_wait(single);
+        auto group = orch.submit_next_level_group(
+            C(40), std::move(args), cfg, workers, {}, {}, std::make_shared<TaskCompletion>()
+        );
+        if (step == 0) first = group;
+        if (step == 32) single = group;
+        if (step == 33) successor = group;
+        finish_feedback_group(group.task_slot);
+        orch.scope_end();
+    }
+    EXPECT_EQ(allocator.active_count(), 0);
+    EXPECT_EQ(allocator.slot_state(first.task_slot), nullptr);
+    EXPECT_EQ(allocator.slot_state(single.task_slot), nullptr);
+    EXPECT_EQ(allocator.slot_state(successor.task_slot), nullptr);
+    orch.scope_end();
+    orch.close_run_submission(run_id);
+    ASSERT_TRUE(orch.run_done(run_id));
+    orch.release_run(run_id);
+}
+
+TEST_F(OrchestratorFixture, FeedbackLoopReclaimsGroupsAfterSetupAndKeepsTheOuterAllocation) {
+    orch.scope_begin();
+    ASSERT_NE(orch.alloc({16}, DataType::UINT8, identity_for(0xA00)), 0u);
+    const auto allocation = map_producer(tm, run_id, ref_key(0xA00));
+    ASSERT_NE(allocation, INVALID_SLOT);
+    auto setup = orch.submit_next_level(C(1), TaskArgs{}, cfg, 0);
+    TaskSlot ready;
+    ASSERT_TRUE(rq.try_pop(run_id, ready));
+    ASSERT_EQ(ready, setup.task_slot);
+    orch.mark_task_accepted(ready);
+    S(ready).state.store(TaskState::COMPLETED, std::memory_order_release);
+    S(ready).fanout_released.fetch_add(1);
+
+    auto initialized = std::make_shared<TaskCompletion>();
+    const auto setup_group =
+        orch.submit_next_level_group(C(2), {TaskArgs{}, TaskArgs{}}, cfg, {0, 1}, {}, {}, initialized);
+    finish_feedback_group(setup_group.task_slot);
+    ASSERT_TRUE(initialized->wait(1.0));
+
+    TaskHandle first;
+    for (int step = 0; step < 64; ++step) {
+        orch.scope_begin();
+        auto args = single_tensor_args(0xA00, TensorArgType::INPUT);
+        args.add_dep_wait(setup);
+        if (step) args.add_dep_wait(first);
+        auto group = orch.submit_next_level_group(
+            C(40), {args, TaskArgs{}}, cfg, {0, 1}, {}, {}, std::make_shared<TaskCompletion>()
+        );
+        if (step == 0) first = group;
+        ASSERT_EQ(S(group.task_slot).fanin_producers, std::vector<TaskSlot>{allocation});
+        finish_feedback_group(group.task_slot);
+        S(allocation).fanout_released.fetch_add(1);
+        orch.scope_end();
+    }
+
+    EXPECT_EQ(allocator.slot_state(first.task_slot), nullptr);
+    for (auto slot : S(allocation).fanout_consumers)
+        EXPECT_NE(allocator.slot_state(slot), nullptr);
+    EXPECT_EQ(allocator.slot_state(first.task_slot + 32), nullptr);
+    EXPECT_EQ(map_producer(tm, run_id, ref_key(0xA00)), allocation);
+    EXPECT_EQ(S(setup.task_slot).state.load(), TaskState::COMPLETED);
+    EXPECT_EQ(S(setup_group.task_slot).state.load(), TaskState::COMPLETED);
+    orch.scope_end();
+    orch.close_run_submission(run_id);
+    EXPECT_TRUE(tm.empty());
+    EXPECT_EQ(allocator.active_count(), 0);
+    EXPECT_TRUE(orch.run_done(run_id));
+    orch.release_run(run_id);
+}
+
+TEST_F(OrchestratorFixture, FeedbackLoopKeepsProducerUntilDependentGroupCancellation) {
+    auto reader_done = std::make_shared<TaskCompletion>();
+    TaskHandle producer, reader;
+    for (int step = 0; step < 64; ++step) {
+        orch.scope_begin();
+        auto args = step == 24 ? single_tensor_args(0x888, TensorArgType::OUTPUT) : TaskArgs{};
+        auto group = orch.submit_next_level_group(
+            C(40), {args, TaskArgs{}}, cfg, {0, 1}, {}, {}, std::make_shared<TaskCompletion>()
+        );
+        finish_feedback_group(group.task_slot);
+        if (step == 24) {
+            producer = group;
+            auto input = single_tensor_args(0x888, TensorArgType::INPUT);
+            reader = orch.submit_next_level_group(C(41), {input, TaskArgs{}}, cfg, {0, 1}, {}, {}, reader_done);
+            TaskSlot ready;
+            ASSERT_TRUE(rq_next_level.try_pop_group(run_id, ready));
+            ASSERT_EQ(ready, reader.task_slot);
+            // Leave the reader READY while unrelated Groups finish.
+        }
+        orch.scope_end();
+    }
+
+    EXPECT_EQ(allocator.slot_state(0), nullptr);
+    ASSERT_NE(allocator.slot_state(producer.task_slot), nullptr);
+    EXPECT_EQ(S(producer.task_slot).state.load(), TaskState::COMPLETED);
+    EXPECT_EQ(S(reader.task_slot).fanin_producers, (std::vector<TaskSlot>{producer.task_slot}));
+    // A scheduler callback that observed the old threshold before the reader
+    // attached must recheck it before reclaiming the producer.
+    EXPECT_FALSE(orch.on_consumed(producer.task_slot));
+    EXPECT_FALSE(tm.empty());
+    orch.fail_run_submission(run_id, std::make_exception_ptr(std::runtime_error("feedback stopped")));
+    EXPECT_THROW(reader_done->wait(0.0), std::runtime_error);
+    EXPECT_EQ(S(producer.task_slot).state.load(), TaskState::CONSUMED);
+    EXPECT_TRUE(tm.empty());
+    EXPECT_EQ(allocator.active_count(), 0);
+    ASSERT_TRUE(orch.run_failed(run_id));
+    EXPECT_THROW(orch.wait_run(run_id), std::runtime_error);
+    orch.release_run(run_id);
+}
+
+TEST_F(OrchestratorFixture, FeedbackLoopRetiredPrefixCannotAuthorizeAnotherRun) {
+    orch.set_comm_execution_fence(71, true);
+    TaskHandle last;
+    std::shared_ptr<TaskCompletion> first_done;
+    for (int step = 0; step <= 32; ++step) {
+        orch.scope_begin();
+        auto output = single_tensor_args(0x900 + step, TensorArgType::OUTPUT);
+        output.tensor(0).buffer.identity.generation = 1;
+        auto done = std::make_shared<TaskCompletion>();
+        if (step == 0) first_done = done;
+        last = orch.submit_next_level_group(C(40), {output, TaskArgs{}}, cfg, {0, 1}, {}, {}, done);
+        if (step < 32) finish_feedback_group(last.task_slot);
+        orch.scope_end();
+    }
+    ASSERT_EQ(allocator.slot_state(0), nullptr);
+    EXPECT_TRUE(first_done->wait(0.0));
+    // The final Group has accepted both members and still owns the device.
+    orch.mark_task_accepted(last.task_slot);
+    orch.mark_task_accepted(last.task_slot);
+    orch.seal_run_resources(run_id, {71}, true);
+    orch.close_run_submission(run_id);
+
+    // Only the retired prefix mentions this backing. Looking exclusively at
+    // the remaining Group would incorrectly grant the successor an early start.
+    auto next = orch.begin_run();
+    auto input = single_tensor_args(0x900, TensorArgType::INPUT);
+    input.tensor(0).buffer.identity.generation = 1;
+    auto reader = orch.submit_next_level(C(41), input, cfg, 0);
+    orch.seal_run_resources(next, {72}, true);
+    orch.close_run_submission(next);
+    EXPECT_FALSE(orch.run_activation_authorized(next));
+    S(last.task_slot).state.store(TaskState::COMPLETED);
+    S(last.task_slot).completion->succeed();
+    S(last.task_slot).fanout_released.fetch_add(1);
+    ASSERT_TRUE(orch.on_consumed(last.task_slot));
+    EXPECT_TRUE(orch.run_activation_authorized(next));
+    S(reader.task_slot).state.store(TaskState::COMPLETED);
+    ASSERT_TRUE(orch.on_consumed(reader.task_slot));
+    orch.release_run(run_id);
+    orch.release_run(next);
+}
+
 TEST_F(OrchestratorFixture, NoDepTagSkipsDependencyTracking) {
     // OUTPUT-tagged input registers a producer
     auto args_a = single_tensor_args(0xAAAA, TensorArgType::OUTPUT);
@@ -1127,6 +1458,60 @@ TEST_F(OrchestratorFixture, SequentialRunsHaveDistinctIdsAndErrorsDoNotLeak) {
     orch.release_run(second);
 }
 
+TEST_F(OrchestratorFixture, FeedbackCannotBlockItsOwnOrAnEarlierSuccessFence) {
+    orch.close_run_submission(run_id);
+    orch.release_run(run_id);
+    for (bool own : {true, false}) {
+        auto done = std::make_shared<TaskCompletion>();
+        RunId held = INVALID_RUN_ID;
+        auto callback = std::async(std::launch::async, [&]() {
+            held = orch.begin_run(true, true);
+            if (!own) orch.close_run_submission(held);
+            run_id = own ? held : orch.begin_run();
+            orch.scope_begin();
+            auto group = orch.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, cfg, {0, 1}, {}, {}, done);
+            EXPECT_FALSE(done->wait(0.0));
+            EXPECT_THROW((void)done->wait(std::nullopt), std::logic_error);
+            EXPECT_FALSE(done->done());
+            orch.scope_end();
+            orch.close_run_submission(run_id);
+            return group;
+        });
+        if (callback.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
+            done->fail("feedback wait deadlocked");
+            ADD_FAILURE() << "callback waited for its own success gate";
+        }
+        const auto group = callback.get();
+        orch.resolve_held_run(held, true);
+        EXPECT_EQ(orch.dispatchable_run_id(), run_id);
+        finish_feedback_group(group.task_slot);
+        ASSERT_TRUE(orch.on_consumed(group.task_slot));
+        EXPECT_TRUE(done->wait(std::nullopt));
+        EXPECT_TRUE(orch.run_done(run_id));
+        orch.release_run(run_id);
+        if (!own) orch.release_run(held);
+    }
+}
+
+TEST_F(OrchestratorFixture, ParentCancelWakesGroupFeedbackBeforeCallbackCloses) {
+    auto ready = std::make_shared<TaskCompletion>();
+    auto pending = std::make_shared<TaskCompletion>();
+    auto first = orch.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, cfg, {0, 1}, {}, {}, ready);
+    TaskArgs wait;
+    wait.add_dep_wait(first);
+    auto second = orch.submit_next_level_group(C(2), {wait, TaskArgs{}}, cfg, {0, 1}, {}, {}, pending);
+    ASSERT_EQ(S(first.task_slot).state.load(), TaskState::READY);
+    ASSERT_EQ(S(second.task_slot).state.load(), TaskState::PENDING);
+    orch.request_parent_cancel(run_id);
+    EXPECT_THROW((void)ready->wait(0.0), std::runtime_error);
+    EXPECT_THROW((void)pending->wait(0.0), std::runtime_error);
+    EXPECT_FALSE(orch.run_done(run_id));
+    orch.close_run_submission(run_id);
+    EXPECT_TRUE(orch.run_done(run_id));
+    EXPECT_THROW(orch.wait_run(run_id), std::runtime_error);
+    orch.release_run(run_id);
+}
+
 TEST_F(OrchestratorFixture, ParentCancelBeforeCloseRejectsNewWorkAndRetiresQueuedSlots) {
     orch.submit_next_level(C(82), single_tensor_args(0x8200, TensorArgType::OUTPUT), cfg, 0);
     orch.request_parent_cancel(run_id);
@@ -1421,6 +1806,9 @@ TEST_F(OrchestratorFixture, UnsettledParentCancelWakesWaitersWithoutReleasingThe
     auto consumer = orch.submit_next_level(C(78), single_tensor_args(0x7700, TensorArgType::INPUT), cfg, 0);
     orch.close_run_submission(run_id);
     const RunId queued = orch.begin_run();
+    auto feedback = std::make_shared<TaskCompletion>();
+    auto group = orch.submit_next_level_group(C(79), {TaskArgs{}, TaskArgs{}}, cfg, {0, 1}, {}, {}, feedback);
+    ASSERT_FALSE(feedback->done());
     orch.close_run_submission(queued);
     orch.set_test_hook([](OrchestratorTestPoint point) {
         if (point == OrchestratorTestPoint::FAILURE_FANIN_SNAPSHOT) throw std::bad_alloc();
@@ -1440,6 +1828,9 @@ TEST_F(OrchestratorFixture, UnsettledParentCancelWakesWaitersWithoutReleasingThe
         EXPECT_NE(std::string(exc.what()).find("cleanup failed"), std::string::npos);
     }
     EXPECT_THROW(orch.wait_run(queued), ParentCancelCleanupFailed);
+    EXPECT_THROW((void)feedback->wait(0.0), std::runtime_error);
+    EXPECT_FALSE(orch.run_done(queued));
+    EXPECT_NE(S(group.task_slot).state.load(), TaskState::CONSUMED);
     EXPECT_THROW(orch.wait_run_accepted(run_id), ParentCancelCleanupFailed);
     EXPECT_TRUE(orch.run_cancel_cleanup_failed(run_id));
     EXPECT_TRUE(orch.run_cancel_cleanup_failed(queued));
@@ -1450,6 +1841,25 @@ TEST_F(OrchestratorFixture, UnsettledParentCancelWakesWaitersWithoutReleasingThe
         EXPECT_NE(S(slot).state.load(), TaskState::CONSUMED);
         EXPECT_EQ(S(slot).fanout_released.load(), 0);
     }
+}
+
+TEST_F(OrchestratorFixture, AbandonBeforeCancelRecordsErrorFailsUndeliveredGroupFeedback) {
+    auto delivered = std::make_shared<TaskCompletion>();
+    orch.scope_begin();
+    auto first = orch.submit_next_level_group(C(76), {TaskArgs{}, TaskArgs{}}, cfg, {0, 1}, {}, {}, delivered);
+    finish_feedback_group(first.task_slot);
+    orch.scope_end();
+    ASSERT_TRUE(delivered->wait(0.0));
+    auto feedback = std::make_shared<TaskCompletion>();
+    auto group = orch.submit_next_level_group(C(77), {TaskArgs{}, TaskArgs{}}, cfg, {0, 1}, {}, {}, feedback);
+    orch.mark_task_ended(group.task_slot, 0);
+    orch.mark_task_ended(group.task_slot, 1);
+    ASSERT_FALSE(feedback->done());
+    orch.abandon_parent_cancel(run_id);
+    EXPECT_TRUE(delivered->wait(0.0));
+    EXPECT_THROW((void)feedback->wait(0.0), std::runtime_error);
+    EXPECT_FALSE(orch.run_done(run_id));
+    EXPECT_THROW(orch.release_run(run_id), std::logic_error);
 }
 
 TEST_F(OrchestratorFixture, FailedReverseEdgePublicationRollsBackTheProducerReference) {

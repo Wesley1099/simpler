@@ -298,65 +298,6 @@ RunCompletionFence::DeviceEventOps make_acl_event_ops() {
     return ops;
 }
 
-/**
- * The ACL event operations the passive boundary markers are built on.
- *
- * `ACL_EVENT_TIME_LINE` (0x8), not the completion-only `ACL_EVENT_SYNC` (0x1) the fences use:
- * only the timeline flag carries a timestamp, which `aclrtEventGetTimestamp` documents as "get
- * syscnt when event recorded" — the device's own system counter at the instant the stream reached
- * the record, not a host clock. These markers re-record one event per run with no intervening
- * `aclrtResetEvent`: `aclrtRecordEvent` overwrites the prior timestamp in place.
- *
- * Retrieval is `aclrtSynchronizeEventWithTimeout` on the marker itself, then
- * `aclrtEventGetTimestamp`: the device having passed the record does not by itself make the
- * timestamp retrievable. The header documents the first as blocking the host, and the timeout form
- * rather than the plain one bounds that block by the same configured budget the completion fence
- * waits under. Neither call queues anything on a stream.
- *
- * Separate ops rather than the fences', so borrowing a timestamp cannot become a reason to change
- * what the completion events promise. Which reading belongs to which run is `RunBoundaryMarks`'
- * business; see that header.
- */
-RunBoundaryMarks::DeviceEventOps make_acl_timing_event_ops() {
-    RunBoundaryMarks::DeviceEventOps ops;
-    ops.create = [](void **out_event) -> int {
-        aclrtEvent event = nullptr;
-        aclError rc = aclrtCreateEventExWithFlag(&event, ACL_EVENT_TIME_LINE);
-        if (rc != ACL_SUCCESS) {
-            LOG_WARN(
-                "aclrtCreateEventExWithFlag (run boundary marker) failed: %d; device boundary times are "
-                "unavailable for this runner",
-                static_cast<int>(rc)
-            );
-            return static_cast<int>(rc);
-        }
-        *out_event = event;
-        return 0;
-    };
-    ops.record = [](void *event, void *stream) -> int {
-        aclError rc = aclrtRecordEvent(static_cast<aclrtEvent>(event), static_cast<aclrtStream>(stream));
-        return rc == ACL_SUCCESS ? 0 : static_cast<int>(rc);
-    };
-    ops.synchronize = [](void *event, int timeout_ms) -> int {
-        aclError rc = aclrtSynchronizeEventWithTimeout(static_cast<aclrtEvent>(event), timeout_ms);
-        return rc == ACL_SUCCESS ? 0 : static_cast<int>(rc);
-    };
-    ops.read_timestamp = [](void *event, uint64_t *out_timestamp) -> int {
-        aclError rc = aclrtEventGetTimestamp(static_cast<aclrtEvent>(event), out_timestamp);
-        return rc == ACL_SUCCESS ? 0 : static_cast<int>(rc);
-    };
-    ops.destroy = [](void *event) -> int {
-        aclError rc = aclrtDestroyEvent(static_cast<aclrtEvent>(event));
-        if (rc != ACL_SUCCESS) {
-            LOG_ERROR("aclrtDestroyEvent (run boundary marker) failed: %d", static_cast<int>(rc));
-            ACL_LOG_ERROR_DETAIL(rc);
-            return static_cast<int>(rc);
-        }
-        return 0;
-    };
-    return ops;
-}
-
 }  // namespace
 
 DeviceRunnerBase::LaunchOutcome
@@ -563,10 +504,7 @@ DeviceRunnerBase::DeviceRunnerBase() {
         std::make_shared<ScratchPool>(&arena_alloc_trampoline, &arena_free_trampoline, this, [this](void *raw) {
             on_heap_released(raw);
         });
-    // The sub-owners exist before the first grant is committed, because the
-    // commit hands each of them its own per-set storage.
     queued_waits_ = std::make_unique<QueuedStreamWaits>(make_acl_event_ops());
-    boundary_marks_ = std::make_unique<RunBoundaryMarks>(make_acl_timing_event_ops());
     commit_run_resources(kDefaultRunResourceSets, build_run_resources(kDefaultRunResourceSets));
 }
 
@@ -613,10 +551,8 @@ DeviceRunnerBase::RunResourceStaging DeviceRunnerBase::build_run_resources(size_
         bank = std::make_shared<ArenaBank>(&arena_alloc_trampoline, &arena_free_trampoline, this);
     }
 
-    // Owners that hold their own per-set storage and size it by their own rule:
-    // the wait table takes two entries per set.
+    // The wait table takes two entries per set.
     staged.queued_waits = QueuedStreamWaits::build(granted);
-    staged.boundary_marks = RunBoundaryMarks::build(granted);
     staged.arch = build_arch_run_resources(granted);
     return staged;
 }
@@ -645,7 +581,6 @@ void DeviceRunnerBase::commit_run_resources(size_t granted, RunResourceStaging &
     host_phase_runs_.commit(std::move(staged.host_phase_runs));
     run_resource_costs_.commit(std::move(staged.run_resource_costs));
     if (queued_waits_ != nullptr) queued_waits_->commit(std::move(staged.queued_waits));
-    if (boundary_marks_ != nullptr) boundary_marks_->commit(std::move(staged.boundary_marks));
     commit_arch_run_resources(std::move(staged.arch));
     // Last: until this is published, no run may name a set in the new tables,
     // and every bound check still answers for the previous grant.
@@ -698,7 +633,6 @@ bool DeviceRunnerBase::set_run_resource_grant(size_t granted) {
         }
     }
     if (queued_waits_ != nullptr && !queued_waits_->grant_is_replaceable()) return false;
-    if (boundary_marks_ != nullptr && !boundary_marks_->grant_is_replaceable()) return false;
     if (!workspace_.grant_is_replaceable()) return false;
     if (!arch_run_resources_are_replaceable()) return false;
 
@@ -2746,11 +2680,11 @@ int DeviceRunnerBase::configure_aicore_op_timeout() {
     return 0;
 }
 
-int DeviceRunnerBase::ensure_device_initialized(bool sdma_cmo) {
+int DeviceRunnerBase::ensure_device_initialized() {
     if (execution_mode_latch().is_kernel()) {
         return validate_kernel_context_ready();
     }
-    return initialize_program_device(sdma_cmo);
+    return initialize_program_device();
 }
 
 int DeviceRunnerBase::validate_kernel_context_ready() {
@@ -2762,7 +2696,7 @@ int DeviceRunnerBase::validate_kernel_context_ready() {
     return enter_run_thread();
 }
 
-int DeviceRunnerBase::initialize_program_device(bool sdma_cmo) {
+int DeviceRunnerBase::initialize_program_device() {
     // Attach the current thread to the device (device_id_ was set in
     // attach_current_thread() during simpler_init) and create the persistent
     // AICPU/AICore streams. Streams live for the DeviceRunner's lifetime and
@@ -2822,7 +2756,7 @@ int DeviceRunnerBase::initialize_program_device(bool sdma_cmo) {
 
     // Before the AICPU init launch: that launch is what publishes the workspace
     // addresses, and it happens once.
-    rc = ensure_dma_workspace_provisioned(sdma_cmo);
+    rc = ensure_dma_workspace_provisioned();
     if (rc != 0) return rc;
 
     rc = ensure_aicpu_initialized(stream_aicpu_);
@@ -3651,13 +3585,6 @@ int DeviceRunnerBase::unregister_callable(int32_t callable_id) {
 
 bool DeviceRunnerBase::has_callable(int32_t callable_id) const { return callables_.count(callable_id) != 0; }
 
-bool DeviceRunnerBase::is_calendar_pgo_disabled(int32_t callable_id) const {
-    if (calendar_pgo_disabled_) return true;
-    const std::lock_guard<std::mutex> lock(callable_registration_mu_);
-    auto it = callables_.find(callable_id);
-    return it == callables_.end() || it->second.calendar_pgo_disabled;
-}
-
 std::shared_ptr<void> DeviceRunnerBase::acquire_callable_host_state(
     int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory
 ) {
@@ -3672,20 +3599,26 @@ std::shared_ptr<void> DeviceRunnerBase::acquire_callable_host_state(
     return state;
 }
 
-int DeviceRunnerBase::ensure_dma_workspace_provisioned(bool sdma_cmo) {
+int DeviceRunnerBase::ensure_dma_workspace_provisioned() {
     if constexpr (std::string_view{SIMPLER_PLATFORM_NAME} == "a6") return 0;
     if (dma_workspace_handle_ != nullptr) {
         return dma_workspace_failed_ ? COMM_RECLAMATION_UNCONFIRMED : 0;
     }
-    const uint32_t required_mask = sdma_workspace_mask(sdma_cmo);
+    const uint32_t required_mask = dma_workspace_supported_mask();
     for (int kind = 0; kind < DMA_WORKSPACE_KIND_COUNT; ++kind)
         dma_workspace_addr_[kind] = 0;
 
     // The provisioned addresses are stable for the Worker's life.
-    int rc = dma_workspace_provision(
-        required_mask, dma_workspace_addr_, DMA_WORKSPACE_KIND_COUNT, &dma_workspace_handle_,
-        timeout_config_.stream_sync_timeout_ms
-    );
+    int rc =
+        dma_workspace_provision(required_mask, dma_workspace_addr_, DMA_WORKSPACE_KIND_COUNT, &dma_workspace_handle_);
+    if (rc == 0) {
+        rc = dma_workspace_channel_count(dma_workspace_addr_[DMA_WORKSPACE_SDMA], &sdma_channel_count_);
+    }
+    const uint32_t lanes = static_cast<uint32_t>(max_block_dim_) * PLATFORM_AIV_CORES_PER_BLOCKDIM;
+    if (rc == 0 && sdma_channel_count_ < lanes) {
+        LOG_ERROR("SDMA workspace has %u channels for %u AIVs", sdma_channel_count_, lanes);
+        rc = PTO_RUNTIME_ERR_UNSUPPORTED;
+    }
     if (rc != 0) {
         LOG_ERROR("dma workspace: mask=0x%x failed: %d", required_mask, rc);
         for (int kind = 0; kind < DMA_WORKSPACE_KIND_COUNT; ++kind)
@@ -3726,7 +3659,7 @@ int DeviceRunnerBase::launch_sdma_warmup_kernel(const void *binary, size_t size)
         LOG_WARN("sdma warmup: no warmup ELF supplied; the first TPREFETCH_ASYNC will pay the cold control path");
         return 0;
     }
-    const uint32_t channel_count = dma_workspace_channel_count(dma_workspace_handle_);
+    const uint32_t channel_count = sdma_channel_count_;
     const uint64_t workspace = dma_workspace_addr_[DMA_WORKSPACE_SDMA];
     if (channel_count == 0 || workspace == 0) {
         LOG_INFO("sdma warmup: no channels or no workspace address; skipping");
@@ -4154,24 +4087,6 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     } else {
         capture(queued_waits_->release_events());
     }
-    // Last of the event owners, and on a condition the others do not have: nothing waits on a
-    // boundary marker, but a *run* stream that kept its handle because its own destroy failed may
-    // still hold a queued record naming one. Destroying the event then is exactly what the
-    // markers must not do, so they are retained instead and the retention is reported. The
-    // bootstrap pair below records no markers, so its own destruction is not this condition.
-    if (abandon_device_resources) {
-        boundary_marks_->abandon();
-    } else if (marker_recording_streams_retired()) {
-        capture(boundary_marks_->release());
-    } else {
-        boundary_marks_->retain();
-        LOG_ERROR(
-            "finalize: a run stream survived its own destroy, so the %zu boundary-marker event(s) it may still "
-            "name are kept for this process rather than destroyed",
-            boundary_marks_->live_event_count()
-        );
-        capture(PTO_RUNTIME_ERR_INVALID_STATE);
-    }
     // The control stream and callable source allocations remain live until
     // device-side cleanup acknowledges completion AND RTS unload succeeds.
     // Native finalization has already refused outstanding eager runs.
@@ -4234,6 +4149,7 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     // the SDMA warmup ELF's separate handle.
     aicore_bin_handle_ = nullptr;
     sdma_warmup_bin_handle_ = nullptr;
+    sdma_channel_count_ = 0;
     sdma_warmed_ = false;
     aicpu_runtime_registered_ = false;
     // RTS registration is retired above; CANN may retain the immutable SO.
@@ -5854,19 +5770,6 @@ int DeviceRunnerBase::predecessor_boundary_unfired(const NativeRunJoin &join, bo
     if (rc != 0) return rc;
     *unfired = !complete;
     return 0;
-}
-
-int DeviceRunnerBase::mark_run_boundary(
-    RunBoundaryMarks::Position position, PreparedExecution &prepared, void *stream
-) {
-    return boundary_marks_->record(position, prepared.pipeline_slot, prepared.boundary_marks, stream);
-}
-
-RunBoundaryMarks::Mark
-DeviceRunnerBase::run_boundary_mark(RunBoundaryMarks::Position position, PreparedExecution &prepared) {
-    return boundary_marks_->read(
-        position, prepared.pipeline_slot, prepared.boundary_marks, timeout_config_.stream_sync_timeout_ms
-    );
 }
 
 DeviceRunnerBase::JoinedLaunchRecord

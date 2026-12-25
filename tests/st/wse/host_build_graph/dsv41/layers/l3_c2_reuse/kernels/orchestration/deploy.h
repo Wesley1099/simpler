@@ -18,12 +18,12 @@ namespace l0_bindings = paged_bindings;
 namespace dsv41::l3_c2_reuse {
 inline orchestration::Tasks deploy(
     orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &incoming = {},
-    [[maybe_unused]] bool use_engram = true
+    [[maybe_unused]] bool use_engram = true, const orchestration::Tasks &attention_inputs = {}
 ) {
     namespace b = paged_bindings;
     const auto front = l0_swa::deploy_input_window(graph, root, incoming, use_engram);
     const auto attention = b::attention(root);
-    const auto attended = sparse_attn::deploy(graph, *attention, front);
+    const auto attended = sparse_attn::deploy(graph, *attention, orchestration::joined(front, attention_inputs));
     return l0_swa::deploy_output_ffn(graph, root, attended);
 }
 

@@ -47,7 +47,42 @@ assert standalone["cpu"].level == standalone["chip"].level == 2
 
 With an explicit root address, resolution accepts example addresses without checking local network interfaces. With no root address, a local tree uses `127.0.0.1`. For a cross-host tree the OS routing table supplies the local source address without sending packets. Specify the root address if a route is missing or routes disagree.
 
-Device ownership is checked by resolved IPv4 address and device number. Use one address per physical host throughout the tree. Offline resolution cannot tell whether different addresses belong to the same machine.
+Use one IPv4 address per physical host throughout a Worker tree. Omit `host` on a child that runs on its parent's machine. For a child on another machine, specify that machine's address. Each `(host, device_id)` pair must be unique, so different machines can use the same device number.
+
+`Worker(spec)` rejects multiple addresses for the local machine before checking device ownership or choosing a transport, even for different devices. The runtime cannot tell whether two remote addresses belong to the same machine. Keep each remote host's address consistent across subtrees.
+
+## Host CPUs for local A5 chip processes
+
+On Linux, an L3 Worker starting multiple local A5 `host_build_graph` chip
+children by fork plans CPU affinity once before starting them. It uses the
+launching thread's allowed CPUs, groups hardware threads of the same physical
+core, and keeps each rank within one NUMA node. The initial plan maximizes the
+minimum number of physical cores per rank. It reserves local slots for
+all ranks first, then places displaced ranks on the nearest available
+nodes. Ranks without hints share the remaining capacity in local
+`device_ids` order. A node's ranks share its cores as evenly as possible.
+
+To keep submission and recording threads on the same L3 cache, the planner
+then checks the unified L3 sharing lists in Linux sysfs only for CPUs
+assigned to a rank by the initial plan. It narrows each
+rank's mask only if every rank can keep a whole L3 group within its initial
+mask. The groups must have equal physical core counts, each with at least
+three cores and more than half of its rank's initial cores. For example,
+a 12-core mask covering one complete 8-core L3 group and half of another
+can shrink to the complete group. If any rank fails these checks or cache
+information is missing or inconsistent, all ranks keep the initial plan.
+
+Only the device file lookup translates logical indices through
+`ASCEND_RT_VISIBLE_DEVICES`. Each child still initializes the original
+logical device. An invalid mapping, an out-of-range index or a container
+mapping via `ASCEND_VISIBLE_DEVICES` leaves the rank without a locality hint.
+
+Each child narrows its own mask before runtime initialization. The parent,
+SubWorkers and the caller's memory policy stay unchanged. These masks do
+not reserve CPUs against other processes. If topology is incomplete or
+there are fewer than three physical cores per rank on this basis, the
+children keep their inherited masks. A denied affinity change also leaves
+that child on its inherited mask.
 
 ## Inspect an L4 tree
 

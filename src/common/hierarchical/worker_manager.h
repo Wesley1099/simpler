@@ -52,7 +52,10 @@
 
 class Ring;  // forward decl — owns the slot state pool
 class WorkerManager;
-class PosixShmHolder;
+struct SpmdTaskArgs;
+std::shared_ptr<PosixShmHolder> stage_spmd_template(
+    const SpmdTaskArgs &plan, size_t count, const std::vector<std::vector<uint64_t>> &contexts, const std::string &token
+);
 
 // =============================================================================
 // Unified mailbox layout (PROCESS mode)
@@ -104,7 +107,6 @@ bool mailbox_compare_exchange_state(char *frame, MailboxState expected, MailboxS
 static constexpr size_t MAILBOX_FRAME_SIZE = 65536;
 static constexpr size_t MAILBOX_CONTROL_FRAME = 0;
 static constexpr size_t MAILBOX_FIRST_TASK_FRAME = 1;
-static constexpr uint32_t MAILBOX_TASK_PROTOCOL_VERSION = 12;
 
 // Error message region. 256 B of headroom is enough for
 // `<ExceptionType>: <short message>` produced by the child-side Python loops;
@@ -164,7 +166,6 @@ struct MailboxRunEntry {
        frame it published, so a missed observation is impossible. */
     uint64_t frame_consumed_generation;
     /* Parent, before publishing; the identity the child checks its frame against. */
-    uint64_t protocol;
     uint64_t run_id;
     uint64_t slot_id;
     uint64_t generation;
@@ -196,8 +197,6 @@ static_assert(
     std::is_trivially_copyable_v<MailboxRunEntry> && std::is_standard_layout_v<MailboxRunEntry>,
     "a run-state entry crosses a process boundary, so it must be POD and position-independent"
 );
-// Parent and forked child share a build. Reading the protocol word itself
-// already requires both sides to agree on this layout.
 
 /** Stride between entries. Rounded up so every entry keeps 8-byte field alignment. */
 static constexpr size_t MAILBOX_RUN_ENTRY_STRIDE = (sizeof(MailboxRunEntry) + 63) & ~size_t{63};
@@ -271,7 +270,7 @@ static constexpr size_t MAILBOX_SIZE = mailbox_size(MAILBOX_DEFAULT_GRANTED_SETS
 // frames use the same relative layout without sharing those bytes.
 static constexpr ptrdiff_t MAILBOX_OFF_STATE = 0;
 static constexpr ptrdiff_t MAILBOX_OFF_ERROR = 4;
-static constexpr ptrdiff_t MAILBOX_OFF_CALLABLE = 8;  // also: control sub-command (uint64)
+static constexpr ptrdiff_t MAILBOX_OFF_CALLABLE = 8;  // task template bytes (0 for inline) or control sub-command
 static constexpr ptrdiff_t MAILBOX_OFF_CONFIG = 16;
 static constexpr ptrdiff_t MAILBOX_OFF_PIPELINE_LEASE =
     (MAILBOX_OFF_CONFIG + static_cast<ptrdiff_t>(sizeof(CallConfig)) + 7) & ~ptrdiff_t{7};
@@ -821,6 +820,7 @@ private:
         bool activation_requested{false};
         bool cancellation_requested{false};
         bool activation_published{false};
+        std::atomic<int32_t> *pending_group_prepares{nullptr};
         // The disposition this run was last reported with. A staged run may be
         // prepared later than it was staged — its own predecessor had not
         // launched yet when it arrived — and that promotion is published by the
@@ -974,6 +974,7 @@ public:
      */
     bool can_dispatch() const;
     bool can_stage() const;
+    bool can_queue_after(TaskSlot predecessor) const;
     bool can_stage_in_run(const TaskSlotState &next, uint32_t depth) const;
     bool busy() const { return inflight_.load(std::memory_order_acquire) != 0; }
     void set_on_ended(std::function<void(WorkerCompletion)> callback) { on_ended_ = std::move(callback); }
@@ -1095,6 +1096,7 @@ private:
     struct LaneState {
         bool occupied{false};
         bool awaiting_cohort_activation{false};
+        bool device_accepted{false};
         bool cohort_staged{false};
         bool activation_requested{false};
         // The endpoint owns the sticky intent, including publication delayed

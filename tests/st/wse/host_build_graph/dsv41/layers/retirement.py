@@ -13,6 +13,7 @@ import logging
 from contextlib import ExitStack, contextmanager
 
 from simpler.worker import RunReclamationUnconfirmed
+from simpler.wse import SramBinding
 
 from ..common.fixed_global_regions import preflight, quarantine
 from ..common.host_binding import retire_registrations
@@ -43,6 +44,21 @@ class Calls:
         """Check that an originally issued token still belongs to this layer."""
         if self._owned.get(id(handle)) is not handle or handle is None or id(handle) in self._attempted:
             raise ValueError("the layer registration is missing or retired")
+
+    def complete(self, run, *, retry_timeout=False, batch=None):
+        """Record a Run only after its terminal wait succeeds."""
+        wait = (
+            (lambda: batch.wait(run, timeout=1200))
+            if isinstance(batch, SramBinding)
+            else (lambda: run.wait(timeout=1200))
+        )
+        try:
+            wait()
+        except TimeoutError:
+            if not retry_timeout or run.finalized:
+                raise
+            wait()
+        self.completed = (*self.completed, run)
 
     def retire(self, *handles):
         retiring = []
@@ -132,7 +148,7 @@ class Calls:
             self.resources.close()
         except BaseException:
             _LOG.exception("Layer fixed resource cleanup failed")
-        front = binding.stages.get("front")
+        front = getattr(binding, "stages", {}).get("front")
         if front is not None:
             try:
                 front["cleanup"].close()

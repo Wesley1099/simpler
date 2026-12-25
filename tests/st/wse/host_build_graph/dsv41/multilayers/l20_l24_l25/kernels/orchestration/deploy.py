@@ -10,23 +10,31 @@
 """Compose the original L20, L24 and L25 entries on one resident Worker."""
 
 import hashlib
+from collections import Counter
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from simpler.task_interface import CallConfig
+from simpler.wse import SramBinding
 
 from .....common import fixed_global_regions as storage
 from .....common import host_binding
-from .....common.fixed_global_regions import reclamation_pending
 from .....common.index_traffic import trace_handoff
-from .....common.tensor_transfer import Endpoint
-from .....common.topology import FA_GROUPS, device_id, physical_core_id
-from .....layers.l0_swa.kernels.orchestration.deploy import validate_stage_placements
+from .....common.indexer_qw import require_index_cache_basis
+from .....common.topology import FA_GROUPS, device_id, interleaved_owner, physical_core_id
+from .....layers.l0_swa.kernels.orchestration.deploy import output_bindings, validate_stage_placements
+from .....layers.l0_swa.program import create_binding
+from .....layers.l2_c2_full.kernels.orchestration import cache_producers
+from .....layers.l2_c2_full.program import _abort_updates
+from .....layers.l3_c2_reuse.kernels.orchestration import deploy as reuse
 from .....layers.l20_c1_full import program as l20_program
+from .....layers.l20_c1_full.kernels.orchestration import deploy as full
 from .....layers.l24_c1_reindex import program as l24_program
-from .....layers.l25_c1_reuse import program as l25_program
-from .layout import CODE_OFFSET, CONTEXT, PAGES, STACK_BYTES, STACK_OFFSET, allocate
+from .....layers.retirement import Calls, deployment
+from .....operators.sparse_attn import program as attention
+from .graph import compile_chain
+from .layout import CODE_OFFSET, CONTEXT, PAGES, STACK_BYTES, STACK_OFFSET, resident_ledger
 
 __all__ = ["deploy", "CODE_OFFSET", "STACK_OFFSET", "STACK_BYTES"]
 
@@ -42,18 +50,30 @@ class Binding:
     gm_ledger: list = field(default_factory=list)
     allocation_ledger: tuple = ()
     next_global_offset: int = 0
+    batch: SramBinding | None = field(default=None, init=False, repr=False)
+    calls: Calls = field(init=False, repr=False)
+
+    def __post_init__(self):
+        self.calls = Calls(self.worker)
+
+    def _release_completed(self):
+        # On failure, rollback must settle the cache writers before releasing their reservations.
+        if self.calls.completed:
+            self.calls.resources.close()
 
     def close(self):
         """Release all three layers after the last observation or downstream reader."""
-        self.layers[25].batch.close()
+        if self.batch is not None:
+            self.batch.close()
 
     @property
     def completion(self):
-        return self.layers[25].completion
+        (run,) = self.calls.completed
+        return run
 
     @property
     def runs(self):
-        return tuple(run for layer in (20, 24, 25) for run in self.layers[layer].runs)
+        return self.calls.completed
 
 
 def _trace_attention(binding, layer, fa, selection, producer):
@@ -75,32 +95,13 @@ def _trace_attention(binding, layer, fa, selection, producer):
 
 
 def _resident(binding):
-    return {
-        name: dict(endpoints=tuple(binding.outputs[name]), completion=binding.completion) for name in ("x", "pre_mix")
-    }
-
-
-def _memories(worker, device_ids):
-    return (worker.device_memory(),)
-
-
-def _preflight(worker, device_ids, ledger):
-    memories = _memories(worker, device_ids)
-    writes = []
-    for entry in ledger:
-        for owner in entry["owners"]:
-            core = physical_core_id(owner)
-            window = memories[0].get_base_addr(coreid=core)
-            writes.append(
-                (
-                    f"L{entry['layer']}.{entry['stage']}[0,{core}]",
-                    Endpoint(window + entry["offset"], entry["nbytes"], 0, core, device_ids[0]),
-                )
-            )
-    host_binding.validate(memories, device_ids, live=(), writes=writes)
-    # Each producer claims its own lifetime. Marking a pending write as a
-    # permanent input here would block that producer's batch initialization.
-    storage.preflight(worker, (storage.region(name, ep.address, ep.nbytes) for name, ep in writes), disjoint=True)
+    combine = binding.stages["combine"]
+    if combine.batch is not binding.batch or any(
+        binding.outputs[name] is not combine.outputs[name] for name in ("x", "pre_mix")
+    ):
+        raise ValueError("HC requires the original Combine output in this batch")
+    combine.validate()
+    return {name: dict(endpoints=combine.outputs[name], completion=binding) for name in ("x", "pre_mix")}
 
 
 def _compressed_pages(binding, table):
@@ -137,6 +138,31 @@ def _layer_placements(stage_placements):
     return placements
 
 
+def _tail_groups(placements):
+    """A cross-region slot has one ordered membership for the entire Run."""
+
+    def members(placement):
+        return tuple(sorted(physical_core_id(interleaved_owner(rank), placement) for rank in range(80)))
+
+    # Group 3 is the dense HC/Combine set. Groups 5 and 6 can remain live
+    # across layers. IDs 0 and 1 also name local Scan/FA groups, so each
+    # can carry only one additional cross-region declaration.
+    dense = members(None)
+    layouts = {
+        n: tuple(members(placements.get(n, {}).get(stage)) for stage in ("wo_projection", "hc_ffn"))
+        for n in (20, 24, 25)
+    }
+    # Consecutive WO and HC declarations with the same members share one native definition.
+    counts = Counter(row for pair in layouts.values() for row in dict.fromkeys(pair) if row != dense)
+    groups = {dense: 3}
+    for (row, uses), slot in zip(counts.most_common(), (6, 5, 1, 0)):
+        if slot >= 5 or uses == 1:
+            groups[row] = slot
+    if counts.keys() - groups.keys():
+        raise ValueError("resident tail placements exceed the available cross-Device Groups")
+    return {n: tuple(groups[row] for row in pair) for n, pair in layouts.items()}
+
+
 def deploy(
     worker,
     inputs,
@@ -151,8 +177,9 @@ def deploy(
 ):
     if tuple(sorted(inputs)) != (20, 24, 25):
         raise ValueError("the resident case requires original layers 20, 24 and 25")
-    devices = (device_id(worker, device_ids),)
     placements = _layer_placements(stage_placements)
+    groups = _tail_groups(placements)
+    devices = (device_id(worker, device_ids),)
     values = {layer: dict(sample if isinstance(sample, dict) else vars(sample)) for layer, sample in inputs.items()}
     for layer, sample in values.items():
         if (
@@ -165,148 +192,170 @@ def deploy(
             raise ValueError("original EP3..5 return fixtures must be generated independently before launch")
     if values[20]["attention"]["pool"].shape != (CONTEXT, 320) or values[20]["attention"]["table"].shape != (PAGES,):
         raise ValueError("the resident cache requires 1024 rows and eight main pages")
-    stage_offsets, ledger, _ = allocate(values[20])
-    _preflight(worker, devices, ledger)
-    binding = Binding(worker, devices, allocation_ledger=ledger)
-    with ExitStack() as retained:
-        try:
-            _launch(
-                binding,
-                retained,
-                values,
-                built,
-                build_dir,
-                global_offset,
-                config,
-                pto_isa_root,
-                placements,
-                stage_offsets,
-            )
-        except BaseException:
-            if reclamation_pending(worker):
-                # Only the Worker may now retire resources referenced by the unconfirmed Run.
-                retained.pop_all()
-            raise
-        binding.layers[25].stages["front"]["cleanup"].callback(retained.pop_all().close)
+    binding = Binding(worker, devices)
+    config = config or CallConfig()
+    all_placements = tuple(row for layer_p in placements.values() for row in layer_p.values())
+    with deployment(binding):
+        with SramBinding(worker) as batch:
+            binding.batch = batch
+            batch.callback(binding._release_completed)
+            for number in (20, 24, 25):
+                layer = create_binding(
+                    worker,
+                    built=built[number],
+                    build_dir=Path(build_dir) / f"l{number}",
+                    device_ids=devices,
+                    global_offset=global_offset,
+                    config=config,
+                    pto_isa_root=pto_isa_root,
+                    stage_placements=placements.get(number),
+                    extra_placements=all_placements,
+                )
+                binding.layers[number] = layer
+                layer.calls = binding.calls
+                layer.tail_groups = groups[number]
+                layer.batch = batch
+                layer.workspace_bytes_per_stage = 64 << 10
+                layer.chain_tasks = _plan(binding, number, values)
+                pool = binding.layers[20].indexed.cache.main_cache["pool"]
+                end = (layer.next_global_offset + 63) // 64 * 64
+                binding.gm_ledger.append(
+                    dict(
+                        layer=number,
+                        start=global_offset,
+                        end=end,
+                        pool_offset=pool["global_offset"],
+                        pool_bytes=pool["nbytes"],
+                    )
+                )
+                global_offset = end
+            binding.next_global_offset = global_offset
+            binding.allocation_ledger = tuple(resident_ledger(binding))
+            _check_gm(binding)
+            program, tasks = compile_chain(binding.layers)
+            handle = worker.register(program)
+            binding.calls.batch_registration(batch, handle)
+        _execute(binding, values, handle, tasks)
+        _trace(binding)
     return binding
 
 
-def _retain(layer, retained):
-    """Transfer completed stage allocations before another batch acquires this Worker."""
-    for stack in (layer.indexed.index.cleanup, layer.indexed.scan.cleanup, layer.stages["combine"].cleanup):
-        retained.callback(stack.pop_all().close)
-    for name in ("front", "attention", "wo_input", "wo_projection", "hc_ffn", "gate", "ffn"):
-        retained.callback(layer.stages[name]["cleanup"].pop_all().close)
-
-
-def _launch(
-    binding, retained, values, built, build_dir, global_offset, config, pto_isa_root, placements, stage_offsets
-):
-    worker, device_ids = binding.worker, binding.device_ids
-    config = config or CallConfig()
-    prefix = config.output_prefix
-    build_dir = Path(build_dir)
-
-    config.output_prefix = prefix + "-l20" if prefix else ""
-    l20 = l20_program.deploy(
-        worker,
-        dict(values[20], publish_layer_output=True),
-        built=built[20],
-        build_dir=build_dir / "l20",
-        device_ids=device_ids,
-        global_offset=global_offset,
-        config=config,
-        pto_isa_root=pto_isa_root,
-        stage_offsets=stage_offsets[20],
-        stage_placements=placements.get(20),
-        cache_offsets={
-            name: stage_offsets[20][name]
-            for name in ("split_k", "split_s", "combined_k", "split_pages", "combined_pages")
-        },
-        main_page_offset=stage_offsets[20]["main_pages"],
-    )
-    binding.layers[20] = l20
-    _retain(l20, retained)
-    retained.callback(l20.candidate_publication.release, l20)
-    incoming = l20_program.resident_outputs(l20)
-    binding.gm_ledger.append(
-        dict(
-            layer=20,
-            start=global_offset,
-            end=incoming["global_high_watermark"],
-            pool_offset=incoming["pool"]["global_offset"],
-            pool_bytes=incoming["pool"]["nbytes"],
+def _plan(binding, number, values):
+    layer = binding.layers[number]
+    inputs = dict(values[number], publish_layer_output=True)
+    if number == 20:
+        offset = l20_program.prepare_contract(layer, inputs)
+        plan = full.prepare(layer, inputs, pool_offset=offset)
+        layer.outputs.update(main_cache=plan.cache.main_cache, index_cache=plan.cache.index_cache)
+    else:
+        previous = binding.layers[20 if number == 24 else 24]
+        inputs.update(previous_layer=previous, resident=_resident(previous))
+        producer = binding.layers[20].indexed
+        main = producer.cache.main_cache
+        origin = producer.attention
+        pages = {key: row["pages"] for key, row in origin["endpoints"].items() if "pages" in row}
+        sparse = dict(
+            main_cache=main,
+            pool=main["pool"],
+            table=main["table"],
+            page_source=origin,
+            page_bindings=pages,
+            page_count=PAGES,
         )
-    )
+        layer.layer_contract = dict(
+            dsv41_layer=number,
+            predecessor_outputs=[],
+            task_traffic_peer_bytes=True,
+            max_steps=inputs["options"].get("step_budget", 2_000_000_000),
+        )
+        if number == 25:
+            scan = previous.indexed.scan
+            sparse.update(selection_scan=scan, selection_fa=scan.outputs["selection_fa"])
+            return reuse.prepare(layer, dict(inputs, compensated_wq_b=True), sparse)
+        options = dict(inputs["options"])
+        for option in ("li_hadamard_transpose", "index_transform"):
+            if option in values[20]["options"]:
+                options.setdefault(option, values[20]["options"][option])
+        require_index_cache_basis(producer.cache.basis, options)
+        fields = dict(
+            index_cache=producer.cache.index_cache,
+            cand_pool=producer.scan.outputs["cand_pool"],
+            candidate_scan=producer.scan,
+        )
+        plan = full.prepare_rescan(layer, dict(inputs, options=options), fields, sparse)
+    layer.indexed = plan
+    layer.outputs.update(plan.scan.outputs)
+    output_bindings(layer)
+    return plan.tasks
+
+
+def _submit(binding, handle, tasks, publications):
+    """Hold both Scan destinations and the cache updates through the same terminal wait."""
+    worker = binding.worker
+    l20 = binding.layers[20]
+    cache = l20.indexed.cache
+    for layer in binding.layers.values():
+        layer.bindings.require_live(binding.batch, layer.chain_tasks)
+        layer.stages["combine"].validate()
+        layer.stages["attention"].validate()
+    config = l20.config_for("layer")
+    with ExitStack() as writers:
+        pending = []
+        for n, publication in zip((20, 24), publications, strict=True):
+            indexed = binding.layers[n].indexed
+            indexed.index.validate()
+            writes = indexed.scan.fixed_writes
+            permit = writers.enter_context(publication.held.writer(writes))
+            indexed.scan.validate(permit=permit)
+            pending.append((writes, permit))
+
+        spans = []
+
+        def before_submit():
+            spans.extend((permit, storage.begin_writes(worker, writes, permit=permit)) for writes, permit in pending)
+
+        cache_producers.begin_updates(cache)
+        run = None
+        try:
+            run = binding.batch.launch(handle, tasks[0], config, before_submit=before_submit)
+            for permit, sent in spans:
+                storage.written(permit, sent)
+            cache_producers.submitted(cache, run)
+            binding.calls.complete(run, retry_timeout=True, batch=binding.batch)
+        except BaseException as error:
+            _abort_updates(binding, cache, run, error)
+            raise
+        l20.outputs.update(cache_producers.finish_updates(cache, run))
+    binding.calls.retire(handle)
+    for layer in binding.layers.values():
+        layer.runs.append(run)
+    for publication in publications:
+        publication.seal()
+
+
+def _execute(binding, values, handle, tasks):
+    l20, l24, l25 = binding.layers.values()
+    source = l20_program.prepare_publication(l20, l20.indexed, values[20], shared=True)
+    selection = l20_program.prepare_publication(l24, l24.indexed, values[24], source=source)
+    attention.publish_pool(l25.stages["attention"])
+    _submit(binding, handle, tasks, (source, selection))
+    l20_program.indexed_outputs(l20, values[20])
+    incoming = l20_program.resident_outputs(l20)
     pages = _compressed_pages(binding, values[20]["attention"]["table"])
     incoming.update(page_bindings=pages, page_count=PAGES)
-    if not {"pool_binding", "index_cache", "cand_pool", "global_high_watermark"} <= incoming.keys():
-        raise ValueError("L20 must publish actual resident cache and candidate producers")
+    l24.resident_inputs = incoming
+    source.verify(
+        binding.worker, binding.device_ids, dict(incoming, start=values[24]["options"]["index_start"], ratio=1)
+    )
+    l20_program.indexed_outputs(l24, dict(values[24], incoming=incoming))
+    l25.resident_inputs = l24_program.resident_outputs(l24)
+    source.selection.verify(binding.worker, binding.device_ids, l25.resident_inputs)
+    output_bindings(l25)
+    l25.outputs["provenance"] = l25.resident_inputs["provenance"]
 
-    config.output_prefix = prefix + "-l24" if prefix else ""
-    l24_options = dict(values[24]["options"])
-    for option in ("li_hadamard_transpose", "index_transform"):
-        if option in values[20]["options"]:
-            l24_options.setdefault(option, values[20]["options"][option])
-    l24 = l24_program.deploy(
-        worker,
-        dict(
-            values[24],
-            options=l24_options,
-            publish_layer_output=True,
-            resident=_resident(l20),
-            incoming=incoming,
-        ),
-        built=built[24],
-        build_dir=build_dir / "l24",
-        device_ids=device_ids,
-        global_offset=incoming["global_high_watermark"],
-        config=config,
-        pto_isa_root=pto_isa_root,
-        stage_offsets=stage_offsets[24],
-        stage_placements=placements.get(24),
-    )
-    binding.layers[24] = l24
-    _retain(l24, retained)
-    retained.callback(l24.candidate_publication.release, l24)
-    selected = l24_program.resident_outputs(l24)
-    binding.gm_ledger.append(
-        dict(
-            layer=24,
-            start=incoming["global_high_watermark"],
-            end=selected["global_high_watermark"],
-            pool_offset=selected["pool"]["global_offset"],
-            pool_bytes=selected["pool"]["nbytes"],
-        )
-    )
-    if "selection_fa" not in selected or len(selected["selection_fa"]) != 80:
-        raise ValueError("L24 must retain all eighty actual selection_fa records")
 
-    config.output_prefix = prefix + "-l25" if prefix else ""
-    l25 = l25_program.deploy(
-        worker,
-        dict(values[25], publish_layer_output=True, resident=_resident(l24), incoming=selected),
-        built=built[25],
-        build_dir=build_dir / "l25",
-        device_ids=device_ids,
-        global_offset=selected["global_high_watermark"],
-        config=config,
-        pto_isa_root=pto_isa_root,
-        stage_offsets=stage_offsets[25],
-        stage_placements=placements.get(25),
-    )
-    binding.layers[25] = l25
-    binding.next_global_offset = l25_program.resident_outputs(l25)["global_high_watermark"]
-    binding.gm_ledger.append(
-        dict(
-            layer=25,
-            start=selected["global_high_watermark"],
-            end=binding.next_global_offset,
-            pool_offset=selected["pool"]["global_offset"],
-            pool_bytes=selected["pool"]["nbytes"],
-        )
-    )
-    memories = _memories(worker, device_ids)
+def _check_gm(binding):
+    memories = (binding.worker.device_memory(),)
     for entry in binding.gm_ledger:
         if (
             entry["end"] < entry["start"]
@@ -314,6 +363,10 @@ def _launch(
             or any(entry["end"] > memory.get_base_addr(memory="global").nbytes for memory in memories)
         ):
             raise ValueError("resident GM high watermark must cover live pool and remain in the actual home window")
+
+
+def _trace(binding):
+    l20, l24, l25 = binding.layers.values()
     for source, target in ((20, 24), (24, 25)):
         for name in ("x", "pre_mix"):
             trace_handoff(

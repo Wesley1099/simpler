@@ -20,6 +20,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests.st.early_enqueue_evidence import assert_aicore_order, requires_aicore_wall
 from tests.ut.py.hardware.storage_owner import StorageOwner, build_storage_owner
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
 from tests.ut.py.hardware.test_kernel_mode_c_api import (
@@ -67,7 +68,6 @@ def _hold_caller(lib, stream, context):
 def _run(arch, runtime, device, borrowed, storage=None, image=None):  # noqa: PLR0912, PLR0915 -- one subprocess owns caller resources through retirement
     from simpler.buffer import Buffer  # noqa: PLC0415
     from simpler.task_interface import (  # noqa: PLC0415
-        CallConfig,
         DataType,
         ExecutionContextRefused,
         TaskArgs,
@@ -161,18 +161,16 @@ def _run(arch, runtime, device, borrowed, storage=None, image=None):  # noqa: PL
                 assert contexts is not None
                 runs[0].wait()
                 gate.enter_context(_hold_caller(lib, stream, contexts.owner))
-            run_cfg = CallConfig()
-            run_cfg.outer_calendar_hash = 0
             if storage and invocation == 2:
                 assert stream.value is not None
-                run = owner.prepare_submission(handle, args, config=run_cfg, caller_stream=stream.value)
+                run = owner.prepare_submission(handle, args, caller_stream=stream.value)
                 try:
                     storage.submit(run)
                 except BaseException:
                     run.cancel()
                     raise
             else:
-                run = owner.submit(handle, args, config=run_cfg, caller_stream=stream.value)
+                run = owner.submit(handle, args, caller_stream=stream.value)
             runs.append(run)
             if storage and invocation == 2:
                 gate.close()
@@ -190,7 +188,7 @@ def _run(arch, runtime, device, borrowed, storage=None, image=None):  # noqa: PL
                 for operation in (
                     runs[-1].wait,
                     runs[-1].result,
-                    lambda: owner.submit(handle, config=run_cfg, caller_stream=streams[0].value),
+                    lambda: owner.submit(handle, caller_stream=streams[0].value),
                     owner.close,
                 ):
                     with pytest.raises(ExecutionContextRefused):
@@ -252,7 +250,7 @@ def _run(arch, runtime, device, borrowed, storage=None, image=None):  # noqa: PL
 
 def _run_owned(arch, runtime, device, image):
     """Hold the caller-stream predecessor while a direct successor reads its result."""
-    from simpler.task_interface import CallConfig, DataType, TaskArgs, Tensor, TensorArgType  # noqa: PLC0415
+    from simpler.task_interface import DataType, TaskArgs, Tensor, TensorArgType  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
     lib = _load(arch, "onboard", runtime)
@@ -287,13 +285,11 @@ def _run_owned(arch, runtime, device, image):
                 calls.append(args)
 
             # Establish a reusable slot. Poison its output to make a stale read visible.
-            run_cfg = CallConfig()
-            run_cfg.outer_calendar_hash = 0
-            worker.submit(handle, calls[0], config=run_cfg).wait()
+            worker.submit(handle, calls[0]).wait()
             worker.copy_to(buffers[2], vector(*([-31.0] * count)))
             with _hold_caller(lib, stream, context):
-                runs.append(worker.submit(handle, calls[0], config=run_cfg, caller_stream=stream.value))
-                runs.append(worker.submit(handle, calls[1], config=run_cfg))
+                runs.append(worker.submit(handle, calls[0], caller_stream=stream.value))
+                runs.append(worker.submit(handle, calls[1]))
             for run in runs:
                 run.wait()
                 assert run.done
@@ -347,28 +343,27 @@ def test_public_worker_orders_caller_work(arch, runtime, borrowed, task_queue, r
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def _check_joined_launch(output):
-    from simpler_setup.tools.strace_timing import parse_spans  # noqa: PLC0415
+def _check_joined_launch(output, arch, runtime):
+    from simpler_setup.tools.strace_timing import (  # noqa: PLC0415
+        _native_dispatches,
+        assert_device_wall_order,
+        check_joined_launch,
+        parse_spans,
+    )
 
-    boundaries, joins = {}, []
-    for span in parse_spans(output.splitlines()):
-        if span.name not in {"chip.run.runner_run.device_boundaries", "chip.run.joined_launch"}:
-            continue
-        fields = dict(pair.split("=", 1) for pair in span.attrs.split() if "=" in pair)
-        if span.name == "chip.run.joined_launch":
-            joins.append((span.pid, span.inv, fields))
-        else:
-            boundaries[span.pid, span.inv] = fields
-
+    spans = list(parse_spans(output.splitlines()))
+    joins = [span for span in spans if span.name == "chip.run.joined_launch"]
     assert len(joins) == 1, output
-    pid, invocation, joined = joins[0]
-    assert (joined["observed"], joined["unfired"], joined["rc"]) == ("1", "1", "0"), joined
-    assert 0 < int(joined["p_inv"]) < invocation
-    first = boundaries[pid, int(joined["p_inv"])]
-    second = boundaries[pid, invocation]
-    assert first["dev_id"] == second["dev_id"] and int(first["ts_hz"]) == int(second["ts_hz"]) > 0
-    assert first["wo_rc"] == second["aic_rc"] == "0"
-    assert 0 < int(first["wo_end"]) <= int(second["aic_start"])
+    # Both cases warm up once before holding the second submission for the third.
+    runs = _native_dispatches(spans)
+    assert len(runs) == 3 and len({(run.pid, run.ctx) for run in runs}) == 1, output
+    _, predecessor, successor = sorted(runs, key=lambda run: run.sequence)
+    first, second = runs[predecessor], runs[successor]
+    assert check_joined_launch(first["chip.run"], second["chip.run"], joins[0]), output
+    assert_device_wall_order(first["chip.run.runner_run.device_wall"], second["chip.run.runner_run.device_wall"])
+    if requires_aicore_wall(arch, runtime):
+        wall = "chip.run.runner_run.aicore_wall"
+        assert_aicore_order(first.get(wall), second.get(wall))
 
 
 def _check_successor(arch, runtime, request, tmp_path, *, borrowed):
@@ -392,7 +387,7 @@ def _check_successor(arch, runtime, request, tmp_path, *, borrowed):
     )
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
-    _check_joined_launch(output)
+    _check_joined_launch(output, arch, runtime)
 
 
 @pytest.mark.requires_hardware

@@ -12,10 +12,10 @@ count as compute tasks. Other operators keep their standalone IDs.
 
 | Operator | SWA | C2 Full | C2 Reuse | C1 |
 | -------- | --- | ------- | -------- | -- |
-| QA Norm | 14 | 246 | 246 | 246 |
+| QA Norm | 246 | 246 | 246 | 246 |
 | WO Projection | 101 | 247 | 247 | 247 (Full), 101 (Reindex and Reuse) |
-| Gate | 238 | 238 | 238 | 252 |
-| FFN | 244 | 248 | 248 | 245 |
+| Gate | 252 | 238 | 238 | 252 |
+| FFN | 248 | 248 | 248 | 245 |
 | Index Q | — | 249 | — | 130 (Full and Reindex) |
 | Index K | — | 250 | — | 132 (Full) |
 | Sparse Attention | 134 | 134 | 251 | 134 |
@@ -63,8 +63,8 @@ its consumers.
 The single-Device 144-Core profile (`dsv41_l0_l39_144core.json`) provides 160 MiB per Core. The runtime reserves
 2 MiB for task and tensor descriptors, leaving 158 MiB for application data.
 Weights, private windows, inputs and scratch frames share one SRAM binding.
-The allocator grows upward. Fixed cache records, candidates and selection
-headers grow downward in separate aligned ranges. The planner checks every
+The same allocator reserves the cache records, candidates and selection
+headers on their owning Cores. The planner checks every
 Core before initialization. GM pools are outside this budget.
 
 The layers share one batch, so allocating all free SRAM at L0 would leave
@@ -98,7 +98,7 @@ The main test checks the full schedule before deployment. The reference
 uses each layer's real ID for data lookup and selects the rescan formula
 by layer family. Attention HC, KV and FFN HC use the Flash RMSNorm
 epsilon of `1e-20` in all 40 layers. C1 Reuse layers share the L25
-reference with their own inputs. C1 uses the Flash QA Norm kernel and
+reference with their own inputs. SWA and C1 use the Flash QA Norm kernel and
 the Recipes Gate with upward-rounded MX scales for external rows.
 
 A separate selection test runs L0, L2, L20, L24, L36 and L37 in one graph.
@@ -125,8 +125,7 @@ The case writes two files under `$DSV41_MULTI_WORK/l0_l39/`.
   occupied by live reservations on each Core, including allocator padding
   and the runtime reserve. `peak_bytes` and `min_free_bytes` are the maximum
   occupied and minimum total free bytes. Free bytes may be fragmented.
-  `sram_bound` also charges alignment gaps and unused fixed slots in the
-  planner layout. Elapsed time covers input generation through the wait.
+  `sram_bound` also charges gaps below the highest allocation on each Core. Elapsed time covers input generation through the wait.
 - `layers.jsonl` includes a checksum of x, all pre-mix replicas and route
   IDs at each layer. It reports both local and cumulative errors.
 

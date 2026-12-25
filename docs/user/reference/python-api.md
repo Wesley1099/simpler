@@ -206,7 +206,7 @@ L4 registers each `ChipCallable` across all device-owning children. These
 children must use the same runtime for registration. Use the same Simpler
 build on every host. A nested `deployment` uses the default Calendar PGO
 policy. With `WorkerSpec`, set the policy once at the root for the entire tree.
-Supply `CallConfig.outer_calendar_hash` on chip submissions when caching is enabled.
+Each chip chooses its Calendar bucket inside its C++ orchestration.
 
 Each L3 owns the L2s in its `device_ids` list. A `None` entry in `device_ips` places that L2 on the
 L3's own host. Device numbers are local to a host, so two hosts can both
@@ -261,15 +261,19 @@ register them after initialization to install them on live targets before
 `register()` returns. A root-only orchestration stays in the application process
 and may capture local state. On a declared tree, any selection that includes
 a child scheduler requires an importable module-level function on both transports.
+Python orchestration and SubWorker callbacks must be synchronous. Returning
+an awaitable, generator or async generator fails the run.
 
 Each onboard L2 program Worker that owns its context initializes a local SDMA
 workspace on its device. Local prefetch on A2/A3 and A5 needs no communication domain.
 For peer SDMA, pass `workspace_engines=("sdma",)` when allocating a
 [supported L3 domain](../../comm-domain.md#sdma-workspace-and-peer-access).
 The domain maps the peer windows and borrows the local workspace.
-On A3 `tensormap_and_ringbuffer`, Direct MPI supports peer SDMA when
-all domain members run on the L3 host. Local mailbox Workers support
-peer SDMA on A2/A3 TMR and A5 TMR or HBG Device domains.
+Direct MPI supports peer SDMA on A3 TMR and A5 TMR or HBG when all
+domain members run on the L3 host. A5 requires Device windows.
+Pass `args.add_domain_context(handle, rank)` to bind the context at the
+target L2. Local mailbox Workers support peer SDMA on A2/A3 TMR and
+A5 TMR or HBG Device domains.
 
 In `ChipWorker.init()`, pass options after `runtime_env` by keyword.
 
@@ -558,7 +562,7 @@ At L3 and above, the Worker calls the registered function as
 | Method | Notes |
 | ------ | ----- |
 | `submit_next_level(callable_handle, args, config=None, *, worker: int, completion=None) -> TaskHandle` | Hands a callable to one exact NEXT_LEVEL child and returns an opaque handle for explicit task dependencies |
-| `submit_next_level_group(callable_handle, args_list, config=None, *, workers: list[int], ccu_bindings=None) -> TaskHandle` | Submits one group DAG node from a list of `TaskArgs` or one L3 CHIP [`SpmdTaskArgs`](#spmdtaskargs) template |
+| `submit_next_level_group(callable_handle, args_list, config=None, *, workers, ccu_bindings=None, completion=None) -> TaskHandle` | Select workers by ID or topology node. Submit one group DAG node from a list of `TaskArgs` or one L3 CHIP [`SpmdTaskArgs`](#spmdtaskargs) template |
 | `submit_sub(callable_handle, args=None, *, worker=None, completion=None)` | Schedules a registered host-side Python callable on the Subworker pool or one selected Subworker |
 | `allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | L3/L4 creation returning `CommDomainHandle`; legacy L3 `workers=` and chip-id indexing remain supported |
 | `get_or_allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | Reuse the same live handle after full configuration validation, or create it |
@@ -574,6 +578,70 @@ result is needed inside the callback. After successful submission, `.done` repor
 terminal state; `.wait(timeout=seconds)` returns `True` on success, `False` on wait
 expiry, or raises the task error. Omit timeout to wait until completion. Timeout
 leaves work in flight: retain buffers until the result is consumed.
+
+### Group feedback
+
+One L3 callback can submit a Group per step and consume results while the
+run stays open. A successful `wait()` covers every member's output delivery.
+Keep two sets of input and output buffers. Before reusing a set for step
+17, wait for step 15 and consume its result. Step 16 can still be running.
+
+Here `chip` is a registered child program. The application supplies the
+step count `steps`, `build_args(step, slot)` and `consume_result(step, slot)`.
+Keep both sets of buffers allocated until the run ends. Build current
+arguments each time as either a list of `TaskArgs` or one
+[`SpmdTaskArgs`](#spmdtaskargs).
+
+```python
+from simpler.task_interface import TaskCompletion
+
+
+def resident(orch, args, config):
+    pending = [None, None]
+    for step in range(steps):
+        slot = step % 2
+        if step >= 2:
+            pending[slot].wait()
+            consume_result(step - 2, slot)
+        with orch.scope():
+            pending[slot] = TaskCompletion()
+            orch.submit_next_level_group(
+                chip, build_args(step, slot), config,
+                workers=[0, 1], completion=pending[slot],
+            )
+    for step in range(max(0, steps - 2), steps):
+        slot = step % 2
+        pending[slot].wait()
+        consume_result(step, slot)
+
+
+entry = worker.register(resident, kind="orch")
+worker.run(entry)
+```
+
+Simpler automatically checks whether [Groups on the same chips](../../orchestrator.md#group-ordering-within-a-run)
+can queue early, even if you omit `completion`. An intervening `orch.alloc()`
+or SUB task does not break chip ordering. A Device producer that was blocked
+when you submitted the consumer can still overlap it once dispatched.
+An inferred Device dependency local to one chip can use that chip's
+execution order. An inferred Host dependency or an explicit `add_dep`
+or `add_dep_wait` requires the producer Group to succeed. Use an explicit
+dependency if every rank must finish before the next Group runs. For
+implicit accesses,
+[protect copyback and order cross-rank reads and writes](../../comm-domain.md#caller-responsibilities-for-asynchronous-runs).
+An early Device consumer reports success only after its producer succeeds.
+A producer failure cancels pending dependents. Already queued dependents
+finish delivery and report the error. Independent Groups retain their own
+results. If the Worker cannot confirm cancellation, pending waits raise.
+Keep buffers alive until teardown confirms reclamation.
+
+An unresolved `success_predecessor` can require a callback to return before
+work can start. An unbounded `wait()` on a pending result raises
+`RuntimeError` in that builder or in the completion callback responsible for
+releasing the gate. Poll `.done`, use a timeout or wait outside the callback.
+A predecessor that already succeeded at submission adds no hold.
+
+### Worker placement
 
 In an L4 `Worker(deployment=...)`, list compute children first, then Host
 children with `role: "subworker"` and an optional `host`. A Host child owns no
@@ -723,6 +791,35 @@ against the table and returns `None` or the first failing `(index, reason)`.
 backings. This query neither validates targets nor retains allocations.
 The Worker manages per-run retention internally.
 
+### Program tensor transfers
+
+For an owning Worker running a Program, the chip callable signature determines
+which bytes move. The same rules apply to direct L2 calls and L3 chip submissions,
+including groups. A dependency tag cannot grant extra access to a Host buffer.
+For local chip groups, L3 checks each member against the callable signature
+before dispatch, whether the caller supplies a list or a shared SPMD template.
+If any member lacks permission, the submission raises `ValueError` before any
+member is dispatched.
+
+| Argument | Before device use | On successful completion |
+| -------- | ----------------- | ------------------------ |
+| `HOST/H2D` with `IN` | Upload the current contents | No writeback |
+| `HOST/H2D` with `INOUT` | Upload the current contents | Write the result back |
+| `HOST/H2D` with `OUT` | Reserve output storage without reading the Host value | Write the result back |
+| `DEVICE/NONE` | Use the supplied device view | Leave the data on the device |
+
+Keep Host storage alive and unchanged until the run completes. With `submit()`,
+wait for the handle before refilling the same address or reading an output.
+See [child_memory](../../../examples/workers/l3/child_memory/README.md) for a
+changing Host input alongside a weight uploaded once and
+[ffn_tp_parallel](../../../examples/workers/l3/ffn_tp_parallel/README.md)
+for a device buffer shared between two stages.
+
+Kernel submissions require device operands and reject implicit transfers.
+HBG can also use explicit [Host controls](#host-controls-in-hbg-orchestration)
+for orchestration, subject to the entry point's access rules. TMR device
+orchestration cannot consume `HOST/NONE`.
+
 ### Program arguments
 
 `TaskArgs.add_handle(h)` appends a registered `CallableHandle` for a scheduler.
@@ -783,8 +880,10 @@ group = orch.submit_next_level_group(chip, args, config, workers=workers)
   granted to this L3 can participate. Each keeps its global domain rank.
   Only local CHIP groups support `ccu_bindings`.
 - `add_dep(*handles)` and `add_dep_wait(*handles)` apply to the whole group.
-  A consumer of just `outputs[0]` waits for every member to finish. An invalid
-  member prevents the entire submission. Use a list of complete `TaskArgs`
+  With either explicit dependency, even a consumer of just `outputs[0]` waits
+  for every member to finish. Inferred Device dependencies can use
+  [per-chip ordering](#group-feedback). An invalid member prevents the
+  entire submission. Use a list of complete `TaskArgs`
   for L4-to-L3 dispatch, remote dispatchers or members needing different
   computation to prepare their arguments.
 
@@ -866,10 +965,7 @@ capacity = RuntimeEnv(ring_task_window=[128, 64, 32, 16], ring_heap=8 << 20, rin
 worker.init(runtime_env=capacity)
 ```
 
-On an owned A5 Program Worker, `RuntimeEnv(sdma_cmo=True)` requests
-[full-width CCE prefetch queues](../../comm-domain.md#a5-local-l2-prefetch).
-This boolean defaults to `False`. The ISA workspace remains available in
-either case. The option applies to device-owning chip descendants too.
+An owned A5 Program Worker initializes the [SDMA prefetch workspace](../../comm-domain.md#a5-local-l2-prefetch) automatically.
 
 Each ring field takes a scalar broadcast to four rings or a sequence of four integers.
 Zero and omitted entries select runtime defaults. The worker validates every
@@ -882,7 +978,7 @@ object leave that worker unchanged. Create a new worker to change its settings.
 An automatically launched worker tree passes these settings to chip descendants.
 For independently launched Direct MPI executors, set `runtime_env` in each
 device-owning `executor_ranks` entry before launch. If the controller passes
-`runtime_env`, all ring values and `sdma_cmo` must match those entries.
+`runtime_env`, all ring values must match those entries.
 
 | Runtime | Task window | Heap | Dependency pool |
 | ------- | ----------- | ---- | --------------- |
@@ -903,7 +999,6 @@ AICPU thread count from the device topology and workload.
 | `enable_dep_gen` | `0` | Emit the dependency graph |
 | `enable_scope_stats` | `0` | Writes `<output_prefix>/recording_N/execution_M/scope_stats/scope_stats.jsonl` |
 | `calendar_pgo_mode` | `0` | A5 and A6 HBG training on a cache miss. `0` (`"default"`) trains both scopes, `1` (`"graph_only"`) trains only sub-Graphs, `2` (`"disabled"`) trains neither |
-| `outer_calendar_hash` | `None` | Top-level Calendar bucket (`0..2**64 - 1`, or `None` to clear). Required in all three modes on A5, a5sim and A6 `host_build_graph` chip submissions unless the Worker or Callable sets `disable_pgo=True` |
 | `output_prefix` | `""` | **Required whenever any diagnostic is enabled** |
 
 `validate()` runs at every submit/run entry point and throws if a diagnostic is
@@ -915,13 +1010,12 @@ For example, switching from `"disabled"` to `"default"` with the same buckets
 reuses those plans without training while they remain cached. Worker or
 Callable `disable_pgo=True` bypasses both caches.
 
-Set `outer_calendar_hash` on each chip submission, including those made by
-an L3 orchestrator, whenever caching is enabled.
-A bucket may reuse the same task order, dependency edges, launch widths,
-Graph positions and synchronization constraints across changing addresses and
-scalar values. For example, if an orchestration emits one task per active row,
-set `config.outer_calendar_hash = active_rows` before each submission when all
-other scheduling decisions are fixed. Use separate buckets for incompatible
+In A5, a5sim and A6 HBG, the top-level C++ orchestration must call
+[`rt_set_outer_calendar_hash(uint64_t)`](../../zh-cn/design/hbg-outer-calendar-hash.md)
+once per bind when caching is enabled. All three PGO modes require a key.
+The call can follow task construction. Use zero for a fixed schedule, or
+call `rt_set_outer_calendar_hash(active_rows)` if only the row count determines
+the outer schedule. Use separate buckets for incompatible
 layouts. Set `SIMPLER_HBG_CALENDAR_DFX_ENABLE=1` before the first call to
 diagnose a structure mismatch. DFX checks both scopes in all three modes.
 Graph Config checks remain active even when caching is disabled. A bucket

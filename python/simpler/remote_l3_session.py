@@ -30,7 +30,7 @@ from _task_interface import _REMOTE_DEVICE_LEASE_RETRY, _ChipRunCancelledBeforeL
 
 from ._callable_args import borrow_arguments
 from ._parent_cancel import ParentCancellation, ParentTaskCancelled, SessionCancellation
-from ._registration_scope import validate_child_orchestration
+from ._registration_scope import require_synchronous_callback, validate_child_orchestration
 from ._shared_memory import SharedMemoryAttachment
 from .buffer import (
     AccessMode,
@@ -114,7 +114,6 @@ from .remote_l3_protocol import (
     MAX_TENSORS,
     OPEN_ADOPTED,
     OPEN_NOT_ADOPTED,
-    PROTOCOL_VERSION,
     STAGE_CHUNK_BYTES,
     CallableKind,
     ChipCallableBlobLocation,
@@ -296,6 +295,7 @@ def _load_import_target(target: str) -> Callable[..., Any]:
         obj = getattr(obj, part)
     if not callable(obj):
         raise TypeError(f"remote callable {target!r} is not callable")
+    require_synchronous_callback(obj, f"remote callable {target!r}")
     return obj
 
 
@@ -1219,7 +1219,7 @@ class _DelegatedRegions:
                 raise RuntimeError("L2 is draining and only delegated region release is allowed")
             if inner_worker.level == 2:
                 if not supports_mpi_delegated_region(str(manifest["platform"]), str(manifest["runtime"])):
-                    raise ValueError("delegated region control requires an A2/A3 TMR provider")
+                    raise ValueError("delegated region control requires an A2/A3 or A5 TMR provider")
                 local_path = f"L3/L2[{int(manifest['worker_id'])}]"
                 if request.provider_path not in (mpi_path.encode("ascii"), local_path.encode("ascii")):
                     raise ValueError("delegated region provider does not match the destination rank")
@@ -1701,7 +1701,6 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     hello = HelloPayload(
         session_id=session_id,
         worker_id=worker_id,
-        protocol_version=PROTOCOL_VERSION,
         comm_profile=str(manifest.get("comm_profile", GLOBAL_DOMAIN_PROFILE_SIM)),
         feature_flags=feature_flags,
         ready_state=ReadyState.READY,

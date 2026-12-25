@@ -21,8 +21,6 @@ from ...common.topology import CORES, device_id, physical_core_id, region_owner
 from ...layers.l0_swa import program as swa
 from ...layers.l2_c2_full import program as c2_full
 from ...layers.l2_c2_full.kernels.orchestration import deploy as edge
-from ...layers.l2_c2_full.kernels.orchestration.backbone import prepare_front, prepare_tail
-from ...layers.l2_c2_full.kernels.orchestration.deploy import _cache_sizes
 from ...layers.l3_c2_reuse import program as c2_reuse
 from ...layers.l3_c2_reuse.kernels.orchestration import deploy as reuse
 from ...layers.l20_c1_full import program as c1_full
@@ -30,7 +28,6 @@ from ...layers.l20_c1_full.kernels.orchestration import deploy as c1
 from ...layers.l24_c1_reindex import program as c1_reindex
 from ...layers.l25_c1_reuse import program as c1_reuse
 from ...layers.sources import layer_sources
-from ...operators.retrieval.kernels.orchestration.layout import HEADER
 from .launch import execute
 
 
@@ -73,21 +70,6 @@ def _swa(layer, inputs):
     layer.bindings.seal(layer.batch, dependencies=front["dependencies"])
 
 
-def _c2_reuse(layer, inputs, scan, main):
-    front = prepare_front(layer, dict(inputs, compensated_wq_b=True))
-    abi, batch = layer.bindings, layer.batch
-    abi.bind_home(batch, main["pool"]["home_tensors"], writer_children=())
-    abi.bind_operands(batch, main["pages"]["pending"].values())
-    fields = dict(
-        inputs["attention"], front=front, scan=scan, main_cache=main, table=main["table"], fixed_receivers=False
-    )
-    attended = edge.attention.prepare(batch, fields, device_ids=layer.device_ids, group_id=2, placement=None)
-    layer.stages["attention"] = attended
-    abi.add("attention", attended["tasks"])
-    prepare_tail(layer, inputs, front, attended)
-    abi.seal(batch, dependencies=front["dependencies"])
-
-
 class Backbone:
     """Plan a single forward pass with independent weights and private windows."""
 
@@ -109,41 +91,24 @@ class Backbone:
         self.cores = tuple(physical_core_id(owner) for owner in range(CORES))
         self.core_index = {core: index for index, core in enumerate(self.cores)}
         self.windows = tuple(memory.get_base_addr(coreid=core) for core in self.cores)
-        self.cursor = min(window.nbytes for window in self.windows)
-        if len(self.steps) == 40 and self.cursor < (140 << 20):
+        self.application_bytes = min(window.nbytes for window in self.windows)
+        if len(self.steps) == 40 and self.application_bytes < (140 << 20):
             raise MemoryError(
                 f"40-layer DSv4.1 backbone requires the 160 MiB single-Device profile "
-                f"(application window is only {self.cursor} bytes)"
+                f"(application window is only {self.application_bytes} bytes)"
             )
         self.peak_bytes = {}
 
     def _check_sram(self):
-        # The dynamic high-water mark includes allocator alignment. Fixed records
-        # grow downward and the runtime reserve lies beyond the exposed window.
+        # Cache replicas and Scan outputs are included in the allocator high-water mark.
         high = {}
         for _, origin, start, size in self.worker._fixed_allocations.values():
             high[origin] = max(high.get(origin, 0), start + size)
         for core, window in zip(self.cores, self.windows, strict=True):
             end = high.get(window.identity, 0)
-            if end > self.cursor:
-                raise MemoryError(f"Core {core} overlaps the fixed backbone cache")
-            self.peak_bytes[core] = end + window.nbytes - self.cursor
-
-    def _offsets(self, step, inputs):
-        """Place long-lived fixed destinations above the ordinary frame allocator."""
-
-        sizes = _cache_sizes(inputs) if step.family.endswith("_full") else {}
-        if step.family == "c1_full":
-            sizes["cand_pool"] = 2049 * 4
-        if step.family in ("c1_full", "c1_reindex"):
-            sizes["retrieve"] = HEADER + 513 * 4
-        offsets = {}
-        for name, size in sizes.items():
-            self.cursor = (self.cursor - size) // 512 * 512
-            if self.cursor < 0:
-                raise MemoryError("backbone cache exceeds application SRAM")
-            offsets[name] = self.cursor
-        return offsets
+            if end > self.application_bytes:
+                raise MemoryError(f"Core {core} exceeds application SRAM")
+            self.peak_bytes[core] = end + (160 << 20) - self.application_bytes
 
     def plan(self, batch, step, sample, remote):
         if (
@@ -162,14 +127,12 @@ class Backbone:
             inputs["resident"] = {
                 name: dict(endpoints=tuple(previous.outputs[name]), completion=previous) for name in ("x", "pre_mix")
             }
-        offsets = self._offsets(step, inputs)
         layer = swa.create_binding(
             self.worker,
             built=self.built[step.family],
             build_dir=root,
             device_ids=self.devices,
             global_offset=160 << 20,
-            stage_offsets=offsets,
             stage_placements=_placements(step.layer),
         )
         layer.batch = batch
@@ -190,12 +153,10 @@ class Backbone:
             self.caches[step.layer] = prepared.producer.cache
             self.scans[step.layer] = prepared.scan
         elif step.family == "c2_reuse":
-            _c2_reuse(layer, inputs, self.scans[step.selection], self.caches[step.cache].main_cache)
+            reuse.prepare_c2(layer, inputs, self.scans[step.selection], self.caches[step.cache].main_cache)
         elif step.family == "c1_full":
-            cache_offsets = {name: offsets[name] for name in (*c1.CACHE_OFFSETS, "main_pages")}
             pool_offset = (2048 + step.layer) << 20
-            sources = c1.Caches(layer, inputs, cache_offsets, pool_offset)
-            prepared = c1.prepare(layer, inputs, sources=sources, offsets=cache_offsets, pool_offset=pool_offset)
+            prepared = c1.prepare(layer, inputs, pool_offset=pool_offset)
             self.caches[step.layer] = prepared.cache
             self.scans[step.layer] = prepared.scan
         else:

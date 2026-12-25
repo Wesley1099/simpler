@@ -219,3 +219,77 @@ def run_case(case, work, *, platform, device_id, chip_level=0, remap=False, publ
             return evidence
         finally:
             binding.batch.close()
+
+
+def _successor(expected):
+    from ...common.golden.generated_inputs import generated  # noqa: PLC0415
+    from ..l3_c2_reuse import golden as successor_golden  # noqa: PLC0415
+
+    # Only the independent L2 reference enters the L3 reference.
+    inputs = golden.make_inputs("l2_c2_full")
+    inputs.options.update(layer=3, rotated_cache_by_layer={"3": str(generated("window-3"))})
+    headers = expected["selected_positions"].view("<i4").reshape(8, 513)
+    inputs.incoming = dict(
+        table=expected["compressed_pages"].view("<u4").reshape(-1),
+        pool=expected["compressed_pool"][0],
+        ids=[row[1 : 1 + row[0]] for row in headers],
+    )
+    target = successor_golden.reference(inputs)
+    return inputs, target
+
+
+def run_pair(work, *, platform, device_id, chip_level=0):
+    from ....layers.l3_c2_reuse import program as successor  # noqa: PLC0415
+    from ....multilayers.l2_l3 import program as pair  # noqa: PLC0415
+    from ..l3_c2_reuse import golden as successor_golden  # noqa: PLC0415
+
+    work = Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    inputs = context.make_inputs(2, "l2_c2_full")
+    expected = context.reference(inputs)
+    reader, target = _successor(expected)
+    root = work / "build"
+    built = {2: program.build(build_dir=root / "l2"), 3: successor.build(build_dir=root / "l3")}
+    config = CallConfig()
+    config.output_prefix = str(work / "capture")
+    config.enable_chip_swimlane = chip_level
+    config.enable_dep_gen = True
+    checkout = next(p for p in Path(__file__).resolve().parents if (p / "CLAUDE.md").is_file())
+    with Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device_id) as worker:
+        worker.init()
+        profile, topology = direct_profile(worker, device_id)
+
+        def accept(producer):
+            return export_layer(
+                producer,
+                work / "producer",
+                layer=2,
+                case="l2_c2_full",
+                fields=fields(producer, expected),
+                expected=expected,
+                profile=profile,
+                topology=topology,
+                target=target_fingerprint(checkout),
+                provenance=inputs.incoming.get("provenance", ()),
+            )
+
+        chain = pair.deploy(
+            worker,
+            {2: inputs, 3: reader},
+            built=built,
+            build_dir=root,
+            device_ids=(device_id,),
+            config=config,
+            accept=accept,
+        )
+        try:
+            producer, result = chain.layers.values()
+            assert producer.batch is result.batch is chain.batch
+            assert len(producer.runs) == len(result.runs) == 1
+            actual = collect(worker, result, target, specs=tail_fields(result, target))
+            checks = successor_golden.check(actual, target)
+            assert checks and all(test["passed"] for test in checks.values())
+        finally:
+            chain.close()
+        assert not worker._fixed_allocations
+        program.edge.check_pool(worker, vars(inputs))

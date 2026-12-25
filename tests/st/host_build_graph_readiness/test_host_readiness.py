@@ -17,7 +17,7 @@ import pytest
 import torch
 from simpler.buffer import Buffer, create_host_shared_buffer, mint_owner_instance_id
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, ChipWorker, DataType, TaskArgs, Tensor, TensorArgType, TensorTransfer
+from simpler.task_interface import ChipWorker, DataType, TaskArgs, Tensor, TensorArgType, TensorTransfer
 from simpler.worker import Worker
 
 from simpler_setup.runtime_builder import RuntimeBuilder
@@ -26,12 +26,6 @@ from simpler_setup.scene_test import compile_chip_callable_spec, l3_compile_cach
 _HERE = Path(__file__).resolve().parent
 _SIZE = 128 * 128
 _RUNTIME = "host_build_graph"
-
-
-def _config(mode):
-    config = CallConfig()
-    config.outer_calendar_hash = mode
-    return config
 
 
 def _build_callable(platform):
@@ -113,12 +107,12 @@ def test_completed_producer_supplies_native_host_access(st_platform, st_device_i
         else:
             control_arg = _host_tensor(worker, control)
 
-        for offset in (5.0, 11.0, -4.0):
+        # Refill the same Host allocation only after the previous consumer has completed.
+        for value, offset in ((2.0, 5.0), (7.0, 11.0), (9.0, -4.0)):
+            source.fill_(value)
             output.zero_()
-            produced = 2.0 + offset
-            producer = worker.submit(
-                handle, _args(worker, source, control_arg, output, host_control, 0, offset), _config(0)
-            )
+            produced = value + offset
+            producer = worker.submit(handle, _args(worker, source, control_arg, output, host_control, 0, offset))
             producer.wait(30.0)
             if storage == "host":
                 torch.testing.assert_close(control, torch.full_like(control, produced))
@@ -133,11 +127,9 @@ def test_completed_producer_supplies_native_host_access(st_platform, st_device_i
                 worker.copy_from(control, device)
             host_control.copy_(control)
             mode = 2 if write_control else 1
-            consumer = worker.submit(
-                handle, _args(worker, source, control_arg, output, host_control, mode), _config(mode)
-            )
+            consumer = worker.submit(handle, _args(worker, source, control_arg, output, host_control, mode))
             consumer.result(30.0)
-            expected = torch.full_like(output, 2 * produced + 3 if write_control else 2 + produced)
+            expected = torch.full_like(output, 2 * produced + 3 if write_control else value + produced)
             torch.testing.assert_close(output, expected)
             if storage == "source":
                 if st_platform.endswith("sim"):
@@ -182,9 +174,9 @@ def test_chipworker_consumes_host_taskargs(st_platform, st_device_ids):
             return args
 
         for offset in (5.0, 11.0, -4.0):
-            worker.run(handle, arguments(0, offset), _config(0))
+            worker.run(handle, arguments(0, offset))
             ctypes.memmove(buffers[3].base, buffers[1].base, buffers[1].nbytes)
-            worker.run(handle, arguments(2), _config(2))
+            worker.run(handle, arguments(2))
             for buffer, value in zip(buffers, values, strict=True):
                 ctypes.memmove(value.data_ptr(), buffer.base, buffer.nbytes)
                 assert value[0].item() == value[-1].item() == -999.0

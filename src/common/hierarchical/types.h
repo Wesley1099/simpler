@@ -15,15 +15,12 @@
  * Every level in the hierarchy (L3 HostWorker, L4, L5, …) runs the same
  * scheduling engine.  This header defines:
  *   - WorkerType / TaskState enumerations
- *   - TaskSlotState: per-task scheduling bookkeeping (stores TaskArgs
- *                        directly — no separate dispatch carrier struct)
+ *   - TaskSlotState: per-task scheduling bookkeeping and argument storage
  *   - ReadyQueue: Orch→Scheduler notification channel
  *
- * Dispatch encodes (callable hash digest, CallConfig, TaskArgs) into the
- * per-WorkerThread shm mailbox with inline std::memcpy of
- * [hash digest][int32 T][int32 S][ChipTensor × T][uint64 × S]; the
- * forked child decodes the same layout to rebuild a TaskArgsView and resolves
- * the digest to a target-private execution slot.
+ * Local mailboxes carry the callable digest and either explicit arguments
+ * or a reference to a shared CHIP template. The child selects its logical
+ * rank and resolves the digest to a target-private execution slot.
  */
 
 #pragma once
@@ -41,6 +38,7 @@
 #include <optional>
 #include <queue>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -142,6 +140,17 @@ enum class RunPhase : int32_t {
     FAILED = 5,
 };
 
+// A predecessor's outer callback may outlive its native run. Each held
+// successor shares only this identity, independent of the run's lifetime.
+class CompletionCallbackThread : public std::enable_shared_from_this<CompletionCallbackThread> {
+public:
+    void set_active(bool active) { owner_.store(active ? std::this_thread::get_id() : std::thread::id{}); }
+    bool is_current() const { return owner_.load() == std::this_thread::get_id(); }
+
+private:
+    std::atomic<std::thread::id> owner_{std::thread::id{}};
+};
+
 struct RunState {
     RunState(RunId run_id, PipelineSlotLease slot_lease) :
         id(run_id),
@@ -164,7 +173,11 @@ struct RunState {
     using DomainIdentity = std::tuple<std::array<uint8_t, 8>, uint64_t, uint64_t>;
     std::optional<DomainIdentity> ordered_mpi_domain;
     bool has_next_level_group{false};
-    bool activation_held{false};
+    std::atomic<bool> activation_held{false};
+    std::shared_ptr<CompletionCallbackThread> predecessor_callback;
+    // A gate can require progress from either the builder or its predecessor's callback.
+    std::thread::id builder;
+    std::vector<std::weak_ptr<RunState>> success_fences;
     bool enqueue_before_success{false};
     bool resource_sealed{false};
     bool resources_complete{false};
@@ -175,6 +188,10 @@ struct RunState {
     // run's `completion_mu`, so a reader holding either sees a whole value.
     // Generation zero means no native pipeline slot is held.
     PipelineSlotLease lease{};
+    PipelineSlotLease group_lease{};
+    // Builder-only. Allocations and SUB tasks never occupy a chip queue.
+    std::unordered_map<int32_t, TaskSlot> last_task_by_chip;
+    TaskSlot record_chip_submission(TaskSlot slot, const std::vector<int32_t> &targets);
     std::atomic<RunPhase> phase{RunPhase::RESERVED};
     std::atomic<int32_t> active_tasks{0};
     std::atomic<int32_t> pending_accepts{0};
@@ -382,6 +399,8 @@ struct RemoteTaskArgsSidecar {
     }
 };
 
+class PosixShmHolder;
+
 enum class GroupMemberState : int32_t {
     NOT_DISPATCHED = 0,
     RUNNING = 1,
@@ -415,7 +434,7 @@ struct WorkerCompletion {
 // One task's terminal result, independent of its ring slot's lifetime.
 class TaskCompletion {
 public:
-    void attach();
+    void attach(const std::shared_ptr<RunState> &run);
     bool done() const;
     bool wait(std::optional<double> timeout) const;
     void succeed();
@@ -427,6 +446,7 @@ private:
 
     mutable std::mutex mutex_;
     mutable std::condition_variable ready_;
+    std::weak_ptr<RunState> gated_run_;
     bool attached_{false};
     bool done_{false};
     std::exception_ptr error_;
@@ -445,6 +465,11 @@ struct TaskSlotState {
     std::atomic<TaskState> state{TaskState::FREE};
     RunId run_id{INVALID_RUN_ID};
     PipelineSlotLease pipeline_lease{};
+    // The preceding Group on these chips. Only a real Device edge retains it.
+    TaskSlot queued_after{INVALID_SLOT};
+    // Scheduler only. At most one local FIFO successor can deliver its
+    // output while this producer still awaits its own final result.
+    TaskSlot delivered_consumer{INVALID_SLOT};
 
     // --- Fanin ---
     // `fanin_count` is written once by submit's publication and read by every
@@ -453,7 +478,7 @@ struct TaskSlotState {
     // under `fanout_mu`, which also carries the state transition they decide
     // on. See try_mark_ready() for why they cannot be separated.
     std::atomic<int32_t> fanin_count{0};
-    std::atomic<int32_t> fanin_released{0};  // incremented by each completing producer
+    std::atomic<int32_t> fanin_released{0};  // one credit per satisfied dependency
 
     // Set when a BUILDING failure claim leaves propagation to submit, and by
     // cancellation when it claims a PENDING or READY slot itself. Fallible
@@ -467,6 +492,9 @@ struct TaskSlotState {
     // fields each of those decisions reads.
     std::mutex fanout_mu;
     std::vector<TaskSlot> fanout_consumers;
+    // Under fanout_mu. Only the next Group on the same chips can wait
+    // for this producer to enter dispatch rather than complete.
+    TaskSlot dispatch_consumer{INVALID_SLOT};
     int32_t fanout_total{0};                  // scope ref + retained consumer refs
     std::atomic<int32_t> fanout_released{0};  // incremented as each ref is released
 
@@ -501,11 +529,9 @@ struct TaskSlotState {
     CallableIdentity callable{};
     CallConfig config{};  // NEXT_LEVEL diagnostics and calendar PGO mode
 
-    // Unified task-args storage: `task_args` is the single-task builder;
-    // when `is_group_` is true, `task_args_list` carries one TaskArgs per
-    // worker (N-SPMD group, L3-flavoured — each member has its own distinct
-    // tensors/scalars, unlike L2's SPMD single-payload). `task_args` stays
-    // empty for groups.
+    // Local CHIP templates share one immutable payload. Other submissions
+    // carry a single TaskArgs or one explicit TaskArgs per group member.
+    std::shared_ptr<PosixShmHolder> spmd_payload;
     TaskArgs task_args;
     std::vector<TaskArgs> task_args_list;
     bool is_group_{false};
@@ -529,7 +555,9 @@ struct TaskSlotState {
     std::vector<GroupMemberState> group_member_states;
     std::vector<EndpointOutcome> group_member_outcomes;
     std::atomic<int32_t> group_terminal_count{0};
-    int32_t pending_host_prepares{0};
+    // Local chip endpoints report preparation under separate progress locks.
+    // The group slot outlives every member's terminal event.
+    std::atomic<int32_t> pending_host_prepares{0};
     size_t retained_stage_bytes{0};
     std::atomic<bool> group_failed{false};
     int32_t group_first_failure_index{-1};
@@ -544,7 +572,10 @@ struct TaskSlotState {
     }
 
     bool is_group() const { return is_group_; }
-    int32_t group_size() const { return is_group_ ? static_cast<int32_t>(task_args_list.size()) : 1; }
+    int32_t group_size() const {
+        if (!is_group_) return 1;
+        return static_cast<int32_t>(task_args_list.empty() ? target_worker_ids.size() : task_args_list.size());
+    }
     const RemoteTaskArgsSidecar &remote_sidecar_for(int32_t i) const {
         static const RemoteTaskArgsSidecar empty;
         if (is_group_) {
@@ -554,9 +585,9 @@ struct TaskSlotState {
         return remote_sidecar;
     }
 
-    // The i-th worker's Tensor args (the L3→L2 wire element).
+    // Explicit arguments only. Shared templates are decoded by the CHIP child.
     // `i` must be 0 for non-group slots; 0..group_size()-1 for groups.
-    const TaskArgs &args(int32_t i) const { return is_group_ ? task_args_list[static_cast<size_t>(i)] : task_args; }
+    const TaskArgs &args(int32_t i) const { return is_group_ ? task_args_list.at(static_cast<size_t>(i)) : task_args; }
 
     TaskSlotState() = default;
     TaskSlotState(const TaskSlotState &) = delete;

@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <poll.h>
 #include <signal.h>
@@ -430,12 +431,14 @@ private:
         }
 
         uint8_t callable_hash0 = static_cast<uint8_t>(frame[MAILBOX_OFF_TASK_CALLABLE_HASH]);
-        // The frame carries the wire blob, so decode it the way a real child does.
-        TaskArgsView view =
-            read_blob(reinterpret_cast<const uint8_t *>(frame) + MAILBOX_OFF_TASK_ARGS_BLOB, MAILBOX_ARGS_CAPACITY);
+        // A template frame carries only a name. The fixture opens it while the frame is held.
+        uint64_t template_bytes = 0;
+        std::memcpy(&template_bytes, frame + MAILBOX_OFF_CALLABLE, sizeof(template_bytes));
         uint64_t tensor_key = 0;
-        if (view.tensor_count > 0) {
-            tensor_key = view.tensors(0).buffer.identity.buffer_id;
+        if (template_bytes == 0) {
+            TaskArgsView view =
+                read_blob(reinterpret_cast<const uint8_t *>(frame) + MAILBOX_OFF_TASK_ARGS_BLOB, MAILBOX_ARGS_CAPACITY);
+            if (view.tensor_count > 0) tensor_key = view.tensors(0).buffer.identity.buffer_id;
         }
         {
             std::lock_guard<std::mutex> lk(dispatched_mu);
@@ -722,7 +725,7 @@ public:
         }
         if (events_.empty()) {
             const auto ready = std::find_if(outstanding_.begin(), outstanding_.end(), [](const auto &item) {
-                return item.second.ended && item.second.observation_requested;
+                return item.second.ended && item.second.observation_requested && !item.second.hold_delivery;
             });
             if (ready == outstanding_.end()) return false;
             const auto &dispatch = ready->second.dispatch;
@@ -909,6 +912,11 @@ public:
         return submitted_;
     }
 
+    void hold_delivery(const WorkerDispatch &dispatch) {
+        std::lock_guard<std::mutex> lk(mu_);
+        outstanding_.at(dispatch.dispatch_id).hold_delivery = true;
+    }
+
     void emit(WorkerProgressKind kind, const WorkerDispatch &dispatch) {
         std::lock_guard<std::mutex> lk(mu_);
         WorkerEndpointProgress progress;
@@ -960,6 +968,7 @@ private:
         RunId run_id{INVALID_RUN_ID};
         bool ended{false};
         bool observation_requested{false};
+        bool hold_delivery{false};
     };
 
     class ProgressCall {
@@ -5835,6 +5844,74 @@ TEST_F(GroupSchedulerFixture, SpmdRankZeroConsumerWaitsForLastMember) {
     wait_consumed(producer.task_slot);
 }
 
+TEST_F(GroupSchedulerFixture, CancellationAfterOneAckKeepsTemplateOpenUntilGroupConsumption) {
+    orch.set_scheduler_loop_mutex(&sched.loop_mutex());
+    worker_a.hold_next_request_frames(1);
+    worker_b.hold_next_request_frames(1);
+    SpmdTaskArgs plan;
+    plan.scalars.emplace_back(std::vector<uint64_t>{17, 41});
+    const auto prepared = LocalSpmdGroup::prepare(plan, {0, 1}, {}, "1a23f678");
+    ASSERT_TRUE(prepared);
+    const auto slot = orch.submit_local_spmd(C(42), *prepared, cfg, {}).task_slot;
+    orch.close_run_submission(run_id);
+    ASSERT_TRUE(worker_a.wait_held_frames(1));
+    ASSERT_TRUE(worker_b.wait_held_frames(1));
+
+    // Each child must open by name independently. No mapping or descriptor survives an ACK.
+    std::string name;
+    auto read_member = [&](MockMailboxWorker &worker, uint64_t expected) {
+        const auto record = worker.dispatched_records().front();
+        const auto *entry = test_entry(worker.mailbox, record.entry_index);
+        const char *frame = test_task_frame(worker.mailbox, record.frame_index);
+        uint64_t bytes = 0;
+        std::memcpy(&bytes, frame + MAILBOX_OFF_CALLABLE, sizeof(bytes));
+        ASSERT_EQ(bytes, spmd_wire_size(plan, 2));
+        const char *blob = frame + MAILBOX_OFF_TASK_ARGS_BLOB;
+        const auto path = "/" + std::string(blob, strnlen(blob, CTRL_SHM_NAME_BYTES));
+        if (name.empty()) name = path;
+        ASSERT_EQ(path, name);
+        const int fd = shm_open(path.c_str(), O_RDONLY, 0);
+        ASSERT_GE(fd, 0) << std::strerror(errno);
+        void *mapping = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        ASSERT_NE(mapping, MAP_FAILED);
+        TaskArgs args;
+        EXPECT_NO_THROW(
+            args = read_spmd_member(static_cast<const uint8_t *>(mapping), bytes, entry->group_index, entry->group_size)
+        );
+        munmap(mapping, bytes);
+        ASSERT_EQ(args.scalar_count(), 1);
+        EXPECT_EQ(args.scalar(0), expected);
+    };
+    ASSERT_NO_FATAL_FAILURE(read_member(worker_a, 17));
+    worker_a.release_one_held_frame();
+    ASSERT_TRUE(worker_a.wait_acknowledged(1));
+    orch.request_parent_cancel(run_id);
+    const auto *peer = test_entry(worker_b.mailbox, worker_b.dispatched_records().front().entry_index);
+    ASSERT_EQ(__atomic_load_n(&peer->peer_cancel_requested, __ATOMIC_ACQUIRE), 1);
+    worker_a.complete_with_error("parent cancelled");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (S(slot).group_terminal_count.load() == 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    ASSERT_EQ(S(slot).group_terminal_count.load(), 1);
+    ASSERT_EQ(worker_b.acknowledged.load(), 0u);
+    ASSERT_NO_FATAL_FAILURE(read_member(worker_b, 41));
+    worker_b.release_one_held_frame();
+    ASSERT_TRUE(worker_b.wait_acknowledged(1));
+
+    // Both frames can now be refilled, but the second member has not retired.
+    const int live = shm_open(name.c_str(), O_RDONLY, 0);
+    ASSERT_GE(live, 0);
+    close(live);
+    worker_b.complete_with_error("parent cancelled");
+    ASSERT_NO_FATAL_FAILURE(wait_consumed(slot));
+    const int stale = shm_open(name.c_str(), O_RDONLY, 0);
+    const int error = errno;
+    if (stale >= 0) close(stale);
+    ASSERT_LT(stale, 0);
+    EXPECT_EQ(error, ENOENT);
+}
+
 TEST_F(GroupSchedulerFixture, GroupCompletesOnlyWhenAllDone) {
     TaskArgs a0 = single_tensor_args(0xB0, TensorArgType::OUTPUT);
     TaskArgs a1 = single_tensor_args(0xB1, TensorArgType::OUTPUT);
@@ -7089,6 +7166,8 @@ TEST_F(CohortPrepareProgressSchedulerFixture, PeerFailureAndParentCancelWakeStag
         ASSERT_TRUE(endpoint0->wait_submitted(before0 + 1) && endpoint1->wait_submitted(before1 + 1));
         const WorkerDispatch d0 = endpoint0->submitted().back();
         const WorkerDispatch d1 = endpoint1->submitted().back();
+        // The group guard must already exist before either chip can report preparation.
+        EXPECT_EQ(allocator.slot_state(d0.task_slot)->pending_host_prepares.load(), 2);
         endpoint0->emit_staged(d0, MailboxPreparationDisposition::NATIVE_PREPARED);
         ASSERT_TRUE(wait_worker_staged_and_scheduler_settled(0));
         EXPECT_FALSE(endpoint0->wait_activated(run, std::chrono::milliseconds(0)));
@@ -7432,4 +7511,621 @@ TEST(LocalMailboxEndpointHeldEnqueue, AuthorizationIsIdentityCheckedAndDoesNotAc
     EXPECT_FALSE(endpoint.authorize_held_enqueue(22));
     EXPECT_EQ(__atomic_load_n(&entry->enqueue_before_success, __ATOMIC_ACQUIRE), 0);
     allocator.shutdown();
+}
+
+TEST_F(ProgressSchedulerFixture, GroupCompletionObservedInsideOneOpenRun) {
+    const auto run = orchestrator.begin_run();
+    auto done = std::make_shared<TaskCompletion>();
+    auto first = orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, {0, 1}, {}, {}, done);
+    for (auto *ep : endpoints)
+        ASSERT_TRUE(ep->wait_submitted(1));
+    uint64_t before;
+    {
+        std::scoped_lock lock(scheduler.loop_mutex());
+        before = preparable_run_query_count.load();
+        endpoint0->emit(WorkerProgressKind::COMPLETED, endpoint0->submitted()[0]);
+        scheduler.notify_ready();
+    }
+    ASSERT_TRUE(wait_for_preparable_scan(before));
+    ASSERT_EQ(allocator.slot_state(first.task_slot)->group_terminal_count.load(), 1);
+    EXPECT_FALSE(done->done());
+    endpoint1->emit(WorkerProgressKind::COMPLETED, endpoint1->submitted()[0]);
+    ASSERT_TRUE(done->wait(3.0));
+    TaskArgs consumer;
+    consumer.add_dep_wait(first);
+    auto next = std::make_shared<TaskCompletion>();
+    orchestrator.submit_next_level_group(C(2), {consumer, TaskArgs{}}, config, {0, 1}, {}, {}, next);
+    for (auto *ep : endpoints)
+        ASSERT_TRUE(ep->wait_submitted(2));
+    endpoint0->emit_failure(endpoint0->submitted()[1], "rank 0 reported an error");
+    endpoint1->emit(WorkerProgressKind::COMPLETED, endpoint1->submitted()[1]);
+    EXPECT_THROW((void)next->wait(3.0), std::runtime_error);
+    EXPECT_TRUE(done->wait(0.0));
+    orchestrator.close_run_submission(run);
+    EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), std::runtime_error);
+    orchestrator.release_run(run);
+}
+
+TEST_F(ProgressSchedulerFixture, IndependentGroupsQueueBeforeCompletionWithoutDAGDependencies) {
+    const auto run = orchestrator.begin_run();
+    auto first_done = std::make_shared<TaskCompletion>();
+    auto second_done = std::make_shared<TaskCompletion>();
+    auto first =
+        orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, {0, 1}, {}, {}, first_done);
+    for (auto *ep : endpoints)
+        ASSERT_TRUE(ep->wait_submitted(1));
+    auto second =
+        orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, {0, 1}, {}, {}, second_done);
+    for (auto *ep : endpoints)
+        ep->emit(WorkerProgressKind::ACCEPTED, ep->submitted()[0]);
+    for (auto *ep : endpoints)
+        ASSERT_TRUE(ep->wait_submitted(2));
+    EXPECT_FALSE(first_done->done());
+    EXPECT_TRUE(allocator.slot_state(first.task_slot)->fanout_consumers.empty());
+    EXPECT_TRUE(allocator.slot_state(second.task_slot)->fanin_producers.empty());
+    EXPECT_EQ(allocator.slot_state(second.task_slot)->fanin_count, 0);
+    const auto lease = allocator.slot_state(first.task_slot)->pipeline_lease;
+    EXPECT_NE(lease.slot_id, allocator.slot_state(second.task_slot)->pipeline_lease.slot_id);
+    for (auto *ep : endpoints) {
+        EXPECT_FALSE(ep->submitted()[1].prepare_only);
+        ep->emit(WorkerProgressKind::ACCEPTED, ep->submitted()[1]);
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[0]);
+    }
+    ASSERT_TRUE(first_done->wait(3.0));
+    auto third_done = std::make_shared<TaskCompletion>();
+    auto third =
+        orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, {0, 1}, {}, {}, third_done);
+    for (auto *ep : endpoints)
+        ASSERT_TRUE(ep->wait_submitted(3));
+    EXPECT_EQ(lease.slot_id, allocator.slot_state(third.task_slot)->pipeline_lease.slot_id);
+    EXPECT_FALSE(second_done->done());
+    EXPECT_TRUE(allocator.slot_state(second.task_slot)->fanout_consumers.empty());
+    EXPECT_TRUE(allocator.slot_state(third.task_slot)->fanin_producers.empty());
+    for (auto *ep : endpoints) {
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[1]);
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[2]);
+    }
+    ASSERT_TRUE(third_done->wait(3.0));
+    orchestrator.close_run_submission(run);
+    ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+    orchestrator.release_run(run);
+}
+
+TEST_F(ThreeChipEarlyLaunchProgressSchedulerFixture, IndependentGroupCanPassABlockedGroup) {
+    const auto run = orchestrator.begin_run();
+    const auto gate = orchestrator.submit_next_level(C(1), TaskArgs{}, config, 2);
+    ASSERT_TRUE(endpoints[2]->wait_submitted(1));
+    TaskArgs waits;
+    waits.add_dep_wait(gate);
+    auto blocked = std::make_shared<TaskCompletion>();
+    orchestrator.submit_next_level_group(C(2), {waits, TaskArgs{}}, config, {0, 1}, {}, {}, blocked);
+    auto ready = std::make_shared<TaskCompletion>();
+    const auto group =
+        orchestrator.submit_next_level_group(C(3), {TaskArgs{}, TaskArgs{}}, config, {0, 1}, {}, {}, ready);
+    for (auto *ep : {endpoint0, endpoint1}) {
+        ASSERT_TRUE(ep->wait_submitted(1));
+        EXPECT_EQ(ep->submitted().front().task_slot, group.task_slot);
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted().front());
+    }
+    ASSERT_TRUE(ready->wait(3.0));
+    EXPECT_FALSE(blocked->done());
+    endpoints[2]->emit_failure(endpoints[2]->submitted().front(), "unrelated gate failed");
+    EXPECT_THROW((void)blocked->wait(3.0), std::runtime_error);
+    EXPECT_TRUE(ready->wait(0.0));
+    orchestrator.close_run_submission(run);
+    EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), std::runtime_error);
+    orchestrator.release_run(run);
+}
+
+static Tensor device_state_tensor(uint64_t id) {
+    auto tensor = wire_tensor(id);
+    auto &buffer = tensor.buffer;
+    buffer.address_space = static_cast<uint8_t>(AddressSpace::DEVICE);
+    buffer.backend_kind = static_cast<uint8_t>(BackendKind::VMM_WINDOW);
+    buffer.body_len = BACKEND_ADDRESS_BODY_BYTES;
+    std::memset(buffer.body, 0, sizeof(buffer.body));
+    std::memcpy(buffer.body, &id, sizeof(id));
+    return tensor;
+}
+
+static TaskArgs device_state_args() {
+    TaskArgs args;
+    args.add_tensor(device_state_tensor(300), TensorArgType::INOUT);
+    return args;
+}
+
+TEST_F(ProgressSchedulerFixture, SameRunGroupQueuesAcrossUnrelatedAllocation) {
+    for (bool device_dependency : {false, true}) {
+        SCOPED_TRACE(device_dependency);
+        const auto run = orchestrator.begin_run();
+        orchestrator.scope_begin();
+        const auto base = endpoint0->submitted().size();
+        const auto data = device_dependency ? device_state_args() : TaskArgs{};
+        const auto first = orchestrator.submit_next_level_group(C(1), {data, TaskArgs{}}, config, {0, 1});
+        for (auto *ep : endpoints) {
+            ASSERT_TRUE(ep->wait_submitted(base + 1));
+            ep->emit(WorkerProgressKind::ACCEPTED, ep->submitted()[base]);
+        }
+
+        CanonicalIdentity id{};
+        id.buffer_id = 0x6101;
+        id.generation = 1;
+        ASSERT_NE(orchestrator.alloc({64}, DataType::UINT8, id), 0u);
+        const auto second = orchestrator.submit_next_level_group(C(2), {data, TaskArgs{}}, config, {0, 1});
+        const auto expected = device_dependency ? std::vector<TaskSlot>{first.task_slot} : std::vector<TaskSlot>{};
+        EXPECT_EQ(allocator.slot_state(second.task_slot)->fanin_producers, expected);
+        for (auto *ep : endpoints)
+            EXPECT_TRUE(ep->wait_submitted(base + 2));
+        for (auto *ep : endpoints)
+            ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[base]);
+        for (auto *ep : endpoints) {
+            ASSERT_TRUE(ep->wait_submitted(base + 2));
+            const auto dispatch = ep->submitted()[base + 1];
+            EXPECT_EQ(dispatch.task_slot, second.task_slot);
+            EXPECT_FALSE(dispatch.prepare_only);
+            ep->emit(WorkerProgressKind::COMPLETED, dispatch);
+        }
+        orchestrator.scope_end();
+        orchestrator.close_run_submission(run);
+        ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+        orchestrator.release_run(run);
+    }
+}
+
+TEST_F(ProgressSchedulerFixture, SameRunGroupQueuesWhenInitiallyBlockedProducerIsAccepted) {
+    const auto run = orchestrator.begin_run();
+    const auto gate = orchestrator.submit_next_level(C(1), TaskArgs{}, config, 0);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    TaskArgs wait;
+    wait.add_dep_wait(gate);
+    const auto producer = orchestrator.submit_next_level_group(C(2), {device_state_args(), wait}, config, {0, 1});
+    const auto consumer = orchestrator.submit_next_level_group(C(3), {device_state_args(), TaskArgs{}}, config, {0, 1});
+    endpoint0->emit(WorkerProgressKind::COMPLETED, endpoint0->submitted()[0]);
+    ASSERT_TRUE(endpoint0->wait_submitted(2));
+    ASSERT_TRUE(endpoint1->wait_submitted(1));
+    const auto fast = endpoint0->submitted()[1];
+    const auto slow = endpoint1->submitted()[0];
+    ASSERT_EQ(fast.task_slot, producer.task_slot);
+    ASSERT_EQ(slow.task_slot, producer.task_slot);
+    uint64_t before;
+    {
+        std::scoped_lock lock(scheduler.loop_mutex());
+        before = preparable_run_query_count.load();
+        endpoint0->emit(WorkerProgressKind::ACCEPTED, fast);
+        scheduler.notify_ready();
+    }
+    ASSERT_TRUE(wait_for_preparable_scan(before));
+    EXPECT_EQ(endpoint0->submitted().size(), 2u);
+    EXPECT_EQ(endpoint1->submitted().size(), 1u);
+
+    endpoint1->emit(WorkerProgressKind::ACCEPTED, slow);
+    EXPECT_TRUE(endpoint0->wait_submitted(3));
+    EXPECT_TRUE(endpoint1->wait_submitted(2));
+    endpoint0->emit(WorkerProgressKind::COMPLETED, fast);
+    endpoint1->emit(WorkerProgressKind::COMPLETED, slow);
+    ASSERT_TRUE(endpoint0->wait_submitted(3));
+    ASSERT_TRUE(endpoint1->wait_submitted(2));
+    for (auto *ep : endpoints) {
+        const auto dispatch = ep->submitted().back();
+        EXPECT_EQ(dispatch.task_slot, consumer.task_slot);
+        EXPECT_FALSE(dispatch.prepare_only);
+        ep->emit(WorkerProgressKind::COMPLETED, dispatch);
+    }
+    orchestrator.close_run_submission(run);
+    ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+    orchestrator.release_run(run);
+}
+
+TEST_F(ProgressSchedulerFixture, SameRunGroupCancelsConsumerWhenInitiallyBlockedProducerFails) {
+    const auto run = orchestrator.begin_run();
+    const auto gate = orchestrator.submit_next_level(C(1), TaskArgs{}, config, 0);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    TaskArgs wait;
+    wait.add_dep_wait(gate);
+    orchestrator.submit_next_level_group(C(2), {device_state_args(), wait}, config, {0, 1});
+    auto done = std::make_shared<TaskCompletion>();
+    orchestrator.submit_next_level_group(C(3), {device_state_args(), TaskArgs{}}, config, {0, 1}, {}, {}, done);
+
+    endpoint0->emit(WorkerProgressKind::COMPLETED, endpoint0->submitted()[0]);
+    ASSERT_TRUE(endpoint0->wait_submitted(2));
+    ASSERT_TRUE(endpoint1->wait_submitted(1));
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, endpoint0->submitted()[1]);
+    endpoint1->emit_failure(endpoint1->submitted()[0], "slow rank refused preparation");
+    endpoint0->emit(WorkerProgressKind::COMPLETED, endpoint0->submitted()[1]);
+    EXPECT_THROW((void)done->wait(3.0), std::runtime_error);
+    orchestrator.close_run_submission(run);
+    EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), std::runtime_error);
+    EXPECT_EQ(endpoint0->submitted().size(), 2u);
+    EXPECT_EQ(endpoint1->submitted().size(), 1u);
+    orchestrator.release_run(run);
+}
+
+TEST_F(ThreeChipEarlyLaunchProgressSchedulerFixture, SameRunGroupDispatchCannotReleaseAnotherProducer) {
+    const auto run = orchestrator.begin_run();
+    auto gate = orchestrator.submit_next_level(C(1), TaskArgs{}, config, 0);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    TaskArgs gated;
+    gated.add_dep_wait(gate);
+    auto done = std::make_shared<TaskCompletion>();
+    const auto producer =
+        orchestrator.submit_next_level_group(C(2), {device_state_args(), gated}, config, {0, 1}, {}, {}, done);
+    const auto other = orchestrator.submit_next_level(C(3), TaskArgs{}, config, 2);
+    ASSERT_TRUE(endpoints[2]->wait_submitted(1));
+    TaskArgs waits;
+    waits.add_dep_wait(other);
+    const auto consumer = orchestrator.submit_next_level_group(C(4), {device_state_args(), waits}, config, {0, 1});
+    auto *next = allocator.slot_state(consumer.task_slot);
+    EXPECT_EQ(next->queued_after, producer.task_slot);
+    endpoint0->emit(WorkerProgressKind::COMPLETED, endpoint0->submitted()[0]);
+    ASSERT_TRUE(endpoint0->wait_submitted(2));
+    ASSERT_TRUE(endpoint1->wait_submitted(1));
+    for (auto *ep : {endpoint0, endpoint1}) {
+        ep->emit(WorkerProgressKind::ACCEPTED, ep->submitted().back());
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted().back());
+    }
+    ASSERT_TRUE(done->wait(3.0));
+    {
+        std::scoped_lock lock(scheduler.loop_mutex());
+        EXPECT_EQ(next->state.load(), TaskState::PENDING);
+        EXPECT_EQ(next->fanin_released.load(), 1);
+        EXPECT_EQ(endpoint0->submitted().size(), 2u);
+        EXPECT_EQ(endpoint1->submitted().size(), 1u);
+    }
+    endpoints[2]->emit(WorkerProgressKind::COMPLETED, endpoints[2]->submitted()[0]);
+    ASSERT_TRUE(endpoint0->wait_submitted(3));
+    ASSERT_TRUE(endpoint1->wait_submitted(2));
+    for (auto *ep : {endpoint0, endpoint1})
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted().back());
+    orchestrator.close_run_submission(run);
+    ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+    orchestrator.release_run(run);
+}
+
+TEST_F(ProgressSchedulerFixture, SameRunGroupHostOrExplicitDependencyOverridesDeviceOrder) {
+    enum class Edge { Host, Retain, Wait };
+    for (auto edge : {Edge::Host, Edge::Retain, Edge::Wait}) {
+        const auto run = orchestrator.begin_run();
+        const auto index = endpoint0->submitted().size();
+        auto host = single_tensor_args(0x8100, TensorArgType::INOUT);
+        const auto first = orchestrator.submit_next_level_group(C(1), {device_state_args(), host}, config, {0, 1});
+        for (auto *ep : endpoints) {
+            ASSERT_TRUE(ep->wait_submitted(index + 1));
+            ep->emit(WorkerProgressKind::ACCEPTED, ep->submitted()[index]);
+        }
+        TaskArgs input;
+        if (edge == Edge::Host) input = host;
+        if (edge == Edge::Retain) input.add_dep(first);
+        if (edge == Edge::Wait) input.add_dep_wait(first);
+        const auto second = orchestrator.submit_next_level_group(C(1), {device_state_args(), input}, config, {0, 1});
+        EXPECT_EQ(allocator.slot_state(second.task_slot)->state.load(), TaskState::PENDING);
+        EXPECT_EQ(allocator.slot_state(second.task_slot)->fanin_count, 1);
+        for (auto *ep : endpoints)
+            ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[index]);
+        for (auto *ep : endpoints) {
+            ASSERT_TRUE(ep->wait_submitted(index + 2));
+            ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[index + 1]);
+        }
+        orchestrator.close_run_submission(run);
+        ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+        orchestrator.release_run(run);
+    }
+}
+
+TEST_F(ProgressSchedulerFixture, SameRunGroupWaitsForSlowRankAndRetainsDeviceInputs) {
+    auto run = orchestrator.begin_run();
+    const auto data = device_state_args();
+    const auto first = orchestrator.submit_next_level_group(C(1), {data, TaskArgs{}}, config, {0, 1});
+    for (auto *ep : endpoints)
+        ASSERT_TRUE(ep->wait_submitted(1));
+    SubmitResult second;
+    uint64_t before;
+    {
+        std::scoped_lock lock(scheduler.loop_mutex());
+        before = preparable_run_query_count.load();
+        endpoint0->emit(WorkerProgressKind::ACCEPTED, endpoint0->submitted()[0]);
+        second = orchestrator.submit_next_level_group(C(1), {data, TaskArgs{}}, config, {0, 1});
+    }
+    ASSERT_TRUE(wait_for_preparable_scan(before));
+    ASSERT_EQ(accepts.load(), 1);
+    auto *current = allocator.slot_state(second.task_slot);
+    EXPECT_EQ(current->fanin_producers, std::vector<TaskSlot>{first.task_slot});
+    EXPECT_EQ(current->queued_after, first.task_slot);
+    EXPECT_EQ(current->state.load(), TaskState::READY);
+    for (auto *ep : endpoints)
+        ASSERT_EQ(ep->submitted().size(), 1u);
+    endpoint1->emit(WorkerProgressKind::ACCEPTED, endpoint1->submitted()[0]);
+    for (auto *ep : endpoints)
+        ASSERT_TRUE(ep->wait_submitted(2));
+    for (auto *ep : endpoints) {
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[0]);
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[1]);
+    }
+    orchestrator.close_run_submission(run);
+    ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+    orchestrator.release_run(run);
+}
+
+TEST_F(ProgressSchedulerFixture, SameRunGroupPartialFailureCancelsUnpublishedGroup) {
+    auto run = orchestrator.begin_run();
+    orchestrator.submit_next_level_group(C(1), {device_state_args(), TaskArgs{}}, config, {0, 1});
+    for (auto *ep : endpoints)
+        ASSERT_TRUE(ep->wait_submitted(1));
+    auto next = std::make_shared<TaskCompletion>();
+    orchestrator.submit_next_level_group(C(2), {device_state_args(), TaskArgs{}}, config, {0, 1}, {}, {}, next);
+    endpoint0->emit_failure(endpoint0->submitted()[0], "rank 0 refused preparation");
+    endpoint1->emit(WorkerProgressKind::COMPLETED, endpoint1->submitted()[0]);
+    EXPECT_THROW((void)next->wait(3.0), std::runtime_error);
+    for (auto *ep : endpoints)
+        EXPECT_EQ(ep->submitted().size(), 1u);
+    orchestrator.close_run_submission(run);
+    EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), std::runtime_error);
+    orchestrator.release_run(run);
+}
+
+TEST_F(ProgressSchedulerFixture, ReorderedLocalSpmdGroupsQueueByChipAndKeepRankOrder) {
+    const auto run = orchestrator.begin_run();
+    const auto t0 = device_state_tensor(300);
+    const auto t1 = device_state_tensor(301);
+    SpmdTaskArgs plan;
+    plan.tensors.push_back({{t0, t1}, true, TensorArgType::INOUT, std::nullopt, 0, 0, "state"});
+    const auto forward = LocalSpmdGroup::prepare(plan, {0, 1}, {}, "1a23f678");
+    std::swap(plan.tensors[0].sources[0], plan.tensors[0].sources[1]);
+    const auto reverse = LocalSpmdGroup::prepare(plan, {1, 0}, {}, "1a23f678");
+    ASSERT_TRUE(forward && reverse);
+    auto first_done = std::make_shared<TaskCompletion>();
+    auto second_done = std::make_shared<TaskCompletion>();
+    const auto first = orchestrator.submit_local_spmd(C(1), *forward, config, {}, first_done);
+    for (auto *ep : endpoints) {
+        ASSERT_TRUE(ep->wait_submitted(1));
+        ep->emit(WorkerProgressKind::ACCEPTED, ep->submitted()[0]);
+    }
+    const auto second = orchestrator.submit_local_spmd(C(2), *reverse, config, {}, second_done);
+    for (auto *ep : endpoints)
+        ASSERT_TRUE(ep->wait_submitted(2));
+    EXPECT_FALSE(first_done->done());
+    EXPECT_EQ(endpoint0->submitted()[1].group_index, 1);
+    EXPECT_EQ(endpoint1->submitted()[1].group_index, 0);
+    EXPECT_EQ(allocator.slot_state(second.task_slot)->fanin_producers, std::vector<TaskSlot>{first.task_slot});
+    EXPECT_TRUE(allocator.slot_state(second.task_slot)->task_args_list.empty());
+    for (auto *ep : endpoints)
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[0]);
+    ASSERT_TRUE(first_done->wait(3.0));
+    EXPECT_FALSE(second_done->done());
+    for (auto *ep : endpoints)
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[1]);
+    ASSERT_TRUE(second_done->wait(3.0));
+    orchestrator.close_run_submission(run);
+    ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+    orchestrator.release_run(run);
+}
+
+TEST_F(ThreeChipEarlyLaunchProgressSchedulerFixture, DifferentChipSetPreservesDeviceDependency) {
+    const auto run = orchestrator.begin_run();
+    orchestrator.submit_next_level_group(C(1), {device_state_args(), TaskArgs{}}, config, {0, 1});
+    for (auto *ep : {endpoint0, endpoint1}) {
+        ASSERT_TRUE(ep->wait_submitted(1));
+        ep->emit(WorkerProgressKind::ACCEPTED, ep->submitted()[0]);
+    }
+    const auto group = orchestrator.submit_next_level_group(C(2), {device_state_args(), TaskArgs{}}, config, {0, 2});
+    EXPECT_EQ(allocator.slot_state(group.task_slot)->state.load(), TaskState::PENDING);
+    for (auto *ep : {endpoint0, endpoint1})
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[0]);
+    ASSERT_TRUE(endpoint0->wait_submitted(2));
+    ASSERT_TRUE(endpoints[2]->wait_submitted(1));
+    for (auto *ep : {endpoint0, endpoints[2]}) {
+        EXPECT_EQ(ep->submitted().back().task_slot, group.task_slot);
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted().back());
+    }
+    orchestrator.close_run_submission(run);
+    ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+    orchestrator.release_run(run);
+}
+
+TEST_F(ProgressSchedulerFixture, IndependentGroupsWaitForCapacityWithoutAnArtificialDependency) {
+    orchestrator.update_admissible_depth(1);
+    auto run = orchestrator.begin_run();
+    orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, {0, 1});
+    for (auto *ep : endpoints) {
+        ASSERT_TRUE(ep->wait_submitted(1));
+        ep->emit(WorkerProgressKind::ACCEPTED, ep->submitted()[0]);
+    }
+    auto next = orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, {0, 1});
+    EXPECT_EQ(allocator.slot_state(next.task_slot)->state.load(), TaskState::READY);
+    EXPECT_EQ(allocator.slot_state(next.task_slot)->fanin_count, 0);
+    EXPECT_EQ(allocator.slot_state(next.task_slot)->queued_after, INVALID_SLOT);
+    for (auto *ep : endpoints)
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[0]);
+    for (auto *ep : endpoints) {
+        ASSERT_TRUE(ep->wait_submitted(2));
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[1]);
+    }
+    orchestrator.close_run_submission(run);
+    ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+    orchestrator.release_run(run);
+}
+
+TEST_F(ProgressSchedulerFixture, SameRunGroupHonorsDepthDropInsideAnOpenRun) {
+    auto run = orchestrator.begin_run();
+    orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, {0, 1});
+    for (auto *ep : endpoints) {
+        ASSERT_TRUE(ep->wait_submitted(1));
+        ep->emit(WorkerProgressKind::ACCEPTED, ep->submitted()[0]);
+    }
+    auto done = std::make_shared<TaskCompletion>();
+    orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, {0, 1}, {}, {}, done);
+    for (auto *ep : endpoints) {
+        ASSERT_TRUE(ep->wait_submitted(2));
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[0]);
+        ep->emit(WorkerProgressKind::ACCEPTED, ep->submitted()[1]);
+    }
+    orchestrator.note_endpoint_capacity(0, 2);
+    orchestrator.note_endpoint_capacity(1, 1);
+    auto third = orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, {0, 1});
+    EXPECT_EQ(allocator.slot_state(third.task_slot)->state.load(), TaskState::READY);
+    EXPECT_EQ(allocator.slot_state(third.task_slot)->queued_after, INVALID_SLOT);
+    for (auto *ep : endpoints)
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[1]);
+    ASSERT_TRUE(done->wait(3.0));
+    for (auto *ep : endpoints) {
+        ASSERT_TRUE(ep->wait_submitted(3));
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[2]);
+    }
+    orchestrator.close_run_submission(run);
+    ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+    orchestrator.release_run(run);
+}
+
+TEST_F(ProgressSchedulerFixture, SameRunGroupLateErrorStillDrainsPublishedGroup) {
+    auto run = orchestrator.begin_run();
+    auto done = std::make_shared<TaskCompletion>();
+    orchestrator.submit_next_level_group(C(1), {device_state_args(), TaskArgs{}}, config, {0, 1}, {}, {}, done);
+    for (auto *ep : endpoints) {
+        ASSERT_TRUE(ep->wait_submitted(1));
+        ep->emit(WorkerProgressKind::ACCEPTED, ep->submitted()[0]);
+    }
+    auto next = std::make_shared<TaskCompletion>();
+    orchestrator.submit_next_level_group(C(2), {device_state_args(), TaskArgs{}}, config, {0, 1}, {}, {}, next);
+    for (auto *ep : endpoints)
+        ASSERT_TRUE(ep->wait_submitted(2));
+    for (auto *ep : endpoints)
+        ep->emit(WorkerProgressKind::ACCEPTED, ep->submitted()[1]);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (accepts.load() < 4 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    ASSERT_EQ(accepts.load(), 4);
+    auto third = std::make_shared<TaskCompletion>();
+    orchestrator.submit_next_level_group(C(3), {device_state_args(), TaskArgs{}}, config, {0, 1}, {}, {}, third);
+    auto independent = std::make_shared<TaskCompletion>();
+    orchestrator.submit_next_level_group(C(4), {TaskArgs{}, TaskArgs{}}, config, {0, 1}, {}, {}, independent);
+    uint64_t before;
+    {
+        std::scoped_lock lock(scheduler.loop_mutex());
+        before = preparable_run_query_count.load();
+        endpoint1->hold_delivery(endpoint1->submitted()[0]);
+        endpoint0->emit_failure(endpoint0->submitted()[0], "late SDK error");
+        endpoint1->emit(WorkerProgressKind::ENDED, endpoint1->submitted()[0]);
+        scheduler.notify_ready();
+    }
+    ASSERT_TRUE(wait_for_preparable_scan(before));
+    ASSERT_EQ(task_failed_count.load(), 1u);
+    EXPECT_FALSE(done->done());
+    EXPECT_FALSE(next->done());
+    EXPECT_THROW((void)third->wait(0.0), std::runtime_error);
+    for (auto *ep : endpoints)
+        ASSERT_EQ(ep->submitted().size(), 2u);
+    endpoint1->emit(WorkerProgressKind::COMPLETED, endpoint1->submitted()[0]);
+    EXPECT_THROW((void)done->wait(3.0), std::runtime_error);
+    EXPECT_FALSE(next->done());
+    for (auto *ep : endpoints)
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[1]);
+    EXPECT_THROW((void)next->wait(3.0), std::runtime_error);
+    for (auto *ep : endpoints) {
+        ASSERT_TRUE(ep->wait_submitted(3));
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[2]);
+    }
+    ASSERT_TRUE(independent->wait(3.0));
+    orchestrator.close_run_submission(run);
+    EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), std::runtime_error);
+    orchestrator.release_run(run);
+}
+
+TEST_F(ProgressSchedulerFixture, EarlyResultRequiresOnlyActualProducerSuccess) {
+    for (bool dependent : {false, true}) {
+        for (bool fail : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "dependent=" << dependent << " fail=" << fail);
+            const auto base = endpoint0->submitted().size();
+            const auto run = orchestrator.begin_run();
+            auto producer = std::make_shared<TaskCompletion>();
+            auto result = std::make_shared<TaskCompletion>();
+            orchestrator.submit_next_level_group(
+                C(1), {device_state_args(), TaskArgs{}}, config, {0, 1}, {}, {}, producer
+            );
+            for (auto *ep : endpoints) {
+                ASSERT_TRUE(ep->wait_submitted(base + 1));
+                ep->emit(WorkerProgressKind::ACCEPTED, ep->submitted()[base]);
+            }
+            const auto input = dependent ? device_state_args() : TaskArgs{};
+            const auto next =
+                orchestrator.submit_next_level_group(C(2), {input, TaskArgs{}}, config, {0, 1}, {}, {}, result);
+            for (auto *ep : endpoints)
+                ASSERT_TRUE(ep->wait_submitted(base + 2));
+            // The producer finished executing, but its final SDK result is still outstanding.
+            for (auto *ep : endpoints) {
+                ep->hold_delivery(ep->submitted()[base]);
+                ep->emit(WorkerProgressKind::ENDED, ep->submitted()[base]);
+                ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[base + 1]);
+            }
+            const auto *state = allocator.slot_state(next.task_slot);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (state->group_terminal_count.load() < 2 && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            {
+                std::scoped_lock lock(scheduler.loop_mutex());
+                ASSERT_EQ(state->group_terminal_count.load(), 2);
+                EXPECT_FALSE(producer->done());
+                EXPECT_EQ(result->done(), !dependent);
+            }
+            if (fail) endpoint0->emit_failure(endpoint0->submitted()[base], "producer delivery failed");
+            else endpoint0->emit(WorkerProgressKind::COMPLETED, endpoint0->submitted()[base]);
+            endpoint1->emit(WorkerProgressKind::COMPLETED, endpoint1->submitted()[base]);
+            orchestrator.close_run_submission(run);
+            if (fail) {
+                EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), std::runtime_error);
+            } else {
+                ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+            }
+            if (fail && dependent) {
+                EXPECT_THROW((void)result->wait(0.0), std::runtime_error);
+            } else {
+                EXPECT_TRUE(result->wait(0.0));
+            }
+            orchestrator.release_run(run);
+        }
+    }
+}
+
+TEST_F(ProgressSchedulerFixture, SameRunGroupReservesFastRankAgainstQueuedSingle) {
+    auto run = orchestrator.begin_run();
+    auto done = std::make_shared<TaskCompletion>();
+    orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, {0, 1}, {}, {}, done);
+    for (auto *ep : endpoints) {
+        ASSERT_TRUE(ep->wait_submitted(1));
+        ep->emit(WorkerProgressKind::ACCEPTED, ep->submitted()[0]);
+    }
+    orchestrator.submit_next_level_group(C(2), {TaskArgs{}, TaskArgs{}}, config, {0, 1});
+    for (auto *ep : endpoints) {
+        ASSERT_TRUE(ep->wait_submitted(2));
+        ep->emit(WorkerProgressKind::ACCEPTED, ep->submitted()[1]);
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[0]);
+    }
+    ASSERT_TRUE(done->wait(3.0));
+    endpoint0->emit(WorkerProgressKind::COMPLETED, endpoint0->submitted()[1]);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (terminals.load() < 3 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    ASSERT_EQ(terminals.load(), 3);
+    {
+        std::scoped_lock lock(scheduler.loop_mutex());
+        auto third = orchestrator.submit_next_level_group(C(3), {TaskArgs{}, TaskArgs{}}, config, {0, 1});
+        auto single = orchestrator.submit_next_level(C(4), TaskArgs{}, config, 0);
+        EXPECT_EQ(
+            allocator.slot_state(third.task_slot)->pipeline_lease.slot_id,
+            allocator.slot_state(single.task_slot)->pipeline_lease.slot_id
+        );
+    }
+    for (auto *ep : endpoints)
+        ASSERT_TRUE(ep->wait_submitted(3));
+    {
+        // Wait for the single-task phase of this dispatch pass.
+        std::scoped_lock lock(scheduler.loop_mutex());
+        EXPECT_EQ(endpoint0->submitted().size(), 3u);
+    }
+    endpoint1->emit(WorkerProgressKind::COMPLETED, endpoint1->submitted()[1]);
+    for (auto *ep : endpoints)
+        ep->emit(WorkerProgressKind::COMPLETED, ep->submitted()[2]);
+    ASSERT_TRUE(endpoint0->wait_submitted(4));
+    endpoint0->emit(WorkerProgressKind::COMPLETED, endpoint0->submitted()[3]);
+    orchestrator.close_run_submission(run);
+    ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+    orchestrator.release_run(run);
 }

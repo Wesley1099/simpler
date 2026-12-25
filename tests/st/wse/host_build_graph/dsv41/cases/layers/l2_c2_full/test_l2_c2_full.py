@@ -33,7 +33,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_
 from tests.st.wse.host_build_graph.dsv41.cases.conftest import dsv41_compilation_cache  # noqa: F401
 from tests.st.wse.host_build_graph.dsv41.cases.layers import context
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l2_c2_full import golden
-from tests.st.wse.host_build_graph.dsv41.cases.layers.l2_c2_full.runner import fields, run_case
+from tests.st.wse.host_build_graph.dsv41.cases.layers.l2_c2_full.runner import fields, run_case, run_pair
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l3_c2_reuse import golden as successor_golden
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
@@ -133,6 +133,16 @@ def _read_layer(worker, binding, expected):
     raw = {}
     actual = collect(worker, binding, expected, specs=fields(binding, expected), raw_owners=raw)
     return actual, raw
+
+
+def test_l2_selection_resident_l3(request, tmp_path, st_platform, st_device_ids, monkeypatch):
+    monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
+    run_pair(
+        tmp_path / "resident",
+        platform=st_platform,
+        device_id=st_device_ids[0],
+        chip_level=requested_chip_level(request),
+    )
 
 
 def _read_replay_fields(worker, binding, expected):
@@ -273,7 +283,7 @@ def _replay_and_rebind(change, tmp_path, st_platform, st_device_ids, monkeypatch
     return checks
 
 
-def test_l2_selection_resident_l3(tmp_path, st_platform, st_device_ids, monkeypatch):
+def test_l2_cross_batch_selection_lease(tmp_path, st_platform, st_device_ids, monkeypatch):
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
     monkeypatch.setenv("DSV41_RUN_ROOT", str(tmp_path))
     case = "l2_c2_full"

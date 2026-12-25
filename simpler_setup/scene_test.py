@@ -23,7 +23,6 @@ A scene test class declares three things:
 from __future__ import annotations
 
 import gc
-import hashlib
 import inspect
 import json
 import logging
@@ -42,6 +41,7 @@ from .compile_pool import compile_slot, current_compile_workers
 from .log_config import DEFAULT_LOG_LEVEL, LOG_LEVEL_CHOICES, TIMING, configure_logging
 from .pto_isa import ensure_pto_isa_root, prepared_pto_isa_root
 from .scene_test_cache import (
+    IncludeLookupCache,
     compile_artifact_key,
     compile_incore_artifact_key,
     get_or_compile,
@@ -54,12 +54,10 @@ logger = logging.getLogger(__name__)
 
 _compile_cache: dict[tuple, object] = {}
 
-_CASE_CONFIG_KEYS = frozenset(
-    {"runtime_env", "device_count", "num_sub_workers", "calendar_pgo_mode", "outer_calendar_hash"}
-)
+_CASE_CONFIG_KEYS = frozenset({"runtime_env", "device_count", "num_sub_workers", "calendar_pgo_mode"})
 _TORCH_BACKEND_AUTOLOAD_ENV = "TORCH_DEVICE_BACKEND_AUTOLOAD"
 _TORCH_BACKEND_AUTOLOAD_VALUE_LIMIT = 64
-_RUNTIME_ENV_KEYS = frozenset({"ring_task_window", "ring_heap", "ring_dep_pool", "sdma_cmo"})
+_RUNTIME_ENV_KEYS = frozenset({"ring_task_window", "ring_heap", "ring_dep_pool"})
 
 
 class _CoreSwimlaneOptions(TypedDict, total=False):
@@ -235,7 +233,7 @@ def clear_compile_cache() -> None:
 
 
 def _case_runtime_capacity(cls, case, platform):
-    """Group Workers by the CMO request and the ring capacities the target consumes."""
+    """Canonical Worker capacities, including only the rings the target consumes."""
     options = case.get("config", {}).get("runtime_env", {})
     if not options:
         return ()
@@ -247,10 +245,6 @@ def _case_runtime_capacity(cls, case, platform):
     env.validate()
     capacity = []
     for key in sorted(options):
-        if key == "sdma_cmo":
-            if env.sdma_cmo:
-                capacity.append((key, True))
-            continue
         values = tuple(getattr(env, key))
         if cls._st_runtime == "host_build_graph":
             if key == "ring_dep_pool" or (key == "ring_heap" and platform.startswith("wse")):
@@ -1869,6 +1863,7 @@ def compile_chip_callable_spec(spec, platform, runtime, cache_key, *, cache_only
     ]
     resolved_extra_dirs = []
     incore_artifact_keys = []
+    lookups = IncludeLookupCache()
     for k in incores:
         extra = _resolve_incore_include_dirs(k["extra_include_dirs"], k) if k.get("extra_include_dirs") else []
         resolved_extra_dirs.append(extra)
@@ -1889,6 +1884,7 @@ def compile_chip_callable_spec(spec, platform, runtime, cache_key, *, cache_only
                 },
                 k["source"],
                 include_dirs,
+                lookups=lookups,
             )
         )
     compiler_token = kc.compile_cache_token(runtime, [k["core_type"] for k in incores])
@@ -2212,21 +2208,12 @@ class SceneTestCase:
         *,
         output_prefix="",
         core_swimlane_ring_size_mib=0,
-        case_name="",
     ):
         from simpler.task_interface import CallConfig  # noqa: PLC0415
 
         config = CallConfig()
         if "calendar_pgo_mode" in config_dict:
             config.calendar_pgo_mode = config_dict["calendar_pgo_mode"]
-        if "outer_calendar_hash" in config_dict:
-            config.outer_calendar_hash = config_dict["outer_calendar_hash"]
-        elif case_name:
-            config.outer_calendar_hash = int.from_bytes(
-                hashlib.blake2b(case_name.encode("utf-8"), digest_size=8).digest(), "little"
-            )
-        else:
-            config.outer_calendar_hash = 0
         config.enable_chip_swimlane = enable_chip_swimlane
         config.enable_core_swimlane = enable_core_swimlane
         config.core_swimlane_ring_size_mib = core_swimlane_ring_size_mib
@@ -2389,7 +2376,6 @@ class SceneTestCase:
                     enable_dep_gen=enable_dep_gen,
                     enable_scope_stats=enable_scope_stats,
                     output_prefix=output_prefix,
-                    case_name=case.get("name", ""),
                 )
 
                 with _temporary_env(self._resolve_env()):
@@ -2482,7 +2468,6 @@ class SceneTestCase:
                         enable_dep_gen=enable_dep_gen,
                         enable_scope_stats=enable_scope_stats,
                         output_prefix=output_prefix,
-                        case_name=case.get("name", ""),
                     )
 
                     with _temporary_env(self._resolve_env()):

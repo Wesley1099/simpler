@@ -42,7 +42,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from typing import Any, cast
 
-from _task_interface import _group_host_sources, _SpmdExpander
+from _task_interface import _CompletionCallbackThread, _group_host_sources, _SpmdExpander
 from _task_interface import _Orchestrator as _COrchestrator  # pyright: ignore[reportMissingImports]
 
 from ._callable_args import bind_arguments
@@ -71,6 +71,7 @@ from .task_interface import (
     _remote_sidecar_for,
     _RemoteTaskArgsSidecar,
     _require_data_args,
+    _validate_host_control_access,
     _validate_remote_sidecar_access,
     get_element_size,
 )
@@ -85,9 +86,8 @@ def _require_handle(
     worker: Any = None,
     expected_namespace: str | None = None,
     targets: tuple[int, ...] = (),
-    config: CallConfig | None = None,
     ccu_bindings: Any = None,
-) -> tuple[bytes, str, str, tuple[int, ...]]:
+) -> tuple[bytes, str, str, tuple[int, ...], ChipCallable | None]:
     """Validate a submit argument is a registered CallableHandle.
 
     Raises a clear migration error when the caller still passes a
@@ -105,27 +105,26 @@ def _require_handle(
         raise TypeError(f"{kind} expects a CallableHandle returned by Worker.register")
     if worker is not None:
         state = worker._resolve_handle(callable_or_handle, expected_namespace=expected_namespace)
-        if config is not None and state.target_namespace == "LOCAL_CHIP":
-            worker._validate_outer_calendar_hash_for_chip_submit(state, config)
         if (
             state.target_namespace == "LOCAL_CHIP"
             and ccu_bindings is None
             and getattr(state.target, "ccu_module_count", 0)
         ):
             raise ValueError("CCU task requires explicit ccu_bindings")
+        chip = state.target if state.target_namespace == "LOCAL_CHIP" else None
         if getattr(worker, "_scoped_handles", None):
             grant = worker._registration_for(callable_or_handle)
             if grant is not None:
-                return state.digest, state.kind, state.target_namespace, grant.check_submission(kind, targets)
+                return state.digest, state.kind, state.target_namespace, grant.check_submission(kind, targets), chip
         if state.target_namespace == "LOCAL_PYTHON" and state.eligible_worker_ids and kind != "orch.submit_sub":
             raise ValueError("a targeted Subworker registration requires submit_sub")
-        return state.digest, state.kind, state.target_namespace, state.eligible_worker_ids
+        return state.digest, state.kind, state.target_namespace, state.eligible_worker_ids, chip
     if expected_namespace is not None and callable_or_handle.target_namespace != expected_namespace:
         raise TypeError(
             f"{kind} cannot run {callable_or_handle.target_namespace}; expected {expected_namespace} "
             f"for {callable_or_handle.hashid}"
         )
-    return callable_or_handle.digest, callable_or_handle.kind, callable_or_handle.target_namespace, ()
+    return callable_or_handle.digest, callable_or_handle.kind, callable_or_handle.target_namespace, (), None
 
 
 def _require_worker_id(value: Any, *, argument: str, role: str = "NEXT_LEVEL") -> int:
@@ -141,10 +140,12 @@ def _require_worker_id(value: Any, *, argument: str, role: str = "NEXT_LEVEL") -
     return worker_id
 
 
-def _split_next_level_args(args: TaskArgs) -> tuple[TaskArgs, _RemoteTaskArgsSidecar | None]:
-    if isinstance(args, TaskArgs):
-        return args, _remote_sidecar_for(args)
-    raise TypeError("NEXT_LEVEL submit expects TaskArgs")
+def _split_next_level_args(args: TaskArgs, chip: ChipCallable | None) -> tuple[TaskArgs, _RemoteTaskArgsSidecar | None]:
+    if not isinstance(args, TaskArgs):
+        raise TypeError("NEXT_LEVEL submit expects TaskArgs")
+    if chip is not None:
+        _validate_host_control_access(chip, args)
+    return args, _remote_sidecar_for(args)
 
 
 def _with_mpi_host_directions(
@@ -467,20 +468,19 @@ class Orchestrator:
             and callable_handle.target_namespace == "REMOTE_TASK_DISPATCHER"
             else self._expected_next_level_namespace()
         )
-        digest, kind, target_namespace, eligible_worker_ids = _require_handle(
+        digest, kind, target_namespace, eligible_worker_ids, chip = _require_handle(
             callable_handle,
             kind=api,
             targets=(cpp_worker_id,),
             worker=self._worker,
             expected_namespace=expected_namespace,
-            config=cfg,
             ccu_bindings=ccu_bindings,
         )
         if ccu_bindings is not None and (target_namespace != "LOCAL_CHIP" or remote_chip):
             raise ValueError("ccu_bindings require a local CHIP submission")
         if target_namespace != "REMOTE_TASK_DISPATCHER" and self._worker is not None:
             self._worker._require_local_next_level_target(cpp_worker_id, api="submit_next_level")
-        c_args, explicit_remote_sidecar = _split_next_level_args(args)
+        c_args, explicit_remote_sidecar = _split_next_level_args(args, chip)
         context_domains = []
         if explicit_remote_sidecar is not None and self._worker is not None:
             c_args, explicit_remote_sidecar = self._worker._bind_domain_contexts(
@@ -544,7 +544,7 @@ class Orchestrator:
                             c_args, remote_sidecar, cpp_worker_id, pending=pending
                         )
                     if remote_chip:
-                        chip = worker._resolve_handle(callable_handle, expected_namespace="LOCAL_CHIP").target
+                        assert chip is not None
                         remote_sidecar = _with_mpi_host_directions(c_args, remote_sidecar, chip)
                 if worker is not None:
                     worker._record_submission_uses(
@@ -567,9 +567,9 @@ class Orchestrator:
                     completion,
                 )
 
-    def _expand_spmd(
+    def _spmd_snapshot(
         self, args: SpmdTaskArgs, workers: list[int], remote_chips: list[bool], context_domains: list[CommDomainHandle]
-    ) -> list[TaskArgs]:
+    ):
         direct_mpi = any(remote_chips)
         if direct_mpi:
             assert self._worker is not None
@@ -604,10 +604,7 @@ class Orchestrator:
                     )
                 row.append(ctx.device_ctx)
             contexts.append(row)
-        members = self._spmd_expander.expand(plan, workers, contexts)
-        if direct_mpi and domains:
-            _bind_spmd_domain_slots(plan, domains, workers, members)
-        return members
+        return plan, domains, contexts
 
     def submit_next_level_group(  # noqa: PLR0912 -- linear per-member sidecar + eligibility + kind4-provenance passes, one branch each
         self,
@@ -617,6 +614,7 @@ class Orchestrator:
         *,
         workers: Sequence[int | WorkerTopology],
         ccu_bindings=None,
+        completion: TaskCompletion | None = None,
     ) -> TaskHandle:
         """Submit one group DAG node from a list of TaskArgs or a CHIP template.
 
@@ -631,6 +629,14 @@ class Orchestrator:
         a mapping from every submitted worker id to its own sequence (possibly empty).
         Only listed missions launch; algorithm participation is the caller's responsibility.
         Returns one opaque ``TaskHandle`` for the group DAG node.
+        A fresh ``completion`` lets the orchestration callback wait for the
+        whole group, including output delivery, while the run is open.
+
+        Eligible consecutive local groups can queue in device order on
+        each chip before the previous group returns. Host data dependencies
+        and explicit dependencies still wait for completion. Use an explicit
+        dependency when execution requires the whole group to succeed.
+        A late failure can reach the caller after more work has queued.
 
         Device-side push/notify peers belong in the same Run and should be
         submitted as one group with disjoint member buffers. Per-card blocking
@@ -652,13 +658,12 @@ class Orchestrator:
             and callable_handle.target_namespace == "REMOTE_TASK_DISPATCHER"
             else self._expected_next_level_namespace()
         )
-        digest, kind, target_namespace, eligible_worker_ids = _require_handle(
+        digest, kind, target_namespace, eligible_worker_ids, chip = _require_handle(
             callable_handle,
             kind="orch.submit_next_level_group",
             targets=tuple(worker_ids),
             worker=self._worker,
             expected_namespace=expected_namespace,
-            config=cfg,
             ccu_bindings=ccu_bindings,
         )
         if ccu_bindings is not None and target_namespace != "LOCAL_CHIP":
@@ -673,12 +678,23 @@ class Orchestrator:
         if isinstance(args_list, SpmdTaskArgs):
             if target_namespace != "LOCAL_CHIP":
                 raise ValueError("SpmdTaskArgs requires an L3-to-L2 CHIP submission")
-            args_list = self._expand_spmd(args_list, worker_ids, remote_chips, context_domains)
+            plan, domains, contexts = self._spmd_snapshot(args_list, worker_ids, remote_chips, context_domains)
+            if self._worker is not None and not any(remote_chips) and ccu_bindings is None:
+                group = self._worker._prepare_local_spmd(plan, worker_ids, contexts, context_domains, chip)
+                if group is not None:
+                    eligible = [eligible_worker_ids] * len(worker_ids) if eligible_worker_ids else []
+                    with _admit_next_level_submission(self._worker, callable_handle, worker_ids):
+                        return self._o.submit_local_spmd(
+                            digest, kind, target_namespace, group, cfg, eligible, completion
+                        )
+            args_list = self._spmd_expander.expand(plan, worker_ids, contexts)
+            if any(remote_chips) and domains:
+                _bind_spmd_domain_slots(plan, domains, worker_ids, args_list)
         c_args_list = []
         explicit_remote_sidecars = []
         has_explicit_remote_sidecar = False
         for args, target_id in zip(args_list, worker_ids):
-            c_args, sidecar = _split_next_level_args(args)
+            c_args, sidecar = _split_next_level_args(args, chip)
             if sidecar is not None and self._worker is not None:
                 c_args, sidecar = self._worker._bind_domain_contexts(c_args, sidecar, target_id, context_domains)
             c_args_list.append(c_args)
@@ -788,7 +804,7 @@ class Orchestrator:
                                 c_args_list[index], member, worker_id, pending=pending
                             )
                     if any(remote_chips):
-                        chip = worker._resolve_handle(callable_handle, expected_namespace="LOCAL_CHIP").target
+                        assert chip is not None
                         for index, remote_chip in enumerate(remote_chips):
                             if remote_chip:
                                 remote_sidecars[index] = _with_mpi_host_directions(
@@ -805,7 +821,15 @@ class Orchestrator:
                     )
             with _admit_next_level_submission(worker, callable_handle, worker_ids):
                 return self._o.submit_next_level_group(
-                    digest, kind, target_namespace, c_args_list, cfg, worker_ids, worker_id_sets, remote_sidecars
+                    digest,
+                    kind,
+                    target_namespace,
+                    c_args_list,
+                    cfg,
+                    worker_ids,
+                    worker_id_sets,
+                    remote_sidecars,
+                    completion,
                 )
 
     def submit_sub(
@@ -828,7 +852,7 @@ class Orchestrator:
         _check_domain_initializer_context(self._worker, "Orchestrator.submit_sub")
         if args is None:
             args = TaskArgs()
-        digest, kind, target_namespace, eligible = _require_handle(
+        digest, kind, target_namespace, eligible, _ = _require_handle(
             callable_handle,
             kind="orch.submit_sub",
             worker=self._worker,
@@ -856,7 +880,7 @@ class Orchestrator:
     def submit_sub_group(self, callable_handle: Any, args_list: list):
         """Submit a group of SUB tasks (N TaskArgs → N workers, 1 DAG node)."""
         _check_domain_initializer_context(self._worker, "Orchestrator.submit_sub_group")
-        digest, kind, target_namespace, _eligible_worker_ids = _require_handle(
+        digest, kind, target_namespace, _eligible_worker_ids, _ = _require_handle(
             callable_handle,
             kind="orch.submit_sub_group",
             worker=self._worker,
@@ -902,6 +926,9 @@ class Orchestrator:
         L3 with Direct MPI, use domain.request() around Runs that use a retained
         Fabric domain. A3 Host windows and domains requesting SDMA or RDMA use
         the native communicator and require all members to reside on the L3 host.
+        A5 Direct MPI uses the L3 host's communicator for Host windows and Device
+        SDMA or URMA workspaces on TMR and HBG. A5 RDMA requires TMR.
+        A5 CCU workspaces require mailbox workers.
         Domains provide synchronous mapped-window communication by default.
         A2/A3 TMR Device domains can request a single SDMA or RDMA engine.
         SDMA domains reuse the local Worker's workspace on each device.
@@ -912,7 +939,7 @@ class Orchestrator:
         through the URMA workspace. RDMA requires a separate domain with
         its own low-address window.
         ``memory_source=AddressSpace.HOST`` creates independent Host windows on
-        onboard L3 A2/A3 and A5 TMR. Local device access uses MTE. For A5 peer
+        onboard L3 A2/A3 TMR and A5 TMR or HBG. Local device access uses MTE. For A5 peer
         access, request ``workspace_engines=("urma",)``. For A2/A3 peer access,
         request ``workspace_engines=("sdma",)``.
         L3 CPU access uses ``Buffer.shm.buf`` and ``domain.buffer_range(name)``.
@@ -1376,8 +1403,13 @@ class Orchestrator:
                 return not handle.closed and original == descriptor
         return False
 
-    def _begin_run(self, hold_activation: bool = False, enqueue_before_success: bool = False) -> int:
-        return int(self._o._begin_run(hold_activation, enqueue_before_success))
+    def _begin_run(
+        self,
+        hold_activation: bool = False,
+        enqueue_before_success: bool = False,
+        predecessor_callback: _CompletionCallbackThread | None = None,
+    ) -> int:
+        return int(self._o._begin_run(hold_activation, enqueue_before_success, predecessor_callback))
 
     def _resolve_held_run(self, run_id: int, success: bool) -> None:
         self._o._resolve_held_run(run_id, success)

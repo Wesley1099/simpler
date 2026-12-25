@@ -11,6 +11,7 @@
 
 #include "worker_manager.h"
 #include "remote_wire.h"
+#include "../task_interface/spmd_task_args.h"
 #include "worker/comm_teardown_error.h"
 
 #include <fcntl.h>
@@ -221,21 +222,21 @@ std::vector<uint8_t> WorkerEndpoint::control_remote_domain(remote_l3::ControlNam
 // unlinked once — children open by name *before* this guard is destroyed.
 class PosixShmHolder {
 public:
-    PosixShmHolder(const std::string &name, size_t size) :
+    PosixShmHolder(const std::string &name, size_t size, const char *operation = "broadcast_register") :
         name_(name),
         size_(size) {
         std::string full_name = "/" + name_;
         fd_ = shm_open(full_name.c_str(), O_CREAT | O_RDWR | O_EXCL, 0600);
         if (fd_ < 0) {
             throw std::runtime_error(
-                std::string("broadcast_register: shm_open(") + full_name + ") failed: " + std::strerror(errno)
+                std::string(operation) + ": shm_open(" + full_name + ") failed: " + std::strerror(errno)
             );
         }
         if (ftruncate(fd_, static_cast<off_t>(size)) != 0) {
             int err = errno;
             ::close(fd_);
             shm_unlink(full_name.c_str());
-            throw std::runtime_error(std::string("broadcast_register: ftruncate failed: ") + std::strerror(err));
+            throw std::runtime_error(std::string(operation) + ": ftruncate failed: " + std::strerror(err));
         }
         addr_ = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
         if (addr_ == MAP_FAILED) {
@@ -243,7 +244,7 @@ public:
             ::close(fd_);
             shm_unlink(full_name.c_str());
             addr_ = nullptr;
-            throw std::runtime_error(std::string("broadcast_register: mmap failed: ") + std::strerror(err));
+            throw std::runtime_error(std::string(operation) + ": mmap failed: " + std::strerror(err));
         }
     }
     ~PosixShmHolder() {
@@ -255,6 +256,17 @@ public:
     PosixShmHolder(const PosixShmHolder &) = delete;
     PosixShmHolder &operator=(const PosixShmHolder &) = delete;
 
+    void reserve_pages() {
+#ifdef __linux__
+        // A sparse tmpfs mapping can SIGBUS on the first store after ftruncate.
+        int error = posix_fallocate(fd_, 0, static_cast<off_t>(size_));
+        if (error) throw std::runtime_error(std::string("SPMD staging: ") + std::strerror(error));
+#endif
+        ::close(fd_);
+        fd_ = -1;
+    }
+
+    size_t size() const { return size_; }
     void *addr() { return addr_; }
     const std::string &name() const { return name_; }
 
@@ -264,6 +276,29 @@ private:
     int fd_{-1};
     void *addr_{nullptr};
 };
+
+std::shared_ptr<PosixShmHolder> stage_spmd_template(
+    const SpmdTaskArgs &plan, size_t count, const SpmdTaskArgs::Contexts &contexts, const std::string &token
+) {
+    // A killed nested L3 cannot unlink its templates. The root knows the
+    // tree token and waits for this entire process group before cleanup.
+    if (token.size() < 8 || token.find_first_not_of("0123456789abcdef") < 8) {
+        throw std::invalid_argument("SPMD staging: missing or invalid worker namespace");
+    }
+    static std::atomic<uint32_t> next{0};
+    char name[CTRL_SHM_NAME_BYTES];
+    const int n = std::snprintf(
+        name, sizeof(name), "sp-%.8s-g-%x-%x", token.c_str(), static_cast<unsigned>(::getpgrp()),
+        next.fetch_add(1, std::memory_order_relaxed)
+    );
+    if (n < 0 || static_cast<size_t>(n) >= sizeof(name)) {
+        throw std::runtime_error("SPMD staging: shm name overflow");
+    }
+    auto payload = std::make_shared<PosixShmHolder>(name, spmd_wire_size(plan, count), "SPMD staging");
+    payload->reserve_pages();
+    write_spmd_wire(static_cast<uint8_t *>(payload->addr()), payload->size(), plan, count, contexts);
+    return payload;
+}
 
 std::vector<uint8_t> WorkerEndpoint::control_payload(uint64_t, const void *, size_t, double, bool) {
     throw_unsupported_control("control_payload");
@@ -665,6 +700,12 @@ void WorkerThread::dispatch_prepared(WorkerDispatch d) {
             LaneState &staged = lane_at(staged_index);
             staged.occupied = true;
             staged.run_id = slot->run_id;
+            if (slot->queued_after != INVALID_SLOT) {
+                // All preceding members have been accepted. The endpoint
+                // still checks this Group's native preparation barrier.
+                d.prepare_only = false;
+                staged.activation_handed_off = true;
+            }
         }
     }
     if (staged_index >= lanes_.size()) {
@@ -918,6 +959,18 @@ bool WorkerThread::can_stage() const {
     return endpoint_->available_staging_transport() > 0;
 }
 
+bool WorkerThread::can_queue_after(TaskSlot predecessor) const {
+    if (!can_stage()) return false;
+    std::lock_guard<std::mutex> lk(lane_mu_);
+    // A fast rank may have already returned. A slow rank must have entered
+    // the native FIFO, not just consumed its mailbox frame.
+    for (size_t i = 1; i < lanes_.size(); ++i) {
+        if (lanes_[i].occupied) return false;
+    }
+    const auto &active = lane(LaneKind::ACTIVE);
+    return !active.occupied || (active.task_slot == predecessor && active.device_accepted);
+}
+
 bool WorkerThread::can_stage_in_run(const TaskSlotState &next, uint32_t depth) const {
     if (caps().kind != WorkerEndpointKind::REMOTE_L2 || execution_inflight_.load() >= depth || !can_stage())
         return false;
@@ -1154,6 +1207,12 @@ void WorkerThread::finish_progress_dispatch(const WorkerEndpointProgress &progre
 
     if (progress.kind == WorkerProgressKind::ACCEPTED) {
         if (!accepted_dispatch_ids_.insert(dispatch.dispatch_id).second) return;
+        {
+            std::lock_guard<std::mutex> lk(lane_mu_);
+            for (auto &member : lanes_) {
+                if (member.occupied && member.dispatch_id == dispatch.dispatch_id) member.device_accepted = true;
+            }
+        }
         try {
             if (on_accept_) on_accept_(dispatch);
         } catch (const std::exception &e) {
@@ -1282,7 +1341,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     TaskSlotState *slot_state = ring->slot_state(dispatch.task_slot);
     if (slot_state == nullptr) throw std::out_of_range("LocalMailboxEndpoint::submit_progress: invalid task slot");
     TaskSlotState &state = *slot_state;
-    const TaskArgs &a = state.args(dispatch.group_index);
+    const auto &payload = state.spmd_payload;
     if (!state.remote_sidecar_for(dispatch.group_index).empty()) {
         throw std::runtime_error("remote task sidecar is not supported by local mailbox");
     }
@@ -1290,7 +1349,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
         (granted_sets_ > 1 && state.pipeline_lease.slot_id >= granted_sets_)) {
         throw std::runtime_error("task frame has an invalid pipeline lease identity");
     }
-    const size_t blob_bytes = task_args_blob_size(a);
+    const size_t blob_bytes = payload ? CTRL_SHM_NAME_BYTES : task_args_blob_size(state.args(dispatch.group_index));
     if (blob_bytes > MAILBOX_ARGS_CAPACITY) {
         throw std::runtime_error(
             "args blob exceeds mailbox capacity: need " + std::to_string(blob_bytes) + ", capacity " +
@@ -1377,7 +1436,6 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     entry->enqueue_before_success = 0;
     entry->preparation_disposition = static_cast<int32_t>(MailboxPreparationDisposition::NONE);
     std::memset(entry->error_text, 0, MAILBOX_ERROR_MSG_SIZE);
-    entry->protocol = MAILBOX_TASK_PROTOCOL_VERSION;
     entry->run_id = state.run_id;
     entry->slot_id = slot_id;
     entry->generation = state.pipeline_lease.generation;
@@ -1393,8 +1451,8 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     store_entry_i32(&entry->state, static_cast<int32_t>(MailboxState::IDLE));
 
     // The frame carries the payload and the header that binds it to the entry.
-    uint64_t reserved_callable = 0;
-    std::memcpy(frame + MAILBOX_OFF_CALLABLE, &reserved_callable, sizeof(reserved_callable));
+    const uint64_t template_bytes = payload ? payload->size() : 0;
+    std::memcpy(frame + MAILBOX_OFF_CALLABLE, &template_bytes, sizeof(template_bytes));
     std::memcpy(frame + MAILBOX_OFF_CONFIG, &state.config, sizeof(CallConfig));
     std::memcpy(frame + MAILBOX_OFF_PIPELINE_LEASE, &state.pipeline_lease, sizeof(PipelineSlotLease));
     std::memcpy(
@@ -1402,10 +1460,13 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
         static_cast<size_t>(CALLABLE_HASH_DIGEST_SIZE)
     );
 
-    // The versioned, length-prefixed Tensor blob (the L3->L2 wire; the child
-    // materializes it to a ChipTensor blob before run).
     uint8_t *blob = reinterpret_cast<uint8_t *>(frame + MAILBOX_OFF_TASK_ARGS_BLOB);
-    write_blob(blob, a);
+    if (payload) {
+        std::memset(blob, 0, CTRL_SHM_NAME_BYTES);
+        std::memcpy(blob, payload->name().data(), payload->name().size());
+    } else {
+        write_blob(blob, state.args(dispatch.group_index));
+    }
 
     const uint64_t frame_generation = next_frame_generation_++;
     const uint64_t entry_index_wire = static_cast<uint64_t>(entry_index);
@@ -1420,6 +1481,12 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     record.slot_id = slot_id;
     record.generation = state.pipeline_lease.generation;
     record.group_size = group_size;
+    if (group_size > 1 && state.pending_host_prepares.load(std::memory_order_acquire) != 0) {
+        record.pending_group_prepares = &state.pending_host_prepares;
+        // A direct dispatch already has permission from the scheduler. Its
+        // child must still stage and wait for the other members of this group.
+        record.activation_requested = !dispatch.prepare_only && !dispatch.active_prepare;
+    }
     record.request_frame = frame_index;
     record.request_frame_generation = frame_generation;
     record.entry_generation = entry_generation;
@@ -1432,7 +1499,8 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     const MailboxState initial_state =
         dispatch.prepare_only ?
             MailboxState::PREPARE_READY :
-            (dispatch.active_prepare ? MailboxState::ACTIVE_PREPARE_READY : MailboxState::TASK_READY);
+            (dispatch.active_prepare || record.pending_group_prepares ? MailboxState::ACTIVE_PREPARE_READY :
+                                                                        MailboxState::TASK_READY);
     write_mailbox_state(initial_state, frame);
 }
 
@@ -1441,9 +1509,8 @@ bool LocalMailboxEndpoint::entry_identity_matches(const EntryRecord &record, con
     // occupant of the same entry, so a mismatch there makes every other field
     // irrelevant rather than merely inconsistent.
     if (load_entry_u64(&entry->entry_generation) != record.entry_generation) return false;
-    return entry->protocol == MAILBOX_TASK_PROTOCOL_VERSION && entry->run_id == record.run_id &&
-           entry->slot_id == record.slot_id && entry->generation == record.generation &&
-           entry->dispatch_id == record.dispatch.dispatch_id &&
+    return entry->run_id == record.run_id && entry->slot_id == record.slot_id &&
+           entry->generation == record.generation && entry->dispatch_id == record.dispatch.dispatch_id &&
            entry->task_slot == static_cast<uint64_t>(record.dispatch.task_slot) &&
            entry->group_index == static_cast<uint64_t>(record.dispatch.group_index) &&
            entry->group_size == record.group_size;
@@ -1453,6 +1520,17 @@ bool LocalMailboxEndpoint::try_publish_activation(EntryRecord &record, MailboxRu
     if (!record.activation_requested || record.activation_published) return record.activation_published;
     if (!entry_identity_matches(record, entry)) {
         poison_progress("stale staged run-state entry identity before activation");
+        return false;
+    }
+    // Peer cancellation must wake the child to abandon its prepared run even
+    // though the failed peer will never report a native preparation.
+    if (record.pending_group_prepares && record.pending_group_prepares->load(std::memory_order_acquire) != 0 &&
+        !load_entry_i32(&entry->peer_cancel_requested)) {
+        // A staged FIFO successor may still need authorization to bind at
+        // the front. Grant preparation only, keeping device execution blocked.
+        if (record.reported_disposition == MailboxPreparationDisposition::VALIDATED_ONLY &&
+            !load_entry_i32(&entry->prepare_ordered))
+            store_entry_i32(&entry->prepare_ordered, 1);
         return false;
     }
     // The progress lock serializes ACTIVATE with CANCEL_STAGED. A failed
@@ -1691,10 +1769,6 @@ bool LocalMailboxEndpoint::poll_progress(WorkerEndpointProgress &progress) {
                 );
                 continue;
             }
-            if (record.activation_requested) {
-                (void)try_publish_activation(record, entry);
-                if (endpoint_poisoned_) break;
-            }
             const auto disposition =
                 static_cast<MailboxPreparationDisposition>(load_entry_i32(&entry->preparation_disposition));
             if (disposition != MailboxPreparationDisposition::VALIDATED_ONLY &&
@@ -1706,16 +1780,25 @@ bool LocalMailboxEndpoint::poll_progress(WorkerEndpointProgress &progress) {
             // prepared natively: a run staged behind a predecessor that had not launched yet is
             // validated-only at that instant and holds native preparation only after the
             // predecessor reaches the device. The child publishes that promotion by writing this
-            // word alone — never the state word, which only this endpoint's exchange above moves
+            // word alone — never the state word, which only this endpoint's exchange below moves
             // out of FRAME_STAGED — so reporting the change is what keeps the run from waiting for
             // ordinary promotion instead of the authorization it has earned. Only ever a
             // promotion: the reverse direction would be a stale read, and is refused.
             const bool promoted = record.staged_reported &&
                                   record.reported_disposition == MailboxPreparationDisposition::VALIDATED_ONLY &&
                                   disposition == MailboxPreparationDisposition::NATIVE_PREPARED;
-            if (!record.staged_reported || promoted) {
+            const bool report = !record.staged_reported || promoted;
+            if (report) {
                 record.staged_reported = true;
                 record.reported_disposition = disposition;
+                if (record.pending_group_prepares && disposition == MailboxPreparationDisposition::NATIVE_PREPARED)
+                    record.pending_group_prepares->fetch_sub(1, std::memory_order_acq_rel);
+            }
+            if (record.activation_requested) {
+                (void)try_publish_activation(record, entry);
+                if (endpoint_poisoned_) break;
+            }
+            if (report) {
                 progress.kind = WorkerProgressKind::FRAME_STAGED;
                 progress.dispatch = record.dispatch;
                 progress.preparation_disposition = disposition;
@@ -1857,6 +1940,8 @@ bool LocalMailboxEndpoint::authorize_held_enqueue(RunId run_id) {
             poison_progress("stale run-state entry identity before held enqueue authorization");
             return false;
         }
+        if (record.pending_group_prepares && record.pending_group_prepares->load(std::memory_order_acquire) != 0)
+            continue;
         const auto state = static_cast<MailboxState>(load_entry_i32(&entry->state));
         if (state == MailboxState::TASK_DONE || state == MailboxState::TASK_FAILED ||
             state == MailboxState::CANCEL_STAGED || load_entry_i32(&entry->peer_cancel_requested) != 0)

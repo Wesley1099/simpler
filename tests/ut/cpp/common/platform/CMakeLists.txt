@@ -1039,10 +1039,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endforeach()
 endif()
 if(TARGET test_a5_hbg_native_admission)
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        target_link_options(test_a5_hbg_native_admission PRIVATE
-            -Wl,--wrap=dma_workspace_provision -Wl,--wrap=dma_workspace_abandon_after_reset)
-    endif()
     target_sources(test_a5_hbg_native_admission PRIVATE
         ${A5_HBG_CALENDAR_SOURCES}
         ${A5_HBG_DIR}/host/profiling.cpp)
@@ -1059,7 +1055,13 @@ tmr_case(test_native_admission.cpp
     LINK @arch@_ut_support ${CMAKE_DL_LIBS})
 
 add_library(native_observation_orch MODULE
-    ${CMAKE_SOURCE_DIR}/support/native_admission/framework_observation_orch.cpp)
+    ${CMAKE_SOURCE_DIR}/support/native_admission/framework_observation_orch.cpp
+    ${HBG_HOST_DIR}/orchestration/orch_binding.cpp)
+target_include_directories(native_observation_orch PRIVATE
+    ${SIMPLER_SRC}/common
+    ${SIMPLER_SRC}/common/task_interface
+    ${SIMPLER_COMMON_PLATFORM_DIR}/include
+    ${SIMPLER_SRC}/common/host_build_graph)
 foreach(_arch IN ITEMS a2a3 a5)
     foreach(_rt IN ITEMS tmr hbg)
         target_compile_definitions(test_${_arch}_${_rt}_native_admission PRIVATE

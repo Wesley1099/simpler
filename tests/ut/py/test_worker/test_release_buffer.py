@@ -32,6 +32,7 @@ from simpler.buffer import (
     create_host_shared_buffer,
     mint_owner_instance_id,
     wrap_device_malloc,
+    wrap_vmm_window,
 )
 from simpler.host_ddr import _live_registries
 from simpler.orchestrator import Orchestrator
@@ -71,14 +72,45 @@ def _fake_orchestrator(w: Worker, monkeypatch: pytest.MonkeyPatch) -> Orchestrat
         # and a NEXT_LEVEL submit a LOCAL_CHIP one, so a fake that answered NEXT_LEVEL/LOCAL_CHIP
         # for both would let a SUB test pass over an impossible dispatch contract.
         if kind.startswith("orch.submit_sub"):
-            return (b"d" * 32, "SUB", "LOCAL_PYTHON", ())
-        return (b"d" * 32, "NEXT_LEVEL", "LOCAL_CHIP", (0,))
+            return (b"d" * 32, "SUB", "LOCAL_PYTHON", (), None)
+        return (b"d" * 32, "NEXT_LEVEL", "LOCAL_CHIP", (0,), None)
 
     monkeypatch.setattr(orch_mod, "_require_handle", _fake_require_handle)
     return Orchestrator(MagicMock(), w)
 
 
 class TestTouchedIdentityTracking:
+    @pytest.mark.parametrize("binding", ["window", "allocation", "gm"])
+    def test_spmd_requires_member_storage_references_only_for_its_own_operands(self, monkeypatch, binding):
+        w = _l3()
+        w._chip_shms = [object(), object()]
+        orch = _fake_orchestrator(w, monkeypatch)
+        w._building_run_resources = _RunResources()
+        first = wrap_device_malloc(0x1000, 64, _OID, 1, owner_worker_id=0)
+        ordinary = wrap_device_malloc(0x2000, 64, _OID, 2, owner_worker_id=1)
+        window = wrap_vmm_window(0x3000, 256, _OID, 3, owner_worker_id=1)
+        operand = window if binding == "window" else wrap_vmm_window(0x3040, 64, _OID, 4, owner_worker_id=1)
+        with w._child_prov_lock:
+            for buf in (first, ordinary, window):
+                w._record_device_alloc(buf)
+            if operand is not window:
+                w._record_device_alloc(operand)
+            if binding == "gm":
+                w._gm_source_references[operand.identity] = (window.identity, 1, 64, 256)
+            else:
+                w._fixed_windows[1, 0, -1] = window
+                if binding == "allocation":
+                    w._fixed_allocations[operand.identity] = (operand, window.identity, 64, 64)
+
+        alias = _group_args(first, operand, template=True)
+        plain = _group_args(first, ordinary, template=True)
+        # Every use of an alias requires a storage reference, even once its lifetime is retained.
+        for args in (alias, plain, alias):
+            orch.submit_next_level_group(object(), args, workers=[0, 1])
+        orch._o.submit_local_spmd.assert_called_once()
+        assert orch._o.submit_next_level_group.call_count == 2
+        assert w._building_run_resources.touched_identities == {first.identity, operand.identity, ordinary.identity}
+
     def test_reused_args_track_only_current_backings_in_each_run(self, monkeypatch):
         w = _l3()
         o = _fake_orchestrator(w, monkeypatch)
@@ -133,6 +165,53 @@ class TestTouchedIdentityTracking:
         finally:
             buf_a.close()
             buf_b.close()
+
+    @pytest.mark.parametrize(
+        ("submission", "direction", "access", "accepted"),
+        [
+            ("single", ArgDirection.INOUT, AccessMode.READ, False),
+            ("group", ArgDirection.INOUT, AccessMode.READ, False),
+            ("spmd", ArgDirection.INOUT, AccessMode.READ, False),
+            ("spmd", ArgDirection.INOUT, AccessMode.READWRITE, True),
+            ("spmd", ArgDirection.IN, AccessMode.READ, True),
+        ],
+    )
+    def test_chip_checks_host_grants_before_dispatch(self, submission, direction, access, accepted):
+        from simpler import WorkerSpec  # noqa: PLC0415
+
+        spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)])
+        with Worker(spec, platform="a2a3sim", transport="mailbox") as worker:
+            chip = ChipCallable.build(signature=[direction], func_name="update", binary=b"x", children=[])
+            handle = worker.register(chip)
+            native = MagicMock()
+            orch = Orchestrator(native, worker)
+            worker._chip_shms = [object(), object()]
+            worker._building_run_resources = _RunResources()
+            first = create_host_shared_buffer(64, _OID, buffer_id=1)
+            second = create_host_shared_buffer(64, _OID, buffer_id=2)
+            try:
+                second.access = access
+                if accepted:
+                    orch.submit_next_level_group(handle, _group_args(first, second, template=True), workers=[0, 1])
+                    native.submit_local_spmd.assert_called_once()
+                    assert worker._building_run_resources.touched_identities == {first.identity, second.identity}
+                    return
+                prefix = "rank 1, worker 1, " if submission == "spmd" else ""
+                with pytest.raises(ValueError, match=prefix + "argument 0.*HOST/H2D.*grant"):
+                    if submission == "single":
+                        orch.submit_next_level(handle, _buffer_args(second), worker=1)
+                    else:
+                        args = _group_args(first, second, template=submission == "spmd")
+                        orch.submit_next_level_group(handle, args, workers=[0, 1])
+                native.submit_next_level.assert_not_called()
+                native.submit_next_level_group.assert_not_called()
+                native.submit_local_spmd.assert_not_called()
+                assert not worker._building_run_resources.touched_identities
+            finally:
+                worker._chip_shms = []
+                worker._building_run_resources = None
+                first.close()
+                second.close()
 
     def test_spmd_tracks_shared_and_per_rank_backings_after_all_members_validate(self, monkeypatch):
         w = _l3()
@@ -290,14 +369,18 @@ class TestTouchedIdentityTracking:
                 orch.submit_next_level_group(reader, members, workers=[1, 0])
             assert w._building_run_resources is not None
             assert not w._building_run_resources.touched_identities
-            assert orch._o.submit_next_level_group.call_count == 2
+            assert dispatch.call_count == 2
 
         w.init()
         try:
             # Keep real native heap allocations and scope fences, intercept only chip dispatch.
             assert w._orch is not None
             orch = Orchestrator(MagicMock(wraps=w._orch._o), w)
-            orch._o.submit_next_level_group = MagicMock()
+            dispatch = MagicMock()
+            if template:
+                orch._o.submit_local_spmd = dispatch
+            else:
+                orch._o.submit_next_level_group = dispatch
             with monkeypatch.context() as scoped:
                 scoped.setattr(w, "_orch", orch)
                 scoped.setattr(w, "_chip_shms", [object(), object()])

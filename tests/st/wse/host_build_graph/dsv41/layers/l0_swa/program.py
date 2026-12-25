@@ -87,16 +87,10 @@ class Binding:
 
 @dataclass(kw_only=True)
 class MixedBinding(Binding):
-    """External cache and selection records use fixed GM and SRAM offsets."""
+    """Track the next GM offset alongside Worker-allocated SRAM."""
 
     next_global_offset: int
-    stage_offsets: dict = field(default_factory=dict)
-
-    def offset(self, name, default=None):
-        value = self.stage_offsets.get(name, default)
-        if type(value) is not int or value < 0 or value % 512:
-            raise ValueError(f"{name}: stage base must be a nonnegative 512-byte SRAM offset")
-        return value
+    tail_groups: tuple = (6, 5)
 
 
 def create_binding(
@@ -108,7 +102,6 @@ def create_binding(
     global_offset=None,
     config=None,
     pto_isa_root=None,
-    stage_offsets=None,
     stage_placements=None,
     extra_placements=(),
 ):
@@ -131,10 +124,7 @@ def create_binding(
     )
     if global_offset is None:
         return Binding(**fields)
-    offsets = {} if stage_offsets is None else dict(stage_offsets)
-    if any(type(value) is not int or value < 0 or value % 512 for value in offsets.values()):
-        raise ValueError("stage bases must be nonnegative 512-byte SRAM offsets")
-    return MixedBinding(**fields, next_global_offset=global_offset, stage_offsets=offsets)
+    return MixedBinding(**fields, next_global_offset=global_offset)
 
 
 @dataclass(frozen=True)
@@ -146,7 +136,8 @@ class Build:
 
 
 def build(platform="wsesim", *, build_dir, pto_isa_root=None, **kwargs):
-    return Build(platform, Path(build_dir), pto_isa_root, dict(kwargs))
+    options = {"flash_norm": True, "recipes_dispatch": True, "recipes_bf16": True, **kwargs}
+    return Build(platform, Path(build_dir), pto_isa_root, options)
 
 
 def build_backbone(
@@ -508,13 +499,7 @@ def launch(worker, handle, binding, config=None):
 
 def complete(binding, run, *, registrations=(), retry_timeout=False):
     binding.runs.append(run)
-    try:
-        binding.batch.wait(run, timeout=1200)
-    except TimeoutError:
-        if not retry_timeout or run.finalized:
-            raise
-        binding.batch.wait(run, timeout=1200)
-    binding.calls.completed = (*binding.calls.completed, run)
+    binding.calls.complete(run, retry_timeout=retry_timeout, batch=binding.batch)
     binding.calls.retire(*registrations)
     return run
 
@@ -622,7 +607,6 @@ def deploy(
     global_offset=160 * 1024 * 1024,
     config=None,
     pto_isa_root=None,
-    stage_offsets=None,
     stage_placements=None,
 ):
     descriptor = _descriptor(built)
@@ -636,7 +620,6 @@ def deploy(
         global_offset=global_offset if mixed else None,
         config=config,
         pto_isa_root=pto_isa_root or descriptor.pto_isa_root,
-        stage_offsets=stage_offsets,
         stage_placements=stage_placements,
     )
     with deployment(binding):

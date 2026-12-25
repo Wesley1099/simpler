@@ -10,8 +10,10 @@
 """Observe the resident three-layer image and apply its original final checks."""
 
 import json
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
+from time import perf_counter_ns
 from unittest.mock import patch
 
 import numpy as np
@@ -22,6 +24,7 @@ from ....common.fixed_global_regions import native_span
 from ....common.host_binding import same_span, tensor_endpoint
 from ....multilayers.l20_l24_l25 import program
 from ....operators.ffn import program as ffn_program
+from ...common import measurement
 from ...common.combine import verify_combine
 from ...common.dispatch_counts import host_counts
 from ...common.layer_outputs import (
@@ -35,7 +38,7 @@ from ...common.layer_outputs import (
 )
 from ...common.measurement import collect as measure_host
 from ...common.native_validation import read, scan_roles, verify_full_scan, verify_scan_sources
-from ...common.task_barrier import check_layer
+from ...common.task_barrier import check_chain
 from ...layers.l20_c1_full.application import candidate_pool
 from ...layers.l20_c1_full.runner import fields as l20_fields
 from . import context_1k, golden
@@ -95,6 +98,15 @@ def check(case, actual, expected):
             atol, rtol = 1e-5, 1e-4
         else:
             results[name] = dict(passed=bool(np.array_equal(value, reference)), exact=True, elements=int(value.size))
+            if not results[name]["passed"]:
+                mismatches = np.flatnonzero(value != reference)
+                sample = mismatches[:8]
+                results[name].update(
+                    mismatches=int(mismatches.size),
+                    flat_indices=sample.tolist(),
+                    actual=value.flat[sample].tolist(),
+                    expected=reference.flat[sample].tolist(),
+                )
             continue
         owners = [
             measure_owner(observed, wanted, atol=atol, rtol=rtol, max_nrms=0.008)
@@ -134,8 +146,12 @@ def verify_selection(binding, token, stripe):
 
 
 def verify_resident(binding, inputs):
-    """Check the exact views wired between the three native programs."""
+    """Check the exact views wired between layers in the shared native program."""
     l20, l24, l25 = (binding.layers[layer] for layer in (20, 24, 25))
+    assert binding.batch is l20.batch is l24.batch is l25.batch
+    assert binding.calls is l20.calls is l24.calls is l25.calls
+    for number, layer in binding.layers.items():
+        verify_combine(layer, inputs[number].remote_expert_outputs, layer.actual_roots)
     for source, target in ((l20, l24), (l24, l25)):
         operands = target.stages["front"]["hc"]["operands"]
         for name in ("x", "pre_mix"):
@@ -148,7 +164,7 @@ def verify_resident(binding, inputs):
     pages = inputs[20].index["history"][0]
     for token, group in enumerate(LI_GROUPS):
         child = 0
-        memory = binding.worker.device_memory(worker_id=child)
+        memory = binding.worker.device_memory()
         for stripe, owner in enumerate(group):
             if 0 < stripe < 10:
                 verify_selection(binding, token, stripe)
@@ -182,7 +198,8 @@ def verify_resident(binding, inputs):
             assert same_span(row["selection"], producer.outputs["selection_fa"][key])
 
 
-def _deploy_chain(worker, inputs, **kwargs):
+def _deploy_chain(worker, inputs, work, cleanup, **kwargs):
+    """Measure only native deployment, before the independent audits and rejection controls."""
     submit = worker.submit
     captures = []
 
@@ -190,26 +207,61 @@ def _deploy_chain(worker, inputs, **kwargs):
         captures.append((config.output_prefix, args))
         return submit(handle, args, config)
 
-    with patch.object(worker, "submit", side_effect=observe):
+    with (
+        measurement.collect(work, edge=True) as events,
+        patch.object(worker, "copy_from", side_effect=AssertionError("resident deployment read back Device data")),
+        patch.object(worker, "submit", side_effect=observe),
+    ):
+        start = perf_counter_ns()
         binding = program.deploy(worker, inputs, **kwargs)
-    assert len(captures) == len(binding.runs) == 3
-    for (number, layer), (prefix, args) in zip(binding.layers.items(), captures, strict=True):
-        assert tuple(layer.runs) == (layer.completion,) and layer.completion.finalized
-        assert prefix == layer.capture_prefix + "-layer"
-        capture = Path(prefix)
-        graph = json.loads((capture / "deps.json").read_text())
-        calendar = json.loads((capture / "calendar.json").read_text())
-        assert len(calendar["cores"]) == 144
-        assert 120 <= sum(bool(steps) for steps in calendar["cores"]) <= 144
-        for kernel, width in ((134, 80), (136, 80)):
-            (task,) = (stage for stage in graph["tasks"] if stage["kernel_ids"][0] == kernel)
-            assert task["block_num"] == width
-        assert sum(stage["kernel_ids"][0] == 138 for stage in graph["tasks"]) == (number != 25)
-        audit_layer_arguments(layer, args)
-        verify_combine(layer, inputs[number].remote_expert_outputs, (args,))
-    return binding
+        cleanup.callback(binding.close)
+        deploy_ns = perf_counter_ns() - start
+    assert not events.failed, events.failed
+    assert [event["op"] for event in events.attempts] == ["submit", "wait"]
+    assert all(row["end_ns"] <= events.attempts[0]["start_ns"] for row in events if row["op"] == "h2d")
+    submit_event, wait_event = events.attempts
+    assert submit_event["worker"] == id(worker)
+    assert submit_event["start_ns"] <= submit_event["end_ns"] <= wait_event["start_ns"]
+    assert submit_event["handle"] == wait_event["handle"] == id(binding.completion) and wait_event["finalized"]
+    assert binding.completion.finalized and binding.runs == (binding.completion,)
+    assert len(captures) == 1
+    prefix, args = captures[0]
+    assert prefix == binding.layers[20].capture_prefix + "-layer"
+    binding.actual_prefix = prefix
+    assert set(binding.layers) == {20, 24, 25}
+    capture = Path(prefix)
+    graph = json.loads((capture / "deps.json").read_text())
+    calendar = json.loads((capture / "calendar.json").read_text())
+    assert len(calendar["cores"]) == 144
+    assert 120 <= sum(bool(steps) for steps in calendar["cores"]) <= 144
+    assert sum(stage["kernel_ids"][0] == 138 for stage in graph["tasks"]) == 2
+    assert sum(stage["kernel_ids"][0] == 134 for stage in graph["tasks"]) == 3
+    assert sum(stage["kernel_ids"][0] == 136 for stage in graph["tasks"]) == 3
+    for number, layer in binding.layers.items():
+        assert tuple(layer.runs) == layer.calls.completed == binding.runs
+        assert layer.completion is binding.completion
+        if number != 20:
+            assert layer.resident_inputs["completion"] is binding.completion
+        layer.actual_roots = (args,)
+        audit_layer_arguments(layer, args, writes_pool=True)
+    counts = host_counts(work / "measurement.json")
+    assert counts["host_submissions"] == 1
+    assert counts["grouped"] == counts["singles"] == 0 and counts["h2d_calls"] > 0
+    submission = dict(
+        owner_instance_id=submit_event.get("owner_instance_id"),
+        run_id=submit_event.get("run_id"),
+    )
+    launch = dict(
+        deploy_ns=deploy_ns,
+        events=events.attempts,
+        counts=counts,
+        submit_to_completion_ns=wait_event["end_ns"] - submit_event["start_ns"],
+    )
+    launch.update(check_chain(binding, submission))
+    return binding, launch
 
 
+@contextmanager
 def run_with_worker(
     worker,
     case,
@@ -222,7 +274,7 @@ def run_with_worker(
     pto_isa_root=None,
     device_ids=None,
 ):
-    """Execute one original case using the caller's exclusive Worker."""
+    """Keep the chain live for controls and report Golden failures after cleanup."""
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     inputs = context_1k.make_inputs(case)
@@ -233,12 +285,15 @@ def run_with_worker(
     if config is None:
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
+    if not config.output_prefix:
         config.output_prefix = str(work / "capture")
     config.enable_dep_gen = True
-    with measure_host(work):
-        binding = _deploy_chain(
+    with ExitStack() as cleanup:
+        binding, launch = _deploy_chain(
             worker,
             inputs,
+            work,
+            cleanup,
             built=built,
             stage_placements=stage_placements,
             build_dir=work / "build",
@@ -246,15 +301,19 @@ def run_with_worker(
             pto_isa_root=pto_isa_root,
             device_ids=device_ids,
         )
-    host = host_counts(work / "measurement.json")
-    assert host["host_submissions"] == 3
-    assert host["grouped"] == host["singles"] == 0 and host["h2d_calls"] > 0
+        checks = _audit(worker, case, work, binding, launch, inputs, expected)
+        yield binding, inputs, expected
+    failed = {name: result for name, result in checks.items() if not result["passed"]}
+    if failed:
+        raise AssertionError(json.dumps(failed, indent=2))
+
+
+def _audit(worker, case, work, binding, launch, inputs, expected):
     specs = fields(binding, expected)
     actual = collect(worker, binding, expected, specs=specs)
     checks = check(case, actual, expected)
     functional = {}
     for layer, child in binding.layers.items():
-        check_layer(child, layer, combine=True)
         stage = {}
         if layer in (20, 24):
             stage["indexer"] = verify_indexer(child)
@@ -278,7 +337,8 @@ def run_with_worker(
         source_outputs=sorted(actual),
         checks=checks,
         functional=functional,
-        runs={str(layer): len(child.runs) for layer, child in binding.layers.items()},
+        runs=len(binding.runs),
+        launch=launch,
         handoffs=binding.handoffs,
         initializers=binding.initializers,
         allocations=binding.allocation_ledger,
@@ -286,7 +346,4 @@ def run_with_worker(
         next_global_offset=binding.next_global_offset,
     )
     (work / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
-    failed = {name: result for name, result in checks.items() if not result["passed"]}
-    if failed:
-        raise AssertionError(json.dumps(failed, indent=2))
-    return binding, inputs, expected, actual, specs, evidence
+    return checks

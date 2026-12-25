@@ -52,7 +52,9 @@ from simpler.task_interface import (
     ChipCallable,
     CommMarkerCleanupError,
     DataType,
+    SpmdTaskArgs,
     TaskArgs,
+    TaskCompletion,
     TensorArgType,
     WorkerType,
     _Worker,
@@ -1345,7 +1347,6 @@ class _TwoFrameLoopHarness:
         entry_off = self._entry_offset(index)
         entry = self.buf[entry_off : entry_off + worker_mod.MAILBOX_RUN_ENTRY_STRIDE]
         try:
-            struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_PROTOCOL, worker_mod._TASK_PROTOCOL_VERSION)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_RUN_ID, run_id)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_SLOT_ID, index)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_LEASE_GENERATION, generation)
@@ -1368,7 +1369,7 @@ class _TwoFrameLoopHarness:
         try:
             frame[worker_mod._OFF_TASK_CALLABLE_HASH : worker_mod._OFF_TASK_ARGS_BLOB] = self.digest
             struct.pack_into("=ii", frame, worker_mod._OFF_TASK_ARGS_BLOB, 0, 0)
-            cfg_values = [0] * 11
+            cfg_values = [0] * 8
             cfg_values[0] = chip_swimlane
             cfg_values[1] = core_swimlane
             cfg_values[2] = int(diagnostics)
@@ -1454,6 +1455,78 @@ class _TwoFrameLoopHarness:
             for payload in self._control_payloads:
                 payload.close()
                 payload.unlink()
+
+
+@pytest.mark.parametrize("padded", [False, True], ids=["exact", "16KiB"])
+@pytest.mark.parametrize("fault", ["missing", "length", "decode"])
+def test_chip_child_returns_failed_spmd_frame_before_reuse(monkeypatch, fault, padded):
+    # One scalar column with distinct values for the two logical ranks.
+    wire = struct.pack("=5I2Q", 0x53504D44, 2, 0, 1, 2, 17, 41)
+    template = SharedMemory(create=True, size=16 * 1024 if padded else len(wire))
+    harness = _TwoFrameLoopHarness()
+    ack_at_failure = []
+
+    def ack(index):
+        return _mailbox_load_u64(
+            harness.mailbox_addr + harness._entry_offset(index) + worker_mod._OFF_ENTRY_FRAME_CONSUMED_GENERATION
+        )
+
+    def record_terminal(address, value):
+        if address == harness.state_addr(0) and value == worker_mod._TASK_FAILED:
+            ack_at_failure.append((ack(0), _mailbox_load_i32(harness.frame_state_addr(0))))
+        _mailbox_store_i32(address, value)
+
+    def publish(index, name, size):
+        harness.publish(
+            index,
+            index + 1,
+            run_id=5 + index,
+            generation=11 + index,
+            frame_index=0,
+            state=_IDLE,
+            group_index=index,
+            group_size=2,
+        )
+        offset = harness._frame_offset(0)
+        struct.pack_into("=Q", harness.buf, offset + worker_mod._OFF_CALLABLE, size)
+        start = offset + worker_mod._OFF_TASK_ARGS_BLOB
+        harness.buf[start : start + worker_mod._CTRL_SHM_NAME_BYTES] = name.encode().ljust(
+            worker_mod._CTRL_SHM_NAME_BYTES, b"\0"
+        )
+        _mailbox_store_i32(harness.frame_state_addr(0), worker_mod._TASK_READY)
+
+    try:
+        assert template.buf is not None
+        template.buf[: len(wire)] = wire
+        monkeypatch.setattr(worker_mod, "_mailbox_store_i32", record_terminal)
+        if fault == "missing":
+            publish(0, template.name + "_missing", len(wire))
+            reason = b"FileNotFoundError"
+        elif fault == "length":
+            publish(0, template.name, template.size + 1)
+            reason = b"Group template length exceeds shared memory capacity"
+        else:
+            template.buf[0] ^= 1
+            publish(0, template.name, len(wire))
+            reason = b"invalid SPMD template header"
+        harness.start()
+        harness.wait_state(0, worker_mod._TASK_FAILED)
+        assert ack_at_failure == [(1, _IDLE)]
+        error = harness._entry_offset(0) + worker_mod._OFF_ENTRY_ERROR_TEXT
+        assert reason in bytes(harness.buf[error : error + MAILBOX_ERROR_MSG_SIZE])
+        assert not harness.cw.prepare_identities
+
+        template.buf[: len(wire)] = wire
+        publish(1, template.name, len(wire))
+        assert harness.cw.launched[1].wait(5.0)
+        assert (ack(0), ack(1)) == (1, 2)
+        assert harness.cw._runs[0].submission.args.scalar(0) == 41
+        harness.cw.completed[1].set()
+        harness.wait_state(1, worker_mod._TASK_DONE)
+    finally:
+        harness.close()
+        template.close()
+        template.unlink()
 
 
 def test_two_frame_stages_b_without_native_prepare_until_a_finalizes():
@@ -10093,7 +10166,6 @@ def test_a_failed_diagnostic_sidecar_write_fails_the_task_not_the_loop(tmp_path)
     # frame's header is what binds the two. Published in that order, state word last.
     entry = buf[entry_offset : entry_offset + worker_mod.MAILBOX_RUN_ENTRY_STRIDE]
     try:
-        struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_PROTOCOL, worker_mod._TASK_PROTOCOL_VERSION)
         struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_RUN_ID, 5)
         struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_SLOT_ID, 0)
         struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_LEASE_GENERATION, 11)
@@ -10112,7 +10184,7 @@ def test_a_failed_diagnostic_sidecar_write_fails_the_task_not_the_loop(tmp_path)
     try:
         frame[worker_mod._OFF_TASK_CALLABLE_HASH : worker_mod._OFF_TASK_ARGS_BLOB] = digest
         struct.pack_into("=ii", frame, worker_mod._OFF_TASK_ARGS_BLOB, 0, 0)
-        cfg_values = [0] * 11
+        cfg_values = [0] * 8
         cfg_values[0] = 4  # enable_chip_swimlane
         worker_mod._CFG_FMT.pack_into(frame, worker_mod._OFF_CONFIG, *cfg_values, str(tmp_path).encode())
         worker_mod._PIPELINE_LEASE_FMT.pack_into(frame, worker_mod._OFF_PIPELINE_LEASE, 0, 0, 11)
@@ -10297,7 +10369,7 @@ def test_peer_cancel_before_activation_preserves_owner_proof(monkeypatch, prepar
         harness.wait_state(1, worker_mod._FRAME_STAGED)
         target = next(run for run in harness.cw._runs if run.submission.slot_id == 1)
         assert (target.token is not None) is prepared
-        target_identity = next(identity for identity in uses if identity[2] == 1)
+        target_identity = next(identity for identity in uses if identity.slot_id == 1)
         _mailbox_store_i32(target.peer_cancel_address, 1)
         _mailbox_store_i32(harness.state_addr(1), worker_mod._ACTIVATE)
         harness.wait_state(1, worker_mod._TASK_FAILED)
@@ -10389,6 +10461,45 @@ def test_parent_cancel_wakes_active_cohort_staged_member_and_finishes_run(monkey
             assert terminals == ([worker_mod._TASK_FAILED], [worker_mod._TASK_FAILED])
     finally:
         release_prepare_1.set()
+
+
+@pytest.mark.parametrize("spmd", [False, True], ids=["members", "shared-template"])
+def test_open_callback_receives_group_completion_after_both_chips(spmd):
+    from uuid import uuid4
+
+    with _two_card_cohort_worker() as (first, last, orch):
+        run_id = orch._begin_run()
+        orch._scope_begin()
+        completion = TaskCompletion()
+        chip = (first.digest, "CHIP_CALLABLE", "LOCAL_CHIP")
+        if spmd:
+            plan = SpmdTaskArgs()
+            plan.add_scalar([17, 41])
+            group, _ = plan._local_group([0, 1], [], uuid4().hex, None)
+            orch.submit_local_spmd(*chip, group, CallConfig(), [], completion=completion)
+        else:
+            members = [TaskArgs(), TaskArgs()]
+            for args, value in zip(members, (17, 41)):
+                args.add_scalar(value)
+            orch.submit_next_level_group(*chip, members, CallConfig(), [0, 1], completion=completion)
+        orch._scope_end()
+        try:
+            for harness, expected in ((first, 17), (last, 41)):
+                assert harness.cw.launched[0].wait(5.0)
+                assert harness.cw._runs[0].submission.args.scalar(0) == expected
+            first.cw.completed[0].set()
+            assert first.cw.finalized[0].wait(5.0)
+            assert not completion.wait(0)
+            last.cw.completed[0].set()
+            assert completion.wait(5.0)
+            assert last.cw.finalized[0].is_set()
+        finally:
+            first.cw.completed[0].set()
+            last.cw.completed[0].set()
+            orch._close_run_submission(run_id)
+            assert orch._wait_run_for(run_id, 5.0)
+            orch._release_run(run_id)
+        assert completion.done
 
 
 def test_two_card_mailbox_open_callback_receives_worker0_reply_before_returning():

@@ -74,6 +74,7 @@
 #include "host/raii_scope_guard.h"
 #include "native_storage.h"
 #include "native_submission_bind.h"
+#include "common/acl_hal_device.h"
 #include "common/host_span_names.h"
 #include "common/host_span_scope.h"
 #include "common/log_clock.h"
@@ -87,6 +88,31 @@
 #include "tensor.h"
 
 namespace nb = nanobind;
+
+struct PyChipCallable {
+    std::vector<uint8_t> buffer_;
+    const ChipCallable &get() const { return *reinterpret_cast<const ChipCallable *>(buffer_.data()); }
+};
+
+// A concurrent append under the GIL forks the plan while native readers
+// still own a snapshot. Uncontended submissions share the descriptor storage.
+struct SpmdTaskArgsBuilder {
+    std::shared_ptr<SpmdTaskArgs> plan = std::make_shared<SpmdTaskArgs>();
+
+    std::optional<LocalSpmdGroup> prepare_local(
+        std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts, std::string token, const PyChipCallable *chip,
+        const LocalSpmdGroup::HostVisitor &visit_host
+    ) const {
+        return LocalSpmdGroup::prepare_snapshot(
+            plan, std::move(workers), std::move(contexts), std::move(token), chip ? &chip->get() : nullptr, visit_host
+        );
+    }
+
+    SpmdTaskArgs &edit() {
+        if (!plan.unique()) plan = std::make_shared<SpmdTaskArgs>(*plan);
+        return *plan;
+    }
+};
 
 namespace {
 
@@ -2274,19 +2300,8 @@ Tensor index_tensor(const Tensor &src, nb::handle key) {
     return out;
 }
 
-// A concurrent append under the GIL forks the plan while native readers
-// still own a snapshot. Uncontended submissions share the descriptor storage.
-struct PySpmdTaskArgs {
-    std::shared_ptr<SpmdTaskArgs> plan = std::make_shared<SpmdTaskArgs>();
-
-    SpmdTaskArgs &edit() {
-        if (!plan.unique()) plan = std::make_shared<SpmdTaskArgs>(*plan);
-        return *plan;
-    }
-};
-
 void add_spmd_tensor(
-    PySpmdTaskArgs &self, nb::handle tensor, TensorArgType tag, nb::handle shape, nb::handle strides,
+    SpmdTaskArgsBuilder &self, nb::handle tensor, TensorArgType tag, nb::handle shape, nb::handle strides,
     int64_t offset_bytes, int64_t rank_stride_bytes, std::optional<TensorTransfer> transfer, std::string name
 ) {
     if (shape.is_none() != strides.is_none()) {
@@ -2579,7 +2594,7 @@ uint64_t encode_scalar(nb::handle value) {
     throw std::invalid_argument("add_scalar: value must be int, float, bool, or a ctypes scalar");
 }
 
-void add_spmd_scalar(PySpmdTaskArgs &self, nb::handle value) {
+void add_spmd_scalar(SpmdTaskArgsBuilder &self, nb::handle value) {
     if (!nb::isinstance<nb::list>(value) && !nb::isinstance<nb::tuple>(value)) {
         const auto bits = encode_scalar(value);
         self.edit().scalars.emplace_back(bits);
@@ -2637,6 +2652,28 @@ struct ProvenanceTable {
         return -1;
     }
 
+    bool include(const BufferDescriptor &d, int32_t worker, const RunBufferUses &run, RunBufferUses &pending) const {
+        bool domain_member = false;
+        if (check(d, worker, domain_member) >= 0) return false;
+        // Recheck domain readiness even if the backing already belongs to this run.
+        if (domain_member || static_cast<BackendKind>(d.backend_kind) == BackendKind::REMOTE_SIDECAR ||
+            !run.contains(d.identity))
+            pending.ids.insert(d.identity);
+        return true;
+    }
+
+    std::optional<RunBufferUses> check_spmd(const LocalSpmdGroup &group, const RunBufferUses &run) const {
+        RunBufferUses pending;
+        const auto &targets = group.targets();
+        for (size_t rank = 0; rank < targets.size(); ++rank) {
+            for (const auto &column : group.snapshot().tensors) {
+                const auto &source = column.sources[column.per_rank ? rank : 0];
+                if (!include(source.buffer, targets[rank], run, pending)) return std::nullopt;
+            }
+        }
+        return pending;
+    }
+
     std::optional<RunBufferUses>
     check_group(const nb::list &members, const std::vector<int32_t> &workers, const RunBufferUses &run) const {
         if (workers.size() != members.size())
@@ -2647,13 +2684,7 @@ struct ProvenanceTable {
             const auto &args = nb::cast<const TaskArgs &>(member);
             for (int32_t i = 0; i < args.tensor_count(); ++i) {
                 const auto &d = args.tensor(i).buffer;
-                bool domain_member = false;
-                if (check(d, workers[rank], domain_member) >= 0) return std::nullopt;
-                // Domain readiness and request ownership are checked at every
-                // use. Sidecar references have their own authorization path.
-                if (domain_member || static_cast<BackendKind>(d.backend_kind) == BackendKind::REMOTE_SIDECAR ||
-                    !run.contains(d.identity))
-                    pending.ids.insert(d.identity);
+                if (!include(d, workers[rank], run, pending)) return std::nullopt;
             }
             ++rank;
         }
@@ -2845,6 +2876,13 @@ NB_MODULE(_task_interface, m) {
             return simpler::host_trace::enabled();
         },
         "Return whether this extension currently emits TIMING-level host spans."
+    );
+    m.def(
+        "_driver_visible_device_id",
+        [](int64_t logical_id) {
+            return pto::try_acl_to_hal_device_id(logical_id, /*report=*/false);
+        },
+        "Map an ACL index without opening a device. Return None if the visible list cannot resolve it."
     );
     m.def(
         "_monotonic_now_ns",
@@ -3566,7 +3604,24 @@ NB_MODULE(_task_interface, m) {
         return named;
     });
 
-    nb::class_<PySpmdTaskArgs>(m, "SpmdTaskArgs")
+    nb::class_<LocalSpmdGroup>(m, "_LocalSpmdGroup");
+    nb::class_<SpmdTaskArgsBuilder>(m, "SpmdTaskArgs")
+        .def(
+            "_local_group",
+            [](const SpmdTaskArgsBuilder &self, std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts,
+               std::string token, const PyChipCallable *chip) -> nb::object {
+                nb::list host;
+                auto group = self.prepare_local(
+                    std::move(workers), std::move(contexts), std::move(token), chip,
+                    [&](size_t rank, size_t i, const BufferDescriptor &source) {
+                        host.append(nb::make_tuple(rank, i, nb::cast(source, nb::rv_policy::copy)));
+                    }
+                );
+                if (!group) return nb::none();
+                return nb::make_tuple(std::move(*group), host);
+            },
+            nb::arg("workers"), nb::arg("contexts"), nb::arg("token"), nb::arg("chip").none()
+        )
         .def(nb::init<>())
         .def(
             "add_tensor", &add_spmd_tensor, nb::arg("tensor"), nb::arg("tag") = TensorArgType::INPUT, nb::kw_only(),
@@ -3581,19 +3636,19 @@ NB_MODULE(_task_interface, m) {
         )
         .def(
             "_add_domain_index",
-            [](PySpmdTaskArgs &self, size_t index) {
+            [](SpmdTaskArgsBuilder &self, size_t index) {
                 self.edit().scalars.emplace_back(SpmdTaskArgs::DomainIndex{index});
             }
         )
         .def(
             "_snapshot",
-            [](const PySpmdTaskArgs &self) {
+            [](const SpmdTaskArgsBuilder &self) {
                 return self;
             }
         )
         .def(
             "_domain_slots",
-            [](const PySpmdTaskArgs &self) {
+            [](const SpmdTaskArgsBuilder &self) {
                 std::vector<std::pair<size_t, size_t>> slots;
                 const auto &scalars = self.plan->scalars;
                 for (size_t i = 0; i < scalars.size(); ++i) {
@@ -3606,20 +3661,20 @@ NB_MODULE(_task_interface, m) {
         )
         .def(
             "_tensor_name",
-            [](const PySpmdTaskArgs &self, size_t index) {
+            [](const SpmdTaskArgsBuilder &self, size_t index) {
                 return self.plan->tensors.at(index).name;
             }
         )
         .def(
             "add_dep",
-            [](PySpmdTaskArgs &self, nb::args deps) {
+            [](SpmdTaskArgsBuilder &self, nb::args deps) {
                 add_dependencies(self.edit().dependencies, deps, true);
             },
             "Retain each producer until group completion."
         )
         .def(
             "add_dep_wait",
-            [](PySpmdTaskArgs &self, nb::args deps) {
+            [](SpmdTaskArgsBuilder &self, nb::args deps) {
                 add_dependencies(self.edit().dependencies, deps, false);
             },
             "Add ordering dependencies on producers."
@@ -3628,7 +3683,7 @@ NB_MODULE(_task_interface, m) {
     nb::class_<SpmdExpander>(m, "_SpmdExpander")
         .def(nb::init<>())
         .def(
-            "expand", [](SpmdExpander &pool, const PySpmdTaskArgs &args, const std::vector<int32_t> &workers,
+            "expand", [](SpmdExpander &pool, const SpmdTaskArgsBuilder &args, const std::vector<int32_t> &workers,
                          const SpmdTaskArgs::Contexts &contexts) {
                 const std::shared_ptr<const SpmdTaskArgs> snapshot = args.plan;
                 nb::gil_scoped_release release;
@@ -4043,6 +4098,7 @@ NB_MODULE(_task_interface, m) {
             nb::arg("members"), "Return a frozenset of all Buffer identities in the group without validating targets."
         )
 
+        .def("_check_spmd", &ProvenanceTable::check_spmd)
         .def(
             "_check_group", &ProvenanceTable::check_group, nb::arg("members"), nb::arg("workers"), nb::arg("run"),
             "Return new and domain identities for a valid group, or None for per-member diagnostics."
@@ -4070,6 +4126,8 @@ NB_MODULE(_task_interface, m) {
         .value("IN", ArgDirection::IN)
         .value("OUT", ArgDirection::OUT)
         .value("INOUT", ArgDirection::INOUT);
+
+    m.def("_host_access_permits", &host_access_permits);
 
     m.def(
         "arg_direction_name",
@@ -4168,12 +4226,6 @@ NB_MODULE(_task_interface, m) {
             return os.str();
         });
 
-    // --- PyChipCallable wrapper ---
-    struct PyChipCallable {
-        std::vector<uint8_t> buffer_;
-        const ChipCallable &get() const { return *reinterpret_cast<const ChipCallable *>(buffer_.data()); }
-    };
-
     nb::class_<PyChipCallable>(m, "ChipCallable")
         .def_prop_ro_static(
             "MAX_CHILDREN",
@@ -4248,12 +4300,6 @@ NB_MODULE(_task_interface, m) {
                 auto copy = self;
                 reinterpret_cast<ChipCallable *>(copy.buffer_.data())->disable_calendar_pgo();
                 return copy;
-            }
-        )
-        .def(
-            "calendar_pgo_disabled",
-            [](const PyChipCallable &self) {
-                return self.get().calendar_pgo_disabled();
             }
         )
 
@@ -4475,28 +4521,17 @@ NB_MODULE(_task_interface, m) {
     nb::class_<RuntimeEnv>(m, "RuntimeEnv")
         .def(
             "__init__",
-            [set_ring_values](RuntimeEnv *self, nb::handle window, nb::handle heap, nb::handle deps, bool sdma_cmo) {
+            [set_ring_values](RuntimeEnv *self, nb::handle window, nb::handle heap, nb::handle deps) {
                 RuntimeEnv env{};
                 set_ring_values(env.ring_task_window, window, "ring_task_window");
                 set_ring_values(env.ring_heap, heap, "ring_heap");
                 set_ring_values(env.ring_dep_pool, deps, "ring_dep_pool");
-                env.sdma_cmo = sdma_cmo;
                 new (self) RuntimeEnv(env);
             },
-            nb::kw_only(), nb::arg("ring_task_window") = 0, nb::arg("ring_heap") = 0, nb::arg("ring_dep_pool") = 0,
-            nb::arg("sdma_cmo") = false
+            nb::kw_only(), nb::arg("ring_task_window") = 0, nb::arg("ring_heap") = 0, nb::arg("ring_dep_pool") = 0
         )
         .def(nb::init<const RuntimeEnv &>())
         .def("validate", &RuntimeEnv::validate)
-        .def_prop_rw(
-            "sdma_cmo",
-            [](const RuntimeEnv &self) {
-                return self.sdma_cmo != 0;
-            },
-            [](RuntimeEnv &self, bool value) {
-                self.sdma_cmo = value;
-            }
-        )
         .def_prop_rw(
             "ring_task_window",
             [get_ring_values](const RuntimeEnv &self) {
@@ -4530,7 +4565,6 @@ NB_MODULE(_task_interface, m) {
             append_ring_values(os, "ring_task_window", false, self.ring_task_window);
             append_ring_values(os, "ring_heap", true, self.ring_heap);
             append_ring_values(os, "ring_dep_pool", true, self.ring_dep_pool);
-            if (self.sdma_cmo) os << ", sdma_cmo=True";
             os << ")";
             return os.str();
         });
@@ -4607,36 +4641,6 @@ NB_MODULE(_task_interface, m) {
             },
             "A5 and A6 HBG training on calendar cache misses: 0/'default' trains both scopes, "
             "1/'graph_only' trains Graphs, 2/'disabled' caches static plans. All modes reuse cached plans."
-        )
-        .def_prop_rw(
-            "outer_calendar_hash",
-            [](const CallConfig &c) -> std::optional<uint64_t> {
-                if (!c.outer_calendar_hash_set()) return std::nullopt;
-                return c.outer_calendar_hash;
-            },
-            [](CallConfig &c, nb::object v) {
-                if (v.is_none()) {
-                    c.clear_outer_calendar_hash();
-                    return;
-                }
-                if (PyBool_Check(v.ptr())) {
-                    throw std::invalid_argument("outer_calendar_hash: expected uint64 or None, not bool");
-                }
-                if (!PyIndex_Check(v.ptr())) {
-                    throw nb::type_error("outer_calendar_hash: expected int or None");
-                }
-                nb::object index_obj = nb::steal(PyNumber_Index(v.ptr()));
-                if (!index_obj.is_valid()) {
-                    throw nb::python_error();
-                }
-                unsigned long long raw = PyLong_AsUnsignedLongLong(index_obj.ptr());
-                if (PyErr_Occurred()) {
-                    PyErr_Clear();
-                    throw std::invalid_argument("outer_calendar_hash: must be in [0, 2**64 - 1]");
-                }
-                c.set_outer_calendar_hash(static_cast<uint64_t>(raw));
-            },
-            nb::for_setter(nb::arg("value").none()), "Top-level HBG calendar bucket key (uint64 or None when unset)."
         )
         // Accepts the mode's name ("off" / "partial" / "hybrid" / "full"), a
         // Python bool (`True` == "partial", the mode a bare `--dump-args`
@@ -4730,9 +4734,6 @@ NB_MODULE(_task_interface, m) {
                << ", enable_scope_stats=" << (self.enable_scope_stats ? "True" : "False");
             if (self.calendar_pgo_mode != CallConfig::kCalendarPgoDefault) {
                 os << ", calendar_pgo_mode=" << self.calendar_pgo_mode;
-            }
-            if (self.outer_calendar_hash_set()) {
-                os << ", outer_calendar_hash=" << self.outer_calendar_hash;
             }
             if (self.output_prefix_set()) {
                 os << ", output_prefix='" << self.output_prefix << "'";
@@ -4873,8 +4874,8 @@ NB_MODULE(_task_interface, m) {
             // ChipWorker cross-thread-safe: init/finalize still run on the owning
             // thread (enforced by Worker.close()).
             nb::call_guard<nb::gil_scoped_release>(),
-            "Bind the runtime library and attach to device_id. Ring capacities and the A5 CMO request "
-            "are fixed for the lifetime of this worker. "
+            "Bind the runtime library and attach to device_id. The runtime_env capacity "
+            "is fixed for the lifetime of this worker. "
             "Owned A2/A3 and A5 program contexts provision SDMA during initialization. "
             "borrowed_context_generation selects the already-current caller RTS context; it must be nonzero. "
             "The caller keeps that context current and alive through successful finalize. Failed rollback "
@@ -5652,6 +5653,11 @@ NB_MODULE(_task_interface, m) {
         "The caller retains the validated registration and backing through execution. "
         "The byte offset is applied once, and strided views retain their geometry."
     );
+
+    m.def("_read_spmd_member", [](nb::handle data, size_t rank, size_t count) {
+        PyBufferView view(data);
+        return read_spmd_member(static_cast<const uint8_t *>(view.data()), view.size(), rank, count);
+    });
 
     m.def(
         "read_args_from_blob",

@@ -24,9 +24,8 @@ from tests.st.wse.host_build_graph.dsv41.operators.wo_projection import program 
 
 from ....common.topology import FA_GROUPS, physical_core_id
 from ...common.graph_dependencies import assert_front_branch_independence
-from ...common.layer_outputs import audit_layer_arguments, collect
+from ...common.layer_outputs import audit_layer_arguments, check, collect
 from .. import context
-from . import golden
 
 
 def audit_launch(binding, arguments):
@@ -121,7 +120,7 @@ def run_case(case, work, *, platform, device_id, chip_level=0):
                 for name, value in expected.items()
             }
             actual = collect(worker, binding, expected, specs=specs)
-            checks = golden.check(actual, expected)
+            checks = check(actual, expected)
             check_graphs(work, engram="engram_y" in expected)
             evidence = dict(
                 layer=inputs.options["layer"],

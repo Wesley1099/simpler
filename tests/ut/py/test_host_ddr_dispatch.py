@@ -21,9 +21,9 @@ from simpler.host_ddr_l3 import ChildHostMappings, _decode
 from simpler.orchestrator import Orchestrator
 from simpler.task_interface import (
     ArgDirection,
-    CallConfig,
     ChipCallable,
     DataType,
+    SpmdTaskArgs,
     TaskArgs,
     TensorTransfer,
     _materialize_chip_task_args,
@@ -42,6 +42,11 @@ def l3(monkeypatch):
     worker = Worker(level=3, device_ids=[0, 1], platform="a5", runtime="tensormap_and_ringbuffer", num_sub_workers=0)
     handle = worker.register(
         ChipCallable.build(signature=[ArgDirection.IN], func_name="read", binary=b"x", children=[])
+    )
+    successor_handle = worker.register(
+        ChipCallable.build(
+            signature=[ArgDirection.IN, ArgDirection.IN], func_name="read_pair", binary=b"y", children=[]
+        )
     )
     worker._lifecycle = _Lifecycle.READY
     worker._chip_shms = [None, None]
@@ -72,9 +77,10 @@ def l3(monkeypatch):
     native_orch = MagicMock()
     run_ids = itertools.count(1)
 
-    def begin_run(hold_activation=False, enqueue_before_success=False):
+    def begin_run(hold_activation=False, enqueue_before_success=False, predecessor_callback=None):
         assert not hold_activation
         assert not enqueue_before_success
+        assert predecessor_callback is None
         return next(run_ids)
 
     native_orch._begin_run.side_effect = begin_run
@@ -150,6 +156,7 @@ def l3(monkeypatch):
         events=events,
         local_args=local_args,
         handle=handle,
+        successor_handle=successor_handle,
     )
     yield state
     for chip, child in zip(chips, children, strict=True):
@@ -170,6 +177,43 @@ def dispatch_both(l3):
         orch.submit_next_level_group(l3.handle, [_args(l3.native)] * 2, config, workers=[0, 1])
 
     return callback
+
+
+@pytest.mark.parametrize("transfer", [TensorTransfer.NONE, TensorTransfer.H2D, TensorTransfer.MAP])
+def test_tmr_spmd_uses_member_dispatch_only_for_owned_host_mappings(l3, transfer):
+    worker = l3.worker
+    l3.transport.malloc.side_effect = (0x10000, 0x20000)
+    memories = [worker.device_memory(worker_id=rank) for rank in range(2)]
+    buffers = [memory.malloc(64) for memory in memories]
+    device = SpmdTaskArgs()
+    device.add_tensor([buf.tensor((4,), DataType.INT32) for buf in buffers])
+    scalar = SpmdTaskArgs()
+    scalar.add_scalar([1, 2])
+    host = SpmdTaskArgs()
+    host.add_tensor(l3.native, transfer=transfer)
+
+    def callback(orch, _outer, config):
+        assert worker._host_group_mappings is not None
+        with pytest.raises(ValueError, match="expected worker 1"):
+            orch.submit_next_level_group(l3.handle, device, config, workers=[1, 0])
+        orch.submit_next_level_group(l3.handle, device, config, workers=[0, 1])
+        orch.submit_next_level_group(l3.handle, scalar, config, workers=[0, 1])
+        assert l3.native_orch.submit_local_spmd.call_count == 2
+        l3.native_orch.submit_next_level_group.assert_not_called()
+        orch.submit_next_level_group(l3.handle, host, config, workers=[0, 1])
+
+    pending = worker.submit(worker.register(callback, kind="orch"), TaskArgs())
+    l3.native_orch.submit_next_level_group.assert_called_once()
+    assert all(chip._map_host_ddr.called == (transfer == TensorTransfer.MAP) for chip in l3.chips)
+    with pytest.raises(RuntimeError, match="in-flight"):
+        memories[1].free(buffers[1])
+    with pytest.raises(RuntimeError, match="in-flight"):
+        worker.release_buffer(l3.table)
+    pending.wait()
+    for memory, buf in zip(memories, buffers, strict=True):
+        memory.free(buf)
+    worker.release_buffer(l3.table)
+    assert l3.table.closed and l3.table.unlinked
 
 
 @pytest.mark.parametrize(("platform", "outer_none"), [("a5", False), ("a5", True), ("a2a3", False)])
@@ -258,7 +302,7 @@ def test_failed_run_releases_only_proven_successor_buffers(l3, monkeypatch, succ
         raise RuntimeError(message.decode())
 
     def submit_successor(orch, _outer, config):
-        orch.submit_next_level(l3.handle, successor_args, config, worker=0)
+        orch.submit_next_level(l3.successor_handle, successor_args, config, worker=0)
 
     def submit_first(orch, outer, config):
         orch.submit_next_level(l3.handle, _args(l3.native), config, worker=0)
@@ -502,9 +546,7 @@ def test_raw_close_in_callback_refuses_without_poisoning_mapping(l3):
 def test_unsupported_l3_child_map_is_refused_before_dispatch(l3, platform, runtime):
     l3.worker._config["platform"] = platform
     l3.worker._config["runtime"] = runtime
-    config = CallConfig()
-    config.outer_calendar_hash = 0
     with pytest.raises(RuntimeError, match="L3 MAP requires"):
-        l3.worker.submit(l3.worker.register(dispatch_both(l3), kind="orch"), TaskArgs(), config)
+        l3.worker.submit(l3.worker.register(dispatch_both(l3), kind="orch"), TaskArgs())
     l3.native_orch.submit_next_level_group.assert_not_called()
     l3.transport.control_payload.assert_not_called()

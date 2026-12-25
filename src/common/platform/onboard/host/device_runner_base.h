@@ -99,7 +99,6 @@
 #include "host/pmu_collector.h"
 #include "host/queued_stream_waits.h"
 #include "host/queued_wait_discharge.h"
-#include "host/run_boundary_marks.h"
 #include "host/run_progress.h"
 #include "host/run_resource_slots.h"
 #include "host/run_stream_pair.h"
@@ -207,18 +206,6 @@ public:
      * than folding it into the answer.
      */
     int predecessor_boundary_unfired(const NativeRunJoin &join, bool *unfired) const;
-
-    /**
-     * Whether every stream that could have recorded a boundary marker is proven retired.
-     *
-     * Asked at teardown, immediately before the markers would be destroyed: a stream that kept
-     * its handle because its own destroy failed may still hold a queued record naming one of
-     * them, and destroying an event in that state is the one thing the markers must not do. A
-     * subclass that records markers answers from the pair it recorded them on; one that records
-     * none has nothing to wait for. This is not about the bootstrap stream pair, which records no
-     * markers and is destroyed later in the same teardown.
-     */
-    virtual bool marker_recording_streams_retired() const { return true; }
 
     /**
      * One successor's ordering observation, belonging to an exact pair.
@@ -1065,7 +1052,7 @@ public:
      *
      * @return 0 on success, error code on failure.
      */
-    int ensure_device_initialized(bool sdma_cmo = false);
+    int ensure_device_initialized();
 
     /**
      * Print handshake results from device. Reads the per-core
@@ -1342,7 +1329,6 @@ public:
     std::shared_ptr<void>
     acquire_callable_host_state(int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory);
     void disable_calendar_pgo() { calendar_pgo_disabled_ = true; }
-    bool is_calendar_pgo_disabled(int32_t callable_id) const;
 
     /**
      * True iff `callable_id` has registered state staged via
@@ -1611,7 +1597,6 @@ public:
             joinable_boundary(other.joinable_boundary),
             join(other.join),
             device_progress(std::move(other.device_progress)),
-            boundary_marks(std::exchange(other.boundary_marks, {})),
             join_admitted_logged(other.join_admitted_logged.load(std::memory_order_relaxed)),
             join_declined_logged(other.join_declined_logged.load(std::memory_order_relaxed)),
             boundary_completion(std::exchange(other.boundary_completion, RunCompletionFence::Completion::Pending)),
@@ -1701,7 +1686,6 @@ public:
          */
         NativeRunJoin join{};
         RunProgress device_progress{};
-        RunBoundaryMarks::Recording boundary_marks{};
         mutable std::atomic<bool> join_admitted_logged{false};
         mutable std::atomic<bool> join_declined_logged{false};
         // The last event observation survives fence retirement. Stream sync can prove last use independently.
@@ -1715,10 +1699,6 @@ public:
         std::shared_ptr<CalendarFaultWatch> aicpu_fault_watch;
         int aicpu_fault_sdk_rc{0};
     };
-
-    // Passive timestamps are recorded and read while this execution still holds its slot.
-    int mark_run_boundary(RunBoundaryMarks::Position position, PreparedExecution &prepared, void *stream);
-    RunBoundaryMarks::Mark run_boundary_mark(RunBoundaryMarks::Position position, PreparedExecution &prepared);
 
     virtual bool supports_execution_gate() const { return false; }
     virtual int bind_execution_gate(PreparedExecution &) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
@@ -2250,11 +2230,11 @@ protected:
     /**
      * Program-mode initialization: attach the calling thread, create persistent
      * streams, query core limits, register the AICPU runtime, provision DMA,
-     * complete AICPU initialization, then warm DMA. Executor and dispatcher
-     * binaries must be installed first. The initial sdma_cmo request selects
-     * the private queues. Subsequent calls reuse the provisioned workspaces.
+     * complete AICPU initialization, then warm DMA. Resources are reused on
+     * subsequent calls. Executor and dispatcher binaries must
+     * already be installed on the runner.
      */
-    int initialize_program_device(bool sdma_cmo);
+    int initialize_program_device();
 
     /**
      * Kernel-mode validation: require dispatch admission, AICPU registration
@@ -2401,9 +2381,9 @@ protected:
      * Provision supported Worker workspaces once before AICPU init.
      * finalize_common() releases the owner on normal close.
      *
-     * @return 0 on success, nonzero on failure.
+     * @return 0 on success, nonzero on provisioning or channel query failure.
      */
-    int ensure_dma_workspace_provisioned(bool sdma_cmo);
+    int ensure_dma_workspace_provisioned();
 
     /**
      * Walk the SDMA control path once after AICPU initialization publishes
@@ -2994,7 +2974,7 @@ protected:
     // finalize_device. It makes an auto-ID scan and its claim atomic against
     // an explicit-ID claim of the same slot; runs, initialization and destroy
     // are serialized by their callers instead.
-    mutable std::mutex callable_registration_mu_;
+    std::mutex callable_registration_mu_;
     bool calendar_pgo_disabled_{false};
     uint64_t next_callable_generation_{1};
     // Opaque provider handle from dma_workspace_provision(), owned for the
@@ -3006,6 +2986,7 @@ protected:
     // A5 HBG publishes them in PercounterControl. TMR and A2/A3 HBG use
     // each core's GlobalContext. Unprovisioned slots stay zero.
     uint64_t dma_workspace_addr_[DMA_WORKSPACE_KIND_COUNT]{};
+    uint32_t sdma_channel_count_{0};
     // The optional warmup ELF is released after the first successful warmup.
     bool sdma_warmed_{false};
     std::vector<uint8_t> sdma_warmup_binary_;
@@ -3352,7 +3333,6 @@ protected:
         RunResourceSlots<HostPhaseRunState>::Storage host_phase_runs;
         RunResourceSlots<RunResourceCost>::Storage run_resource_costs;
         QueuedStreamWaits::Storage queued_waits;
-        RunBoundaryMarks::Storage boundary_marks;
         ArchRunResourceStaging arch;
     };
 
@@ -3383,11 +3363,6 @@ protected:
     // the entry has to be reachable from the predecessor's drain, which is the
     // side that must not release anything while the wait is live.
     std::unique_ptr<QueuedStreamWaits> queued_waits_;
-
-    // Passive device-timestamp markers at two stream positions the fences bracket. Separate
-    // handles with a separate creation flag, because a timestamp needs a capability the
-    // completion flag does not promise and the fence contract must not change to borrow it.
-    std::unique_ptr<RunBoundaryMarks> boundary_marks_;
 
     // What this runner's finalize() observed about its own device teardown.
     // Outlives nothing: `copy_teardown_report` must be called while the runner

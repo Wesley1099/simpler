@@ -76,14 +76,13 @@ struct OuterCalendarLookup {
     bool shapes_valid{true};
     std::optional<OuterSeedBuild> builder;
 
-    int acquire(const HostApi &api, int32_t callable_id) {
+    int acquire(const HostApi &api, int32_t callable_id, std::optional<uint64_t> key) {
         cache = std::static_pointer_cast<CalendarCache>(
             api.acquire_callable_host_state(callable_id, CallableHostStateKind::CalendarCache, make_calendar_cache)
         );
-        const auto key = api.outer_calendar_hash();
         if (cache && !key) {
             LOG_ERROR(
-                "A5 HBG calendar: CallConfig.outer_calendar_hash must be set when outer Calendar caching is enabled"
+                "A5 HBG calendar: rt_set_outer_calendar_hash must be called when outer Calendar caching is enabled"
             );
             return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         }
@@ -304,6 +303,7 @@ inline int checked_urma_bindings_layout(
 
 struct HostPreparePlan : RetainedHostPrepareState {
     std::vector<simpler::hbg::IndirectTensorUse> indirect_inputs;
+    std::optional<uint64_t> outer_calendar_hash;
     simpler::hbg::CalendarCostProfile calendar_costs;
     simpler::hbg::CalendarContract calendar_contract;
     sm_layout::SegmentOffsets device_segments{};
@@ -386,7 +386,7 @@ struct PublishCalendarScratch {
         next_upload.lanes.clear();
         upload = std::move(next_upload);
         CalendarImage next_image;
-        next_image.body_bases.swap(calendar.body_bases);
+        next_image.instances.swap(calendar.instances);
         calendar = std::move(next_image);
         calendar_events.clear();
         if (edges.capacity()) std::vector<int32_t>().swap(edges);
@@ -998,7 +998,7 @@ inline int publish_calendar_state(
     external.graph_storage_count = task_count;
     external.callable_table = runtime->callable_entry_table_addr();
     external.callable_count = static_cast<uint64_t>(runtime->callable_table_len());
-    if (!build_tables(ordinary.sinks, layout, host_base, external, graph_plan, calendar.body_bases, host_profiling)) {
+    if (!build_tables(ordinary.sinks, layout, host_base, external, graph_plan, calendar.instances, host_profiling)) {
         LOG_ERROR("A5 calendar: failed to build scheduler metadata");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -1181,7 +1181,6 @@ inline int publish_calendar_state(
             launch->workspace_bytes = allocation_size;
             launch->async_groups_offset = layout.async_groups_offset;
             launch->async_entries_offset = layout.async_entries_offset;
-            launch->sdma_guards_offset = layout.sdma_guards_offset;
             launch->argument_base_field = control->argument_base_field;
             launch->mix_task_count = control->mix_task_count;
             std::copy_n(control->max_sync_blocks, 3, launch->max_sync_blocks);
@@ -1226,15 +1225,17 @@ inline int publish_calendar_state(
             "A5 calendar: completion_barriers=%u has_deferred_tasks=%u exclusive_urma_tasks=%u",
             calendar_header.barrier_count, calendar_header.has_deferred_tasks, calendar.exclusive_urma_task_count
         );
-        const auto &fusion_counts = calendar.fusion_counts;
-        const size_t fused = size_t{fusion_counts[2]} + fusion_counts[3] + fusion_counts[4];
-        LOG_INFO(
-            "A5 calendar: ranges=%u phases=%zu graph_invocations=%zu counters=%u boundaries=%u fanin_slots=%u "
-            "fused_fanins=%zu fused_2=%u fused_3=%u fused_4=%u source_bytes=%u execution_bytes=%u",
-            calendar.active_slices, selected.size(), graph.invocations.size(), calendar_header.notify_slots_count,
-            calendar_header.boundary_count, calendar.fanin_slots, fused, fusion_counts[2], fusion_counts[3],
-            fusion_counts[4], calendar_header.source_bytes, calendar_header.execution_bytes
-        );
+        if (log_cache_events) {
+            const auto &fusion_counts = calendar.fusion_counts;
+            const size_t fused = size_t{fusion_counts[2]} + fusion_counts[3] + fusion_counts[4];
+            LOG_INFO(
+                "A5 calendar: ranges=%u phases=%zu graph_invocations=%zu counters=%u boundaries=%u fanin_slots=%u "
+                "fused_fanins=%zu fused_2=%u fused_3=%u fused_4=%u source_bytes=%u execution_bytes=%u",
+                calendar.active_slices, selected.size(), graph.invocations.size(), calendar_header.notify_slots_count,
+                calendar_header.boundary_count, calendar.fanin_slots, fused, fusion_counts[2], fusion_counts[3],
+                fusion_counts[4], calendar_header.source_bytes, calendar_header.execution_bytes
+            );
+        }
         if (collect_sample) {
             runtime->on_pending_execution_complete(
                 [sample_owner = std::move(sample_owner), outer_training = std::move(outer_training),
@@ -1278,7 +1279,7 @@ inline int publish_calendar_state(
     }
     retain_profile_state(
         runtime, api, device_profiling, device_state, layout, outer->fold.removed, inline_completed_task_ids,
-        graph.invocations, calendar_hints, calendar, graph_plan
+        calendar_hints, calendar
     );
     runtime->publish_scheduler_bootstrap(
         SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, device_base + layout.control_offset, lifecycle_notify,

@@ -1170,7 +1170,7 @@ int simpler_init(
     // cached rtFuncHandle on LoadAicpuOp and the preinstall file both live until
     // ~DeviceRunner.
     try {
-        rc = runner->ensure_device_initialized(env.sdma_cmo != 0);
+        rc = runner->ensure_device_initialized();
         if (rc == 0 && runtime_initialize_worker) {
             const HostApi api(runner, 0, 0, &g_host_api_ops);
             rc = runtime_initialize_worker(&api, layout.get());
@@ -1527,44 +1527,6 @@ native_run_context(DeviceContextHandle ctx, RuntimeHandle runtime, const char *o
         return nullptr;
     }
     return state;
-}
-
-/**
- * Publish one run's passive device-boundary times onto the host trace.
- *
- * A sibling of the device-wall span, on its own attribute budget and under the same non-diagnostic
- * capture gate, because it answers the question that wall cannot: the wall brackets
- * `aicpu_execute`, which returns at the AICore handshake, while `WholeOperatorEnd` is taken behind
- * the wait on this run's own AICore boundary and so is an instant at which its AICore kernel had
- * returned.
- *
- * Both values are `aclrtEventGetTimestamp` readings — "syscnt when event recorded", the device's
- * own counter — so a successor's `aic_start` is comparable with its predecessor's `wo_end` for
- * exactly the reason two runs' device walls are comparable: one free-running chip counter, never
- * reset per run. `ts_hz` is carried so a reader converts with the platform's own normalization
- * rather than assuming one, and so that a reader can see the quantum it is comparing at.
- *
- * A position that is unavailable is emitted as `*_rc=<why>` with no time. Nothing is emitted as a
- * time it does not have, so a reader cannot take an absence or an error for an ordering — and the
- * line is emitted for every launched run, including one at depth one whose whole-operator marker
- * was never recorded, so an absence is visible rather than silent.
- */
-static void emit_device_boundary_marks(OnboardNativeRunContext *state) {
-    if (!device_phase_capture_enabled()) return;
-    auto &prepared = *state->active_execution->prepared;
-    const RunBoundaryMarks::Mark start =
-        state->runner->run_boundary_mark(RunBoundaryMarks::Position::AicoreStart, prepared);
-    const RunBoundaryMarks::Mark end =
-        state->runner->run_boundary_mark(RunBoundaryMarks::Position::WholeOperatorEnd, prepared);
-    char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
-    (void)std::snprintf(
-        attrs, sizeof(attrs), "clk=host dev_id=%d aic_start=%llu aic_rc=%d wo_end=%llu wo_rc=%d ts_hz=%llu",
-        state->runner->device_id(), static_cast<unsigned long long>(start.available ? start.timestamp : 0), start.rc,
-        static_cast<unsigned long long>(end.available ? end.timestamp : 0), end.rc,
-        static_cast<unsigned long long>(PLATFORM_ACL_EVENT_TIMESTAMP_FREQ_HZ)
-    );
-    STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
-    STRACE_HOST_SPAN_AT_A("chip.run.runner_run.device_boundaries", STRACE_NOW_NS(), 0, 2, attrs);
 }
 
 static void
@@ -1939,10 +1901,6 @@ static int prepare_native_run(
         LOG_ERROR("simpler_prepare_run: invalid calendar_pgo_mode=%d", config->calendar_pgo_mode);
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
-    if (const auto *error = config->outer_calendar_hash_error()) {
-        LOG_ERROR("simpler_prepare_run: %s", error);
-        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    }
     // Against the grant this context was given, not a compile-time width: a set
     // exists because this context was granted it, so a slot past the grant names
     // no resource here rather than one that happens to be laid out.
@@ -1973,15 +1931,6 @@ static int prepare_native_run(
     if (!runner->has_callable(callable_id)) {
         LOG_ERROR("simpler_prepare_run: callable_id=%d not registered", callable_id);
         return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    if (!config->outer_calendar_hash_set() && simpler_callable_calendar_pgo_opt_out_supported() &&
-        !runner->is_calendar_pgo_disabled(callable_id)) {
-        LOG_ERROR(
-            "simpler_prepare_run: CallConfig.outer_calendar_hash must be set when host_build_graph outer Calendar "
-            "caching is enabled (callable_id=%d)",
-            callable_id
-        );
-        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
     if (independent_preparation) {
         if (!runner->execution_mode_latch().is_kernel()) return PTO_RUNTIME_ERR_UNSUPPORTED;
@@ -2838,7 +2787,6 @@ retire_completed_native_run(OnboardNativeRunContext *state, NativeRetirementMode
     STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
     emit_native_run_runner_wall(state);
     emit_device_phase_markers(state->runner, state->descriptor.pipeline_slot);
-    emit_device_boundary_marks(state);
     state->runner->release_device_run_timing(state->descriptor.pipeline_slot);
     state->clock_alignment_log_required =
         state->runner->host_clock_alignment_log_required(state->descriptor.pipeline_slot);
@@ -3334,9 +3282,6 @@ static int finalize_native_run(
             }
             if (launched && execution_rc == 0 && !state->execution_retired) {
                 emit_device_phase_markers(state->runner, state->descriptor.pipeline_slot);
-                // Placed here and only here: this run's completion is established, which is what
-                // each retrieval's own host-blocking completion step is called after.
-                emit_device_boundary_marks(state);
             }
         } else {
             validation_rc = attach_rc;
@@ -3851,8 +3796,6 @@ int simpler_kernel_mode_init(
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-
-    if (runtime_env->sdma_cmo) return PTO_RUNTIME_ERR_UNSUPPORTED;
 
     DeviceRunnerBase *runner = static_cast<DeviceRunnerBase *>(ctx);
     // A same-mode latch is idempotent, but initialization is not. Reject

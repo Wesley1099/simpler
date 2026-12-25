@@ -1029,6 +1029,7 @@ def _run_controller(
 
 
 def _execute_subworker_task(function, args) -> bytes:
+    from ._registration_scope import check_callback_result  # noqa: PLC0415
     from .buffer import AddressSpace, ImportedBuffer, MappedArg, MappedArgs  # noqa: PLC0415
     from .remote_l3_protocol import (  # noqa: PLC0415
         HOST_INLINE_WRITEBACK,
@@ -1080,7 +1081,7 @@ def _execute_subworker_task(function, args) -> bytes:
                 raise ValueError("MPI SubWorker Host tensor writeback exceeds the inline byte limit")
             writebacks.append((backing.base + tensor.byte_offset, extent))
 
-    function(MappedArgs(views, args.scalars))
+    check_callback_result(function(MappedArgs(views, args.scalars)), "SubWorker callback")
     return b"".join(ctypes.string_at(address, size) for address, size in writebacks)
 
 
@@ -1088,7 +1089,6 @@ def _run_subworker_executor(  # noqa: PLR0912, PLR0915 -- tasks, control, and sh
     MPI, world, topology, session_id, spec, reporter, failure
 ) -> int:
     from .remote_l3_protocol import (  # noqa: PLC0415
-        PROTOCOL_VERSION,
         ControlName,
         FrameHeader,
         FrameType,
@@ -1114,7 +1114,7 @@ def _run_subworker_executor(  # noqa: PLR0912, PLR0915 -- tasks, control, and sh
     label = f"MPI SubWorker worker_id={spec.public_worker_id} rank={spec.rank} host={spec.host}"
     failures = []
     try:
-        hello = HelloPayload(session_id, spec.worker_id, PROTOCOL_VERSION, spec.comm_profile, 0, ReadyState.READY)
+        hello = HelloPayload(session_id, spec.worker_id, spec.comm_profile, 0, ReadyState.READY)
         conn.send_frame(FrameHeader(FrameType.HELLO, session_id, spec.worker_id, 0), encode_hello(hello))
         while True:
             frame = conn.receive_frame()

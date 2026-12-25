@@ -159,7 +159,7 @@ Outer arguments need no MAP declaration. Callback-created views of owned shared
 Host backing are supported; each child resolves its own Device address. Multiple
 backings and overlapping calls are supported, including first-time mappings,
 with parent-owned lifetime and coordinated cleanup. Direct MPI supports MAP on
-a same-host A3 TMR L3-to-L2 edge with an imported shared FD. Locality is
+a same-host A3 or A5 TMR L3-to-L2 edge with an imported shared FD. Locality is
 relative to the immediate parent, including a nested L3. Cross-host edges,
 L3 HBG, L4-to-L3, Host compute leaves, borrowed L2 contexts and unresolved
 native ChipWorker execution reject MAP. L3 HBG accepts HOST/NONE control
@@ -206,7 +206,11 @@ changes `view`. Omitted transfer in `TaskArgs.add_tensor` or the transitional L2
 Mailbox slots preserve each request in byte 165. Standalone Tensor values
 do not carry it. Re-export preserves the request alongside
 the view. L2 materialization lowers MAP to DEVICE/NONE and preserves native requests.
-Chip binders accept HOST/H2D and DEVICE/NONE.
+Program chip binders accept HOST/H2D and DEVICE/NONE. Kernel submissions reject
+implicit Host transfers. For Program HOST/H2D the callable signature selects
+upload for IN, writeback for OUT, and both for INOUT. A restricted Host grant
+must cover the callable's access even if the dependency tag requests less.
+A missing direction conservatively requires read and write access.
 For read-only HOST/H2D inputs, HBG and TMR copy the tensor bytes into device
 staging. They stage those bytes in the pipeline slot's retained temporary
 buffer, except on A2/A3 HBG Program runs with a managed workspace and
@@ -215,6 +219,9 @@ workspace block. That block remains charged to the workspace budget and can be
 reused across pipeline slots once device execution retirement is proved.
 Device readers use the staged address. This lets repeated small inputs reuse
 storage without creating an RTS capture stream and model for each bind.
+Reusing staging storage still refreshes its contents on each call. Wait for
+completion before refilling the Host source. To reuse unchanged data, upload
+once and pass DEVICE/NONE as long as that device copy remains valid.
 HBG also accepts HOST/NONE with a declared IN/OUT/INOUT direction; TMR device
 orchestration returns UNSUPPORTED for it. Invalid location/transfer pairs return
 INVALID_ARGUMENT before tensor content copying or device allocation. HOST/H2D also requires
@@ -248,7 +255,7 @@ device argument. To read a prior device result on the host, wait and explicitly
 copy it before submitting the next call. The caller retains host backing through
 completion; argument registration does not transfer its ownership.
 
-[Remote protocol v13](direct-mpi/protocol.md#task-payload) represents location defaults and carries transfer metadata
+[Direct MPI](direct-mpi/protocol.md#task-payload) represents location defaults and carries transfer metadata
 for staged Host tensors on declarative L4-to-L3 endpoints and A2/A3 or A5 `host_build_graph`
 L2 Direct MPI endpoints. The encoder rejects requests the selected endpoint cannot represent.
 The 72-byte `ChipTensor` uses byte 70 for the request. Local endpoints must use the same build, as for every
@@ -601,8 +608,10 @@ determines which checks L3 repeats. A device backing resolved by
 `materialize` yields a pointer meaningful only on its owner chip.
 The submit path enforces this endpoint and `address_space` check.
 
-The [mailbox argument blob](task-flow.md#mailbox-argument-layout) carries
-the same `Tensor` records with either header. `TaskArgsView::tensors` in
+For [local mailbox requests](worker-manager.md#34-frame-layout), a shared
+CHIP template supplies the selected rank's sources. L2 checks each view
+after applying its offsets. The [inline blob](task-flow.md#mailbox-argument-layout)
+carries `Tensor` records with either header. `TaskArgsView::tensors` in
 [`task_args_wire.h`](../src/common/task_interface/task_args_wire.h) validates
 each view as the receiver decodes it. Callable references and CCU bindings
 have separate arrays after the scalars. Direct MPI decodes each

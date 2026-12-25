@@ -19,6 +19,7 @@
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <unordered_set>
 
 #include "common/host_span_names.h"
@@ -44,13 +45,18 @@ void Orchestrator::init(
 bool Orchestrator::is_terminal(RunPhase phase) { return phase == RunPhase::COMPLETED || phase == RunPhase::FAILED; }
 
 namespace {
+// A one-member Group uses the single-task queue but has the same feedback lifetime.
+bool has_next_level_feedback(const TaskSlotState &slot) {
+    return slot.worker_type == WorkerType::NEXT_LEVEL && slot.completion;
+}
+
 bool matches_mpi_member(
     const TaskSlotState &task, int32_t member, const RunState::DomainIdentity &domain, WorkerManager &manager
 ) {
     const auto &sidecar = task.remote_sidecar_for(member);
+    if (!sidecar.inline_payload.empty() || sidecar.domain_contexts.empty()) return false;
     const auto &args = task.args(member);
-    if (!sidecar.inline_payload.empty() || !args.ccu_bindings().empty() || sidecar.domain_contexts.empty() ||
-        sidecar.tensors.size() != static_cast<size_t>(args.tensor_count()))
+    if (!args.ccu_bindings().empty() || sidecar.tensors.size() != static_cast<size_t>(args.tensor_count()))
         return false;
     const int32_t chip = task.target_worker_id(member);
     const auto *worker = manager.get_worker_by_id(WorkerType::NEXT_LEVEL, chip);
@@ -155,7 +161,9 @@ void Orchestrator::seal_run_resources(
     auto &run = *it->second;
     run.domain_resources = std::move(domains);
     run.resources_complete = complete && run.native_resources_complete && !retained_mpi_domain;
-    if (runtime_resources_retained && (run.native_resources_complete || retained_mpi_domain) && manager_) {
+    // A retained suffix cannot prove that the entire run used a chip only once.
+    if (runtime_resources_retained && retired_begin_.run_id != run_id &&
+        (run.native_resources_complete || retained_mpi_domain) && manager_) {
         auto chips = manager_->next_level_worker_ids();
         std::sort(chips.begin(), chips.end());
         std::vector<int32_t> targets;
@@ -183,30 +191,58 @@ void Orchestrator::seal_run_resources(
     run.resource_sealed = true;
 }
 
+// L3 needs the exact footprint of each access but never the per-rank scalar
+// list. The shared form has one dependency list and selects views on demand.
+struct Orchestrator::Inputs {
+    const std::vector<TaskArgs> &args;
+    const LocalSpmdGroup *spmd;
+
+    size_t size() const { return spmd ? spmd->workers.size() : args.size(); }
+    const TaskArgs &metadata(size_t rank) const { return args[spmd ? 0 : rank]; }
+    size_t tensor_count() const {
+        if (spmd) return spmd->plan->tensors.size() * size();
+        size_t count = 0;
+        for (const auto &member : args)
+            count += member.tensor_count();
+        return count;
+    }
+    int32_t tensor_count(size_t rank) const {
+        return spmd ? static_cast<int32_t>(spmd->plan->tensors.size()) : args[rank].tensor_count();
+    }
+    TensorArgType tag(size_t rank, int32_t i) const { return spmd ? spmd->plan->tensors[i].tag : args[rank].tag(i); }
+    const Tensor &tensor(size_t rank, int32_t i, Tensor &scratch) const {
+        if (!spmd) return args[rank].tensor(i);
+        const auto &column = spmd->plan->tensors[i];
+        const Tensor &src = column.sources[column.per_rank ? rank : 0];
+        if (!column.offset_bytes && !column.rank_stride_bytes) return src;
+        scratch = column.view(rank, size());
+        return scratch;
+    }
+};
+
 void Orchestrator::collect_run_resources(
     const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
-    const std::vector<TaskArgs> &args_list, const std::vector<int32_t> &worker_ids,
+    const Inputs &inputs, const std::vector<int32_t> &worker_ids,
     const std::vector<RemoteTaskArgsSidecar> &remote_sidecars
 ) {
     std::lock_guard<std::mutex> lk(runs_mu_);
     if (run->resource_sealed) throw std::logic_error("Orchestrator: run resources are sealed");
+    // Once a resident prefix has retired, this run cannot prove whole-run
+    // disjointness. Same-run dependencies still use the live TensorMap.
+    if (retired_begin_.run_id == run->id) return;
     if (worker_type == WorkerType::NEXT_LEVEL && worker_ids.size() > 1) run->has_next_level_group = true;
     if (worker_type != WorkerType::NEXT_LEVEL || callable.kind != CallableKind::CHIP_CALLABLE ||
         callable.target_namespace != TargetNamespace::LOCAL_CHIP || !remote_sidecars.empty()) {
         run->native_resources_complete = false;
     }
-    if (run->tensor_resources.empty() && args_list.size() > 1) {
-        size_t count = 0;
-        for (const auto &args : args_list)
-            count += static_cast<size_t>(args.tensor_count());
-        run->tensor_resources.reserve(count);
-    }
-    for (size_t member = 0; member < args_list.size(); ++member) {
-        const auto &args = args_list[member];
+    if (run->tensor_resources.empty() && inputs.size() > 1) run->tensor_resources.reserve(inputs.tensor_count());
+    for (size_t member = 0; member < inputs.size(); ++member) {
+        const auto &args = inputs.metadata(member);
         if (!args.ccu_bindings().empty()) run->native_resources_complete = false;
-        for (int32_t i = 0; i < args.tensor_count(); ++i) {
-            const auto &tensor = args.tensor(i);
-            if (args.transfer(i) == TensorTransfer::MAP) run->native_resources_complete = false;
+        for (int32_t i = 0; i < inputs.tensor_count(member); ++i) {
+            Tensor scratch;
+            const auto &tensor = inputs.tensor(member, i, scratch);
+            if (!inputs.spmd && args.transfer(i) == TensorTransfer::MAP) run->native_resources_complete = false;
             if (tensor.buffer.nbytes == 0 || tensor.buffer.identity.generation == 0 ||
                 tensor.buffer.backend_kind == static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR)) {
                 run->native_resources_complete = false;
@@ -218,8 +254,9 @@ void Orchestrator::collect_run_resources(
             auto bytes = tensor.buffer.address_space == static_cast<uint8_t>(AddressSpace::DEVICE) ?
                              tensor_byte_range(tensor) :
                              TensorByteRange{origin, origin + tensor.buffer.nbytes};
-            bool write = args.tag(i) != TensorArgType::INPUT;
-            if (args.tag(i) == TensorArgType::NO_DEP) {
+            const auto tag = inputs.tag(member, i);
+            bool write = tag != TensorArgType::INPUT;
+            if (tag == TensorArgType::NO_DEP) {
                 write = tensor.buffer.access != static_cast<uint8_t>(AccessMode::READ);
             }
             const int32_t rank = member < worker_ids.size() ? worker_ids[member] : -1;
@@ -247,7 +284,9 @@ void Orchestrator::set_comm_execution_fence(uint64_t allocation_id, bool enabled
     if (wake && ready_notify_cb_) ready_notify_cb_();
 }
 
-RunId Orchestrator::begin_run(bool hold_activation, bool enqueue_before_success) {
+RunId Orchestrator::begin_run(
+    bool hold_activation, bool enqueue_before_success, std::shared_ptr<CompletionCallbackThread> predecessor_callback
+) {
     if (enqueue_before_success && !hold_activation)
         throw std::invalid_argument("held enqueue requires an external complete-success activation fence");
     RunId run_id = INVALID_RUN_ID;
@@ -292,6 +331,7 @@ RunId Orchestrator::begin_run(bool hold_activation, bool enqueue_before_success)
             // Generation zero is the reserved "no slot held" lease encoding.
             auto run = std::make_shared<RunState>(run_id, PipelineSlotLease{});
             run->activation_held = hold_activation;
+            run->predecessor_callback = std::move(predecessor_callback);
             run->enqueue_before_success = enqueue_before_success;
             bool inserted = runs_.emplace(run_id, run).second;
             if (!inserted) throw std::logic_error("Orchestrator::begin_run: duplicate run id");
@@ -479,6 +519,7 @@ void Orchestrator::retire_terminal_run(const std::shared_ptr<RunState> &run) {
         if (!run->lease_released) {
             run->lease_released = true;
             if (run->lease.generation != 0) run_resources_.release(run->lease);
+            if (run->group_lease.generation != 0) run_resources_.release(run->group_lease);
         }
         // Every endpoint task has reported before terminal retirement. Apply
         // the fold under the same lock as FIFO removal, before leasing or
@@ -668,7 +709,19 @@ void Orchestrator::request_parent_cancel(RunId run_id) {
         // While submission is open its owner can still be wiring a BUILDING
         // slot. Closing submission takes responsibility for that sweep.
         cancel_pending = run->submission_closed;
-        if (cancel_pending) run->submission_failed = true;
+        if (cancel_pending) {
+            run->submission_failed = true;
+        } else {
+            // Wake a callback waiting for work that can no longer be dispatched.
+            // The builder still owns its edges until submission closes.
+            for (TaskSlot slot : run->task_slots) {
+                auto &task = slot_state(slot);
+                if (!task.completion) continue;
+                const auto state = task.state.load(std::memory_order_acquire);
+                if (state == TaskState::BUILDING || state == TaskState::PENDING || state == TaskState::READY)
+                    task.completion->fail(run->first_error);
+            }
+        }
     }
     if (manager_ != nullptr) manager_->request_peer_cancel(run_id);
     if (cancel_pending) cancel_unstarted_run(run, message);
@@ -694,6 +747,14 @@ void Orchestrator::abandon_from_progress(RunId run_id, std::exception_ptr cause)
         failed->second->cancel_cleanup_failed = true;
         first_error = failed->second->first_error ? failed->second->first_error : cause;
     }
+    if (!first_error) {
+        // Parent cancellation can fail while allocating its original error.
+        try {
+            throw std::runtime_error("parent dispatch failed (peer error 108)");
+        } catch (...) {
+            first_error = std::current_exception();
+        }
+    }
     // A nonterminal predecessor can no longer return its leases. Wake every
     // admitted waiter without publishing a terminal fence or releasing resources.
     cancel_cleanup_failed_ = true;
@@ -705,15 +766,11 @@ void Orchestrator::abandon_from_progress(RunId run_id, std::exception_ptr cause)
         if (!run.first_error) run.first_error = first_error;
         run.cancel_cleanup_failed = true;
         run.parent_cancel_requested.store(true, std::memory_order_release);
-        // A graph callback may itself be waiting for a task. Only slots with
-        // outstanding physical members are still guaranteed to belong to us.
-        if (cause) {
-            for (const auto &task : run.physical_tasks) {
-                if (std::find(task.ended_members.begin(), task.ended_members.end(), 0) == task.ended_members.end())
-                    continue;
-                auto *state = allocator_->slot_state(task.slot);
-                if (state && state->completion) state->completion->fail(run.first_error);
-            }
+        // Physical END can precede result delivery. Retired slots have left
+        // task_slots, and TaskCompletion preserves any already published result.
+        for (TaskSlot slot : run.task_slots) {
+            auto *state = allocator_->slot_state(slot);
+            if (state && state->completion) state->completion->fail(run.first_error);
         }
         run.completion_cv.notify_all();
     }
@@ -1097,7 +1154,80 @@ void Orchestrator::release_run(RunId run_id) {
 #endif
 }
 
+bool Orchestrator::retired_group(RunId run_id, TaskSlot slot) const {
+    return retired_begin_.run_id == run_id && retired_begin_.task_slot <= slot && slot < retired_end_;
+}
+
+void Orchestrator::retire_feedback_groups(RunState &run) {
+    // Same lock order as quiescent compaction and lease assignment. The
+    // builder is between submits. The scheduler has finished walking fanouts
+    // and releasing producers, and no worker owns a consumed Group.
+    std::unique_lock<std::mutex> scheduler;
+    if (sched_loop_mu_ != nullptr) scheduler = std::unique_lock<std::mutex>(*sched_loop_mu_);
+    std::lock_guard<std::mutex> registry(runs_mu_);
+    if (building_run_id_ != run.id || active_run_id_ != run.id) return;
+    std::lock_guard<std::mutex> lk(run.completion_mu);
+    if (run.first_error || run.submit_build_error || run.parent_cancel_requested || run.task_slots.size() < 2) return;
+
+    // Keep the preceding Group for the next device-order check. CONSUMED
+    // also requires all retaining edges and the scope reference to be gone.
+    const auto last = run.task_slots.end() - 1;
+    auto first = run.task_slots.begin();
+    if (retired_begin_.run_id == run.id) {
+        first = std::lower_bound(first, last, retired_end_);
+        if (first == last || *first != retired_end_) return;
+    } else {
+        // Outer allocations and setup tasks may remain referenced until
+        // callback exit. Keep them and start the retired range after setup.
+        for (; first != last; ++first) {
+            const auto &s = slot_state(*first);
+            const auto state = s.state.load(std::memory_order_acquire);
+            if (state == TaskState::CONSUMED && has_next_level_feedback(s)) break;
+            if (state != TaskState::COMPLETED && state != TaskState::CONSUMED) return;
+        }
+        if (first == last) return;
+    }
+    const TaskSlot begin = *first;
+    TaskSlot end = begin;
+    for (auto it = first; it != last && *it == end; ++it) {
+        const auto &s = slot_state(*it);
+        if (s.state.load(std::memory_order_acquire) != TaskState::CONSUMED || !has_next_level_feedback(s) ||
+            s.group_failed)
+            break;
+        ++end;
+    }
+    if (begin == end) return;
+
+    // A long-lived allocation can feed every step. Drop retired consumer
+    // ids while preserving the references already counted and released.
+    for (auto it = run.task_slots.begin(); it != first; ++it) {
+        auto &setup = slot_state(*it);
+        std::lock_guard<std::mutex> guard(setup.fanout_mu);
+        auto &ids = setup.fanout_consumers;
+        ids.erase(std::lower_bound(ids.begin(), ids.end(), begin), std::lower_bound(ids.begin(), ids.end(), end));
+    }
+    allocator_->retire_consumed(begin, end);
+    const auto count = end - begin;
+    const auto physical = run.physical_tasks.begin() + (first - run.task_slots.begin());
+    run.physical_tasks.erase(physical, physical + count);
+    run.task_slots.erase(first, first + count);
+    if (retired_begin_.run_id != run.id) {
+        retired_begin_ = {run.id, begin};
+        // Fresh backing identities each turn must not accumulate for the
+        // lifetime of the callback. Never use a partial cross-run alias index.
+        run.native_resources_complete = false;
+        run.tensor_resources.clear();
+    }
+    retired_end_ = end;
+}
+
 void Orchestrator::register_run_slot(const std::shared_ptr<RunState> &run, TaskSlot slot, size_t members) {
+    TaskSlotState *state = allocator_->slot_state(slot);
+    // Amortize scheduler exclusion over several turns of a resident loop.
+    constexpr TaskSlot kRetireBatch = 16;
+    if (slot >= kRetireBatch && slot % kRetireBatch == 0 && state && has_next_level_feedback(*state)) {
+        retire_feedback_groups(*run);
+    }
     std::lock_guard<std::mutex> lk(run->completion_mu);
     if (run->parent_cancel_requested.load(std::memory_order_relaxed)) {
         check_cancel_cleanup(*run);
@@ -1106,7 +1236,6 @@ void Orchestrator::register_run_slot(const std::shared_ptr<RunState> &run, TaskS
     // Registration and the identity stamp are one step, paired with the
     // publication in `acquire_lease_locked`: whichever of the two runs second
     // sees the other's effect.
-    TaskSlotState *state = allocator_->slot_state(slot);
     if (state != nullptr) state->pipeline_lease = run->lease;
     // Allocate both ledgers before publishing ownership. END/terminal progress
     // only sets existing member bytes, including under allocation pressure.
@@ -1303,16 +1432,16 @@ void Orchestrator::retire_execution_if_ready(const std::shared_ptr<RunState> &ru
 }
 
 void Orchestrator::mark_task_ended(TaskSlot slot, int32_t group_index) {
-    const TaskSlotState *task = allocator_->slot_state(slot);
-    if (task == nullptr) return;
-    auto run = find_run(task->run_id);
+    auto run = find_run(allocator_->slot_run_id(slot));
     if (run == nullptr) return;
     {
         std::lock_guard<std::mutex> lk(run->completion_mu);
-        auto physical = std::find_if(run->physical_tasks.begin(), run->physical_tasks.end(), [slot](const auto &entry) {
-            return entry.slot == slot;
-        });
-        if (physical == run->physical_tasks.end()) return;
+        auto physical = std::lower_bound(
+            run->physical_tasks.begin(), run->physical_tasks.end(), slot, [](const auto &entry, TaskSlot id) {
+                return entry.slot < id;
+            }
+        );
+        if (physical == run->physical_tasks.end() || physical->slot != slot) return;
         if (group_index < 0) {
             // Existing semantic consumption also covers cancelled unsubmitted
             // tasks and skipped group members; it does not imply early END.
@@ -1329,9 +1458,7 @@ void Orchestrator::mark_task_accepted(TaskSlot slot) {
     // Reached from a WorkerThread, where an escaping exception is fatal to the
     // process, so an unknown slot degrades to "no fence advance" instead of
     // throwing; the dispatch's completion still reports the failure.
-    TaskSlotState *task = allocator_->slot_state(slot);
-    if (task == nullptr) return;
-    decrement_run_accepts(task->run_id);
+    decrement_run_accepts(allocator_->slot_run_id(slot));
 }
 
 void Orchestrator::await_run_admission(RunId run_id) {
@@ -1523,10 +1650,75 @@ SubmitResult Orchestrator::submit_next_level(
 SubmitResult Orchestrator::submit_next_level_group(
     const CallableIdentity &callable, std::vector<TaskArgs> args_list, const CallConfig &config,
     const std::vector<int32_t> &worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids,
-    const std::vector<RemoteTaskArgsSidecar> &remote_sidecars
+    const std::vector<RemoteTaskArgsSidecar> &remote_sidecars, std::shared_ptr<TaskCompletion> completion
 ) {
     return submit_impl(
-        WorkerType::NEXT_LEVEL, callable, config, std::move(args_list), worker_ids, eligible_worker_ids, remote_sidecars
+        WorkerType::NEXT_LEVEL, callable, config, std::move(args_list), worker_ids, eligible_worker_ids,
+        remote_sidecars, std::move(completion)
+    );
+}
+
+std::optional<LocalSpmdGroup> LocalSpmdGroup::prepare(
+    const SpmdTaskArgs &source, const std::vector<int32_t> &workers, const SpmdTaskArgs::Contexts &contexts,
+    const std::string &token, const ChipCallable *chip
+) {
+    // Moving a vector would leave caller-held element references pointing
+    // into the validated snapshot. Only the binding owns a copy-on-write plan.
+    return prepare_snapshot(std::make_shared<const SpmdTaskArgs>(source), workers, contexts, token, chip, {});
+}
+
+std::optional<LocalSpmdGroup> LocalSpmdGroup::prepare_snapshot(
+    std::shared_ptr<const SpmdTaskArgs> plan, std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts,
+    std::string token, const ChipCallable *chip, const HostVisitor &visit_host
+) {
+    const size_t count = workers.size();
+    if (!plan || !count) throw std::invalid_argument("SpmdTaskArgs requires a plan and at least one worker");
+    for (size_t rank = 0; rank < count; ++rank) {
+        for (size_t i = 0; i < plan->tensors.size(); ++i) {
+            TensorTransfer request;
+            const Tensor view = plan->checked_tensor(i, rank, workers[rank], count, &request);
+            const auto kind = static_cast<BackendKind>(view.buffer.backend_kind);
+            if (request == TensorTransfer::MAP || kind == BackendKind::REMOTE_SIDECAR) return std::nullopt;
+            if (needs_host_grant_check(view.buffer, request)) {
+                const bool declared = chip && i < static_cast<size_t>(chip->sig_count());
+                const auto direction = declared ? chip->sig(static_cast<int32_t>(i)) : ArgDirection::SCALAR;
+                if (!host_access_permits(static_cast<AccessMode>(view.buffer.access), direction)) {
+                    throw std::invalid_argument(
+                        "SpmdTaskArgs rank " + std::to_string(rank) + ", worker " + std::to_string(workers[rank]) +
+                        ", argument " + std::to_string(i) + ": HOST/" +
+                        (request == TensorTransfer::H2D ? "H2D" : "NONE") +
+                        " access grant does not cover callable direction " +
+                        (declared ? arg_direction_name(direction) : "None")
+                    );
+                }
+            }
+            if (visit_host && (kind == BackendKind::POSIX_SHM || kind == BackendKind::SHARED_FD_SLICE))
+                visit_host(rank, i, view.buffer);
+        }
+    }
+    (void)spmd_wire_size(*plan, count);
+    if (TASK_ARGS_BLOB_HEADER_SIZE + plan->tensors.size() * sizeof(Tensor) + plan->scalars.size() * sizeof(uint64_t) >
+        MAILBOX_ARGS_CAPACITY)
+        throw std::invalid_argument("args blob exceeds mailbox capacity");
+    return LocalSpmdGroup(std::move(plan), std::move(workers), std::move(contexts), std::move(token));
+}
+
+SubmitResult Orchestrator::submit_local_spmd(
+    const CallableIdentity &callable, const LocalSpmdGroup &group, const CallConfig &config,
+    const std::vector<std::vector<int32_t>> &eligible_worker_ids, std::shared_ptr<TaskCompletion> completion
+) {
+    if (!group.plan || group.workers.empty() || callable.kind != CallableKind::CHIP_CALLABLE ||
+        callable.target_namespace != TargetNamespace::LOCAL_CHIP)
+        throw std::invalid_argument("SPMD templates require local CHIP workers");
+    if constexpr (TaskArgs::kFullValidation) {
+        // The overlap diagnostic is per member, never between two ranks.
+        for (size_t rank = 0; rank < group.workers.size(); ++rank) {
+            validate_write_overlaps({group.plan->resolve(rank, group.workers, group.contexts)});
+        }
+    }
+    return submit_impl(
+        WorkerType::NEXT_LEVEL, callable, config, {group.plan->dependencies}, group.workers, eligible_worker_ids, {},
+        std::move(completion), &group
     );
 }
 
@@ -1552,12 +1744,13 @@ SubmitResult Orchestrator::submit_sub_group(const CallableIdentity &callable, co
 SubmitResult Orchestrator::submit_impl(
     WorkerType worker_type, const CallableIdentity &callable, const CallConfig &config, std::vector<TaskArgs> args_list,
     std::vector<int32_t> target_worker_ids, std::vector<std::vector<int32_t>> eligible_worker_ids,
-    std::vector<RemoteTaskArgsSidecar> remote_sidecars, std::shared_ptr<TaskCompletion> completion
+    std::vector<RemoteTaskArgsSidecar> remote_sidecars, std::shared_ptr<TaskCompletion> completion,
+    const LocalSpmdGroup *spmd
 ) {
     auto run = current_building_run();
     if (args_list.empty()) throw std::invalid_argument("Orchestrator: args_list must not be empty");
     config.validate();
-    validate_worker_eligibility(worker_type, callable, args_list, target_worker_ids, eligible_worker_ids);
+    validate_worker_eligibility(worker_type, callable, args_list, target_worker_ids, eligible_worker_ids, spmd);
     validate_remote_sidecars(args_list, remote_sidecars, target_worker_ids, eligible_worker_ids);
     validate_explicit_deps(run->id, args_list);
     validate_submit_access(args_list);
@@ -1568,11 +1761,24 @@ SubmitResult Orchestrator::submit_impl(
         if (run->first_error) std::rethrow_exception(run->first_error);
         if (run->submit_build_error) std::rethrow_exception(run->submit_build_error);
     }
-    if (completion) completion->attach();
+    if (completion) {
+        // A building run can only lose upstream gates. Record them once,
+        // and keep active callbacks off the run-registry lock.
+        if (run->phase.load(std::memory_order_acquire) == RunPhase::BUILDING && run->builder == std::thread::id{}) {
+            std::lock_guard<std::mutex> lk(runs_mu_);
+            for (RunId id : run_fifo_) {
+                const auto &pending = runs_.at(id);
+                if (pending->activation_held) run->success_fences.emplace_back(pending);
+                if (id == run->id) break;
+            }
+            run->builder = std::this_thread::get_id();
+        }
+        completion->attach(run);
+    }
     try {
         return build_task_slot(
             run, worker_type, callable, config, std::move(args_list), std::move(target_worker_ids),
-            std::move(remote_sidecars), completion
+            std::move(remote_sidecars), completion, spmd
         );
     } catch (...) {
         auto error = std::current_exception();
@@ -1585,12 +1791,65 @@ SubmitResult Orchestrator::submit_impl(
     }
 }
 
+bool Orchestrator::assign_group_lease(RunState &run, TaskSlotState &next, const TaskSlotState &prev, bool device_edge) {
+    if (!manager_ || !prev.is_group() || prev.worker_type != WorkerType::NEXT_LEVEL) return false;
+    // Every target names this same previous slot. With unique worker IDs,
+    // equal counts imply equal chip sets, regardless of logical rank order.
+    if (next.target_worker_ids.size() != prev.target_worker_ids.size()) return false;
+    const auto state = prev.state.load(std::memory_order_acquire);
+    // A Device consumer can wait for dispatch. Independent work must still
+    // be able to pass a blocked Group without a synthetic dependency.
+    if (state != TaskState::RUNNING && state != TaskState::READY && !(device_edge && state == TaskState::PENDING))
+        return false;
+    const TaskSlotState *pair[] = {&next, &prev};
+    for (const auto *task : pair) {
+        if (task->callable.kind != CallableKind::CHIP_CALLABLE ||
+            task->callable.target_namespace != TargetNamespace::LOCAL_CHIP || !task->remote_sidecars.empty())
+            return false;
+        if (task->config.diagnostics_any()) return false;
+        // LocalSpmdGroup admits only local views without MAP or remote sidecars.
+        // Its per-rank TaskArgs exist only in the chip workers.
+        for (size_t rank = 0; rank < task->task_args_list.size(); ++rank) {
+            if (!task->task_args_list[rank].supports_local_device_order(task->target_worker_ids[rank])) return false;
+        }
+    }
+    for (int32_t id : next.target_worker_ids) {
+        auto *worker = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id);
+        if (!worker || worker->caps().kind != WorkerEndpointKind::LOCAL_MAILBOX ||
+            !worker->caps().supports_frame_staging || worker->caps().max_inflight_tasks < 2)
+            return false;
+    }
+    std::lock_guard<std::mutex> lock(runs_mu_);
+    if (active_run_id_ != run.id || run.activation_held || admission_depth_ < 2 || !run_resources_.owns(run.lease))
+        return false;
+    // The outer run can span many Groups. Respect a narrower endpoint
+    // report now, without revoking a lease used by an in-flight Group.
+    if (folded_endpoint_capacity_locked() == 1) return false;
+    if (!run.group_lease.generation) {
+        auto other = run_resources_.try_acquire(admission_depth_);
+        if (!other) return false;
+        run.group_lease = *other;
+    }
+    next.pipeline_lease = prev.pipeline_lease.slot_id == run.lease.slot_id ? run.group_lease : run.lease;
+    return true;
+}
+
 SubmitResult Orchestrator::build_task_slot(
     const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
     const CallConfig &config, std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids,
-    std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion
+    std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion,
+    const LocalSpmdGroup *spmd
 ) {
     if (completion) request_run_observation(run);
+    const Inputs inputs{args_list, spmd};
+    const size_t count = inputs.size();
+#if SIMPLER_HOST_STRACE
+    const auto stage_start = spmd && simpler::host_trace::enabled() ? simpler::host_trace::now_ns() : 0;
+#endif
+    auto payload = spmd ? stage_spmd_template(*spmd->plan, count, spmd->contexts, spmd->shm_token) : nullptr;
+#if SIMPLER_HOST_STRACE
+    const auto stage_ns = stage_start ? simpler::host_trace::now_ns() - stage_start : 0;
+#endif
 
     // Output views already have caller-owned backing. Only the task slot is reserved.
     AllocResult ar = reserve_outputs_and_slot(args_list, remote_sidecars);
@@ -1605,8 +1864,12 @@ SubmitResult Orchestrator::build_task_slot(
         uint64_t trace_callable_hash = 0;
         std::memcpy(&trace_callable_hash, callable.digest.data(), sizeof(trace_callable_hash));
         std::ostringstream trace_attrs;
-        trace_attrs << "run_id=" << run->id << " task_slot=" << slot
-                    << " group_index=" << (args_list.size() == 1 ? 0 : -1) << " group_size=" << args_list.size();
+        trace_attrs << "run_id=" << run->id << " task_slot=" << slot << " group_index=" << (count == 1 ? 0 : -1)
+                    << " group_size=" << count;
+        if (spmd) {
+            trace_attrs << " spmd_template=1 spmd_stage_ns=" << stage_ns
+                        << " spmd_bytes=" << spmd_wire_size(*spmd->plan, count);
+        }
         if (target_worker_ids.size() == 1) trace_attrs << " worker_id=" << target_worker_ids.front();
         trace_attrs << " role=facade";
         submit_trace.emplace(
@@ -1619,6 +1882,7 @@ SubmitResult Orchestrator::build_task_slot(
     TaskSlotState &s = slot_state(slot);
     s.reset();
     s.run_id = run->id;
+    s.worker_type = worker_type;
     s.completion = completion;
     // BUILDING until the publication at the end of this function. Step 2
     // registers this slot's outputs in the tensormap and Step 5 appends it to
@@ -1628,8 +1892,8 @@ SubmitResult Orchestrator::build_task_slot(
     s.state.store(TaskState::BUILDING, std::memory_order_release);
     try {
         if (test_hook_) test_hook_(OrchestratorTestPoint::SUBMIT_RUN_SLOT_REGISTERING);
-        collect_run_resources(run, worker_type, callable, args_list, target_worker_ids, remote_sidecars);
-        register_run_slot(run, slot, args_list.size());
+        collect_run_resources(run, worker_type, callable, inputs, target_worker_ids, remote_sidecars);
+        register_run_slot(run, slot, count);
     } catch (...) {
         // The run never acquired this slot, so cancellation cannot discover
         // it. Return the combined slot/HeapRing reservation directly.
@@ -1655,44 +1919,53 @@ SubmitResult Orchestrator::build_task_slot(
         s.fanout_total = scope_ref;
     }
 
-    s.worker_type = worker_type;
     s.callable = callable;
     s.config = config;
-    // --- Step 2: Walk tags → tensormap.lookup (deps) + tensormap.insert
-    // (outputs). Must happen before we move args_list into the slot because
-    // infer_deps reads tensor data pointers and tags from it.
+    // Step 2: Infer dependencies from the submitted views before moving slot storage.
     std::vector<ProducerDependency> producers;
-    infer_deps(slot, args_list, target_worker_ids, remote_sidecars, producers, s.output_keys);
+    infer_deps(slot, inputs, target_worker_ids, remote_sidecars, producers, s.output_keys);
 
-    // --- Step 3: Store TaskArgs directly (no chip-storage pre-build) ---
-    // Dispatch builds a TaskArgsView on demand via `slot.args_view(i)`
-    // (THREAD mode) or write_blob → read_blob (PROCESS mode). The L2 ABI
-    // ChipStorageTaskArgs conversion now runs inside ChipWorker::run
-    // rather than at submit time.
+    // The slot owns either the explicit arguments or the shared template.
     std::vector<GroupMemberState> group_member_states;
     std::vector<EndpointOutcome> group_member_outcomes;
-    if (args_list.size() > 1) {
+    if (count > 1) {
         // Scheduler dispatch must not allocate after it publishes RUNNING: a
         // failure there would leave neither dispatch nor cancellation owning
         // the slot. Prepare both vectors while BUILDING and commit them only
         // after both allocations succeed.
-        group_member_states.assign(args_list.size(), GroupMemberState::NOT_DISPATCHED);
+        group_member_states.assign(count, GroupMemberState::NOT_DISPATCHED);
         if (test_hook_) test_hook_(OrchestratorTestPoint::GROUP_MEMBER_STATES_PREPARED);
-        group_member_outcomes.assign(args_list.size(), EndpointOutcome::SKIPPED);
+        group_member_outcomes.assign(count, EndpointOutcome::SKIPPED);
     }
-    if (args_list.size() == 1) {
+    if (count == 1) {
         s.is_group_ = false;
         s.task_args = std::move(args_list.front());
         if (!remote_sidecars.empty()) s.remote_sidecar = std::move(remote_sidecars.front());
     } else {
         std::lock_guard<std::mutex> lk(s.group_mu);
         s.is_group_ = true;
-        s.task_args_list = std::move(args_list);
+        if (!spmd) s.task_args_list = std::move(args_list);
         s.remote_sidecars = std::move(remote_sidecars);
         s.group_member_states.swap(group_member_states);
         s.group_member_outcomes.swap(group_member_outcomes);
     }
     s.target_worker_ids = std::move(target_worker_ids);
+    s.spmd_payload = std::move(payload);
+    const TaskSlot previous =
+        worker_type == WorkerType::NEXT_LEVEL ? run->record_chip_submission(slot, s.target_worker_ids) : INVALID_SLOT;
+    if (previous != INVALID_SLOT && s.is_group()) {
+        // Queue placement is independent of DAG membership. An explicit or Host
+        // edge must still observe success even if it also aliases device storage.
+        const auto edge = std::find_if(producers.begin(), producers.end(), [previous](const auto &dep) {
+            return dep.slot == previous;
+        });
+        // Feedback retirement can already have reclaimed the last slot on an idle chip.
+        const auto *prev = allocator_->slot_state(previous);
+        if (prev && (edge == producers.end() || edge->device_only) &&
+            assign_group_lease(*run, s, *prev, edge != producers.end())) {
+            s.queued_after = previous;
+        }
+    }
 
     // --- Step 5: Finalize fanin — lock each producer's fanout_mu, attach ---
     //
@@ -1721,6 +1994,7 @@ SubmitResult Orchestrator::build_task_slot(
             }
             continue;
         }
+        // Keep failure propagation and ownership even for a device edge.
         ps.fanout_consumers.push_back(slot);
         if (dependency.retain) {
             ps.fanout_total++;
@@ -1733,10 +2007,16 @@ SubmitResult Orchestrator::build_task_slot(
                 throw;
             }
         }
-        if (ps_state == TaskState::FAILED) {
+        if (ps_state == TaskState::FAILED || !ps.failure_message.empty()) {
             poisoned_by_failed_producer = true;
             if (poison_message.empty()) poison_message = ps.failure_message;
         } else if (ps_state != TaskState::COMPLETED) {
+            if (prod == s.queued_after) {
+                // A READY producer may still be on its way to the FIFO.
+                // The scheduler takes this same lock after claiming it.
+                if (ps_state == TaskState::RUNNING) continue;
+                ps.dispatch_consumer = slot;
+            }
             live_fanins++;
         }
     }
@@ -1871,9 +2151,10 @@ void Orchestrator::enqueue_ready(TaskSlot slot) {
 
 void Orchestrator::validate_worker_eligibility(
     WorkerType worker_type, const CallableIdentity &callable, const std::vector<TaskArgs> &args_list,
-    const std::vector<int32_t> &target_worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids
+    const std::vector<int32_t> &target_worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids,
+    const LocalSpmdGroup *spmd
 ) const {
-    const auto args_count = args_list.size();
+    const auto args_count = spmd ? spmd->workers.size() : args_list.size();
     if (worker_type == WorkerType::SUB) {
         for (const auto &args : args_list) {
             if (!args.callable_refs().empty())
@@ -1918,7 +2199,7 @@ void Orchestrator::validate_worker_eligibility(
     const std::vector<int32_t> empty_eligible;
     for (size_t i = 0; i < args_count; ++i) {
         const auto &eligible = eligible_worker_ids.empty() ? empty_eligible : eligible_worker_ids[i];
-        const TaskArgs &args = args_list[i];
+        const TaskArgs &args = args_list[spmd ? 0 : i];
         if (!args.callable_refs().empty() &&
             (callable.kind == CallableKind::CHIP_CALLABLE || callable.target_namespace == TargetNamespace::LOCAL_CHIP))
             throw std::invalid_argument("chip arguments cannot carry callable references");
@@ -1943,6 +2224,8 @@ void Orchestrator::validate_worker_eligibility(
                 );
             }
             const auto endpoint = target->caps().kind;
+            if (spmd && endpoint != WorkerEndpointKind::LOCAL_MAILBOX)
+                throw std::invalid_argument("SPMD template requires local mailbox endpoints");
             if (endpoint == WorkerEndpointKind::LOCAL_MAILBOX && task_args_blob_size(args) > MAILBOX_ARGS_CAPACITY)
                 throw std::invalid_argument("args blob exceeds mailbox capacity");
             if (!args.callable_refs().empty() && endpoint == WorkerEndpointKind::REMOTE_L2)
@@ -2110,6 +2393,7 @@ void Orchestrator::validate_explicit_deps(RunId run_id, const std::vector<TaskAr
             if (dep.run_id != run_id) {
                 throw std::invalid_argument("Orchestrator: explicit dependency belongs to another run");
             }
+            if (retired_group(run_id, dep.task_slot)) continue;
             TaskSlotState *producer = allocator_->slot_state(dep.task_slot);
             if (producer == nullptr || producer->run_id != run_id) {
                 throw std::invalid_argument("Orchestrator: explicit dependency names an unknown task");
@@ -2140,16 +2424,15 @@ AllocResult Orchestrator::reserve_outputs_and_slot(
 // =============================================================================
 
 void Orchestrator::infer_deps(
-    TaskSlot slot, const std::vector<TaskArgs> &args_list, const std::vector<int32_t> &target_worker_ids,
+    TaskSlot slot, const Inputs &inputs, const std::vector<int32_t> &target_worker_ids,
     const std::vector<RemoteTaskArgsSidecar> &remote_sidecars, std::vector<ProducerDependency> &producers,
     std::vector<TensorKey> &output_keys
 ) {
     RunId run_id = slot_state(slot).run_id;
     std::unordered_map<TaskSlot, size_t> producer_indices;
-    size_t tensor_count_hint = 0;
+    const size_t tensor_count_hint = inputs.tensor_count();
     size_t explicit_dep_count_hint = 0;
-    for (const TaskArgs &args : args_list) {
-        tensor_count_hint += static_cast<size_t>(args.tensor_count());
+    for (const TaskArgs &args : inputs.args) {
         explicit_dep_count_hint += static_cast<size_t>(args.explicit_dep_count());
     }
     // The callback is the only producer. A group's own writes are published after all reads.
@@ -2157,17 +2440,19 @@ void Orchestrator::infer_deps(
     const size_t hint = (has_producers ? tensor_count_hint : 0) + explicit_dep_count_hint;
     if (hint) producer_indices.reserve(hint);
 
-    auto add_unique_producer = [&](TaskSlot p, bool retain) {
-        if (p == slot) return;
+    auto add_unique_producer = [&](TaskSlot p, bool retain, bool device_only = false) {
+        if (p == slot || retired_group(run_id, p)) return;
         auto [it, inserted] = producer_indices.try_emplace(p, producers.size());
         if (inserted) {
-            producers.push_back(ProducerDependency{p, retain});
-        } else if (retain) {
-            producers[it->second].retain = true;
+            producers.push_back(ProducerDependency{p, retain, device_only});
+        } else {
+            auto &existing = producers[it->second];
+            existing.retain |= retain;
+            existing.device_only &= device_only;
         }
     };
 
-    for (const TaskArgs &args : args_list) {
+    for (const TaskArgs &args : inputs.args) {
         for (int32_t i = 0; i < args.explicit_dep_count(); ++i) {
             add_unique_producer(args.explicit_dep(i).task_slot, args.explicit_dep_retain(i));
         }
@@ -2186,13 +2471,14 @@ void Orchestrator::infer_deps(
     //                      the creator must be expressed via INOUT instead)
     //   OUTPUT           → insert only (pure overwrite)
     //   NO_DEP           → skip
-    for (size_t g = 0; g < args_list.size(); ++g) {
+    for (size_t g = 0; g < inputs.size(); ++g) {
         int32_t worker_id = (g < target_worker_ids.size()) ? target_worker_ids[g] : -1;
-        const TaskArgs &a = args_list[g];
-        for (int32_t i = 0; i < a.tensor_count(); ++i) {
-            const TensorArgType tag = a.tag(i);
+        const TaskArgs &a = inputs.metadata(g);
+        for (int32_t i = 0; i < inputs.tensor_count(g); ++i) {
+            const TensorArgType tag = inputs.tag(g, i);
             if (tag == TensorArgType::NO_DEP || (!has_producers && tag == TensorArgType::INPUT)) continue;
-            const Tensor &r = a.tensor(i);
+            Tensor scratch;
+            const Tensor &r = inputs.tensor(g, i, scratch);
             TensorKey key{};
             // The bytes this arg touches inside the backing its key names. Two args under one
             // key conflict only where their views intersect, which is what keeps two disjoint
@@ -2200,7 +2486,7 @@ void Orchestrator::infer_deps(
             // blocks whose bounding boxes interleave — independent.
             TensorFootprint view{};
             bool has_key = false;
-            if (const auto *storage = a.storage_reference(static_cast<size_t>(i))) {
+            if (const auto *storage = inputs.spmd ? nullptr : a.storage_reference(static_cast<size_t>(i))) {
                 CanonicalIdentityHash idh;
                 const auto identity = static_cast<uint64_t>(idh(storage->identity));
                 key = r.buffer.address_space == static_cast<uint8_t>(AddressSpace::DEVICE) ?
@@ -2251,8 +2537,8 @@ void Orchestrator::infer_deps(
     output_keys.reserve(output_keys.size() + writes);
     tensormap_->resolve_task(
         run_id, slot, accesses,
-        [&](TaskSlot producer) {
-            add_unique_producer(producer, true);
+        [&](TaskSlot producer, TensorAddressKind kind) {
+            add_unique_producer(producer, true, kind == TensorAddressKind::LOCAL_CHILD);
         },
         [&](const TensorKey &key) {
             output_keys.push_back(key);
@@ -2303,22 +2589,18 @@ void Orchestrator::try_consume(TaskSlot slot) {
 bool Orchestrator::on_consumed(TaskSlot slot) {
     TaskSlotState &s = slot_state(slot);
 
-    // Idempotent: the threshold can be hit by either release_ref (scope_end,
-    // Orch thread) or try_consume (consumer's deferred release, scheduler
-    // thread). Whichever fires last wins; subsequent callers see CONSUMED
-    // and bail.
-    TaskState expected = TaskState::COMPLETED;
-    if (!s.state.compare_exchange_strong(
-            expected, TaskState::CONSUMED, std::memory_order_acq_rel, std::memory_order_acquire
-        )) {
-        expected = TaskState::FAILED;
-        if (!s.state.compare_exchange_strong(
-                expected, TaskState::CONSUMED, std::memory_order_acq_rel, std::memory_order_acquire
-            )) {
-            return false;
-        }
+    {
+        // A new retaining edge can land after try_consume reads its threshold.
+        // Recheck under the lock used to attach that edge. Once CONSUMED is
+        // visible, a later submit skips this producer entirely.
+        std::lock_guard<std::mutex> lk(s.fanout_mu);
+        const auto state = s.state.load(std::memory_order_acquire);
+        if (state != TaskState::COMPLETED && state != TaskState::FAILED) return false;
+        if (s.fanout_total && s.fanout_released.load(std::memory_order_acquire) <= s.fanout_total) return false;
+        s.state.store(TaskState::CONSUMED, std::memory_order_release);
     }
 
+    s.spmd_payload.reset();
     RunId run_id = s.run_id;
     mark_task_ended(slot);
     tensormap_->erase_task_outputs(run_id, slot, s.output_keys);

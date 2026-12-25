@@ -625,10 +625,6 @@ extern "C" aclError aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent event) {
     }
     return step("wait", stream, event);
 }
-extern "C" aclError aclrtEventGetTimestamp(aclrtEvent, uint64_t *timestamp) {
-    *timestamp = 1000;
-    return 0;
-}
 extern "C" aclError aclrtGetThreadLastTaskId(uint32_t *out) {
     *out = ++last_task_id;
     return 0;
@@ -1023,6 +1019,8 @@ public:
         device_id_ = -1;
     }
 };
+static const std::vector<std::string> kCallerLaunchSteps{"publish", "record", "wait",   "core",  "record",
+                                                         "cpu",     "wait",   "record", "record"};
 static void check(int fault, bool capturing) {
     fail_at = fault;
     capture = capturing;
@@ -1054,27 +1052,22 @@ static void check(int fault, bool capturing) {
         assert(outcome.rc == 0 && outcome.progress == LaunchProgress::Complete);
         const auto streams = outcome.active->prepared->streams;
         assert(streams.aicpu == caller && streams.aicore != caller);
+        assert(trace == kCallerLaunchSteps);
         assert(
-            (trace ==
-             std::vector<std::string>{
-                 "publish", "record", "wait", "record", "core", "record", "cpu", "wait", "record", "record", "record"
+            (stream_trace ==
+             std::vector<void *>{
+                 caller, caller, streams.aicore, streams.aicore, streams.aicore, caller, caller, caller, caller
              })
-        );
-        assert(
-            (stream_trace == std::vector<void *>{
-                                 caller, caller, streams.aicore, streams.aicore, streams.aicore, streams.aicore, caller,
-                                 caller, caller, caller, caller
-                             })
         );
     }
     if (fault == 0) {
         // Each wait names its own record, not just the expected stream.
-        for (const auto edge : {std::pair{1, 2}, std::pair{5, 7}}) {
+        for (const auto edge : {std::pair{1, 2}, std::pair{4, 6}}) {
             assert(event_trace[edge.first] != nullptr);
             assert(event_trace[edge.first] == event_trace[edge.second]);
         }
-        assert(event_trace[1] != event_trace[5]);
-        assert(event_trace[10] != event_trace[9]);
+        assert(event_trace[1] != event_trace[4]);
+        assert(event_trace[8] != event_trace[7]);
     }
     runner.finish();
     assert(release_slot_persistent_args(slot, allocator) == 0);
@@ -1293,7 +1286,6 @@ static void check_clock_export(uint32_t mode, const std::filesystem::path &direc
     std::memset(original, 0, get_runtime_size());
     std::memset(successor, 0, get_runtime_size());
     CallConfig config;
-    config.set_outer_calendar_hash(0);
     const std::string prefix = directory.string();
     assert(prefix.size() < sizeof(config.output_prefix));
     std::memcpy(config.output_prefix, prefix.c_str(), prefix.size() + 1);
@@ -1403,7 +1395,6 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
-    config.set_outer_calendar_hash(0);
     const NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     const int prepare_rc = simpler_prepare_run(runner, storage, 1, &args, &config, &descriptor);
     std::fprintf(stderr, "observer scenario=%s mode=%u prepare_rc=%d\n", scenario.c_str(), mode, prepare_rc);
@@ -1452,7 +1443,6 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
     if (program_output) {
         assert(host_output == std::vector<uint8_t>(host_output.size(), 0x71));
         assert(output_stream == original_streams.aicpu);
-        // Timing markers can be interleaved with the join. Match the actual boundary events.
         const auto core_done = runner->boundary_event(original_identity, RunCompletionFence::StreamRole::Aicore);
         const auto cpu_done = runner->boundary_event(original_identity, RunCompletionFence::StreamRole::Aicpu);
         assert(core_done && cpu_done);
@@ -1620,7 +1610,6 @@ static void check_owned_unknown_close(const std::string &scenario) {
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
-    config.set_outer_calendar_hash(0);
     const NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     const int prepare_rc = simpler_prepare_run(runner, storage, 1, &args, &config, &descriptor);
     std::fprintf(stderr, "owned-close scenario=%s prepare_rc=%d\n", scenario.c_str(), prepare_rc);
@@ -1935,12 +1924,7 @@ static void check_metadata_publication(int fault, bool drain_fails = false) {
     } else {
         assert(outcome.rc == 0 && outcome.progress == LaunchProgress::Complete);
         assert(target == 37);
-        assert(
-            (trace ==
-             std::vector<std::string>{
-                 "publish", "record", "wait", "record", "core", "record", "cpu", "wait", "record", "record", "record"
-             })
-        );
+        assert(trace == kCallerLaunchSteps);
         const auto streams = outcome.active->prepared->streams;
         for (size_t i : {0u, 1u})
             assert(stream_trace[i] == streams.aicpu);
@@ -2409,7 +2393,6 @@ static void check_capture_host_effect_refusal() {
     assert(storage != nullptr);
     std::memset(storage, 0, get_runtime_size());
     CallConfig config;
-    config.set_outer_calendar_hash(0);
     NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     for (auto direction : {ArgDirection::OUT, ArgDirection::INOUT}) {
         runner.install_host_effect(direction);
@@ -2478,7 +2461,6 @@ static void check_standalone_collector_close(const std::string &scenario) {
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
-    config.set_outer_calendar_hash(0);
     const NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     assert(simpler_prepare_run(runner, storage, 1, &args, &config, &descriptor) == 0);
     // Inject the close failure after private worker initialization completes.
@@ -2783,7 +2765,6 @@ static int check_capture_submission(bool borrowed, int fault) {
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
-    config.set_outer_calendar_hash(0);
     NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     const auto prepare = borrowed ? simpler_prepare_caller_run : simpler_prepare_run;
     const bool a6 = std::strcmp(get_platform(), "a6") == 0;
@@ -3038,8 +3019,7 @@ int main(int argc, char **argv) {
     check_arena_growth(SIMPLER_MODE_PROGRAM);
     check_arena_growth(SIMPLER_MODE_KERNEL);
     check(0, false);
-    // Positions 4 and 9 are optional timing marks; their failure is deliberately non-fatal.
-    for (int fault : {1, 2, 3, 5, 6, 7, 8, 10, 11})
+    for (int fault = 1; fault <= static_cast<int>(kCallerLaunchSteps.size()); ++fault)
         check(fault, false);
     check(0, true);
     next_stream = next_event = 0;

@@ -17,8 +17,12 @@
 #include "../../../l0_swa/kernels/orchestration/deploy.h"
 
 namespace dsv41::indexed_layer {
+struct Outputs {
+    orchestration::Tasks cache, selection, activations;
+};
+
 template <class DeployCache>
-inline orchestration::Tasks deploy(
+inline Outputs deploy_indexed(
     orchestration::Composition &graph, const ChipTaskArgs &root, DeployCache deploy_cache,
     const orchestration::Tasks &incoming = {}, [[maybe_unused]] bool use_engram = true
 ) {
@@ -55,7 +59,18 @@ inline orchestration::Tasks deploy(
     const auto window = window_cache::deploy_phase(graph, *front.cache, true, updated);
     const auto post_args = b::idx_postblock(root);
     const auto post = q::deploy(graph, *post_args, joined(visible, joined(qb, weights_ready)));
-    const auto attended = deploy_scan_attention(graph, root, stored, post, visible, window);
-    return l0_swa::deploy_output_ffn(graph, root, attended);
+    const auto scan = b::scan(root);
+    const auto selected = retrieval::deploy(graph, *scan, joined(stored, post), true);
+    const auto attention = b::attention(root);
+    const auto attended = sparse_attn::deploy(graph, *attention, joined(selected, joined(visible, window)));
+    return {stored, selected, l0_swa::deploy_output_ffn(graph, root, attended)};
+}
+
+template <class DeployCache>
+inline orchestration::Tasks deploy(
+    orchestration::Composition &graph, const ChipTaskArgs &root, DeployCache deploy_cache,
+    const orchestration::Tasks &incoming = {}, [[maybe_unused]] bool use_engram = true
+) {
+    return deploy_indexed(graph, root, deploy_cache, incoming, use_engram).activations;
 }
 }  // namespace dsv41::indexed_layer

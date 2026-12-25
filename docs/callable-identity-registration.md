@@ -406,6 +406,13 @@ is installed. Lambdas, nested functions, closures and functions defined in
 `__main__` cannot serve as child orchestrations. Pass task data and program
 handles through `TaskArgs`. SubWorker functions still support serialization.
 
+Python orchestration and SubWorker callbacks must be synchronous. Registration
+checks the callable, including its `__call__` method, nested `functools.partial`
+objects and decorators that expose `__wrapped__`. It rejects coroutine functions,
+generator functions and async generator functions. The target checks imported functions
+when it loads the program. If a callback returns an awaitable, generator or async
+generator at execution time, the run fails. Ordinary return values are ignored.
+
 ```python
 with Worker(pod, platform="a2a3sim", transport="mailbox") as l4:
     stages = l4.register(stage_orch, kind="orch", level=3)
@@ -459,6 +466,21 @@ no rights. Only the original scope may release a handle. A modified,
 stale or foreign handle fails validation without consuming a valid registration.
 Orchestrator submits require handles. Their `worker` or `workers` arguments
 choose where to run each task within its registration's authorized targets.
+
+**Registration capacity.** Each scheduler in a declared tree has
+`MAX_REGISTERED_CALLABLE_IDS` (64) slots for distinct programs targeting
+its direct children. For example, L2 chip programs and SubWorker functions
+under one L3 share those 64 slots. Two L3s can independently install 33 and
+32 programs. An L4 that only forwards those registrations uses no slots for
+them. The same rule applies at L5 and L6 on both transports.
+
+A root orchestration uses no child slot. Multiple handles for the same
+program share a slot until the last handle targeting a direct child is
+released, even if the program remains registered deeper in the tree.
+Each scheduler checks capacity when it receives a registration. For
+forwarded programs this happens during `init()` or a live `register()`.
+If one branch is full, a failed live registration rolls back its acquisitions
+in other branches and preserves earlier handles.
 
 With `Worker(level=...)`, the registration's `workers` argument selects
 direct SubWorkers or remote dispatchers by ID. The serialized Python
@@ -645,8 +667,8 @@ SubWorker tasks receive data only.
 
 The root validates arguments against its tree. At each scheduler boundary
 the sender intersects the registration's targets with the destination
-subtree. An empty intersection rejects the submission. A group checks every
-member before dispatch. A receiver can forward a borrowed handle further
+subtree. An empty intersection rejects the submission and reports the destination
+child's logical worker ID. A group checks every member before dispatch. A receiver can forward a borrowed handle further
 within that subtree. It cannot unregister the borrowed handle or reuse it
 after the invocation. Keep the owning registration live until the run retires.
 
@@ -803,36 +825,17 @@ Rules:
   and decrements the target-local `ref_count`.
 - A reply that returns a different `hashid` than requested is invalid.
 
-Local mailbox task callable reference (offsets are relative to the selected
-task frame):
+A [local task frame](worker-manager.md#34-frame-layout) carries the raw
+32-byte `sha256` digest before the inline arguments or shared CHIP template
+reference. The receiving mailbox determines the target namespace and
+resolves the digest in its own `identity_table`. The task frame contains
+neither a target namespace nor a child-local slot.
 
-```text
-MAILBOX_OFF_CALLABLE:
-  reserved uint64 = 0
-
-MAILBOX_OFF_ARGS:
-  callable_hash_digest: uint8[32]
-  task_args_blob: bytes
-
-task-frame trailer:
-  protocol, run_id, pipeline_slot, generation, dispatch_id
-```
-
-The local mailbox task frame is fixed to `sha256` and carries only the raw
-32-byte digest. It does not carry `target_namespace`; the receiving child
-mailbox determines the target namespace and resolves the digest in its own
-`identity_table`. Local chip mailboxes use a separate base control frame,
-two reusable request frames and a run-state table sized for the resource
-grant and handoffs. A request-frame index is independent of the lease slot.
-Only the native launch marker sets the sticky acceptance word in the
-run-state entry. See [staged progress](worker-manager.md#32-staged-progress-path).
-
-This task frame layout is a clean-break wire-format change from the prior
-integer callable-id layout where `MAILBOX_OFF_CALLABLE` carried the callable
-id. Parent and child processes must use the same mailbox layout version. There
-is no compatibility migration path in the current local fork model. The
-task-args capacity is computed after the digest prefix, so `task_args_blob`
-capacity is reduced by 32 bytes relative to a layout without the prefix.
+Local chip mailboxes use a separate base control frame, two reusable request
+frames and a run-state table sized for the resource grant and handoffs.
+The request-frame index is independent of the lease slot. Only the native
+launch marker sets the sticky acceptance word in the run-state entry.
+See [staged progress](worker-manager.md#32-staged-progress-path).
 
 Unregister uses `hashid` as the target-local primary key:
 
@@ -897,10 +900,9 @@ Submit and task records carry identities, not slots:
 
 Local mailbox task frames are hashid-based:
 
-- The local mailbox task payload is prefixed with the 32-byte `sha256` digest.
-- The existing `TaskArgs` blob follows the digest prefix.
-- Chip and sub child loops resolve `hashid -> local_slot` immediately before
-  execution.
+- Both [local request forms](worker-manager.md#34-frame-layout) use the
+  same 32-byte `sha256` digest.
+- Chip and SUB children resolve `hashid -> local_slot` in their own process.
 - A chip child retains the resolved slot and immutable payload at
   `FRAME_STAGED`. TMR and HBG both require native preparation and FIFO
   authorization for early activation.

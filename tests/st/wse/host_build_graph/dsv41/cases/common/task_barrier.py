@@ -18,9 +18,9 @@ from pathlib import Path
 from simpler_setup.tools.wse.barrier_records import associate, endpoint, read_records
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 
-from ...common.topology import CORES, physical_core_id
+from ...common.topology import CORES, interleaved_owner, physical_core_id
 from ...operators.retrieval.kernels.orchestration import layout as scan_layout
-from .graph_dependencies import assert_front_branch_independence
+from .graph_dependencies import assert_front_branch_independence, resident_layer_graphs
 
 
 def _members(devices, cores):
@@ -199,10 +199,12 @@ def _layer_groups(binding, orders):
     return groups
 
 
-def _paged_graph(layer, folder, expected):
+def _paged_graph(layer, folder, expected, doc=None):
     """Resolve real task IDs, including both K130 submissions, from each physical dispatch."""
-    doc = json.loads((folder / "deps.json").read_bytes())
-    assert_front_branch_independence(folder / "deps.json")
+    standalone = doc is None
+    if standalone:
+        doc = json.loads((folder / "deps.json").read_bytes())
+        assert_front_branch_independence(folder / "deps.json")
     edges = {(str(e["pred"]), str(e["succ"])) for e in doc["edges"] if e["source"] == "explicit"}
     ids, projected = {}, []
     orders = defaultdict(dict)
@@ -254,7 +256,8 @@ def _paged_graph(layer, folder, expected):
     if 136 in expected:
         required.append((244, 136))
     assert set(ids) == expected.keys(), (set(ids), expected.keys())
-    assert set(ids.values()) == set(orders) and len(ids) == len(doc["tasks"])
+    assert (set(ids.values()) == set(orders) if standalone else set(ids.values()) <= set(orders))
+    assert len(ids) == len(doc["tasks"])
     for a, b in required:
         assert (ids[a], ids[b]) in edges, (a, b)
     for kernel, tid in ids.items():
@@ -336,6 +339,84 @@ def _check_dispatch(binding, layer, path, expected):
     if 138 in records:
         _ordered([(task, _bounds(records[task])) for task in (138, 134, 26)])
     return _bounds(kernels.values())
+
+
+def check_chain(binding, submission=None):
+    """Join the shared single-Device submission to the combined DAG and optional PE records."""
+    assert len(binding.runs) == 1
+    expected_dense = [(0, physical_core_id(interleaved_owner(r))) for r in range(80)]
+    for layer in binding.layers.values():
+        for name in ("x", "pre_mix"):
+            assert [(ep.child, ep.core) for ep in layer.outputs[name]] == expected_dense
+    path = Path(binding.actual_prefix)
+    folders = [p.parent for p in dispatch_files(path, "dispatch_identity.json")]
+    if not folders and (path / "calendar.json").is_file():
+        folders = [path]
+    (folder,) = folders
+    (device,) = binding.device_ids
+    identities = {}
+    identity_file = folder / "dispatch_identity.json"
+    if identity_file.is_file():
+        info = json.loads(identity_file.read_bytes())
+        identities[device] = info
+        if submission is not None:
+            for key, value in submission.items():
+                if value is not None and key in info:
+                    assert info[key] == value, (key, info[key], value)
+    doc = json.loads((folder / "deps.json").read_bytes())
+    graphs = resident_layer_graphs(doc)
+    tasks = {}
+    expected_by_layer = {}
+    for number, graph in graphs.items():
+        expected = _host_orders(binding.layers[number], number, True)
+        expected_by_layer[number] = expected
+        for tid, (kernel, cores) in _paged_graph(number, folder, expected, doc=graph).items():
+            tasks[tid] = ((number, kernel), cores)
+    assert len(tasks) == len(doc["tasks"])
+    report = dict(identities=identities, layer_gaps_ns=None)
+    if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
+        return report
+    rows, headers, issues = read_records(
+        path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID")
+    )
+    kernels, rounds = associate(rows, issues)
+    assert not issues and len(headers) == 1 and kernels and rounds, issues
+    actual = Counter()
+    boundaries = defaultdict(list)
+    for begin, end in kernels.values():
+        assert begin["device_id"] == device
+        role, cores = tasks[str(begin["task_id"])]
+        assert cores[begin["block_idx"]] == begin["core_id"]
+        assert endpoint(begin) == endpoint(end)
+        actual[role, begin["core_id"], begin["pe_id"]] += 1
+        if role[1] in (136, 201):
+            boundaries[role].append((begin, end))
+    assert actual == Counter((role, core, pe) for role, cores in tasks.values() for core in cores for pe in range(4))
+    packed_down_rounds = defaultdict(list)
+    for barrier in rounds:
+        assert barrier["complete"]
+        participants = barrier["arrivals"].values()
+        roles = {tasks[str(a["task_id"])][0] for a in participants}
+        assert len(roles) == 1
+        ((number, kernel),) = roles
+        if kernel == 244 and next(iter(participants))["kind"] == "group":
+            packed_down_rounds[number].append(barrier)
+    for number, layer in binding.layers.items():
+        _check_packed_down(
+            packed_down_rounds[number],
+            binding.device_ids,
+            keep_down_shards=layer.stages["ffn"]["keep_down_shards"],
+            first_combine=_bounds(boundaries[number, 136])[0],
+            cores=expected_by_layer[number][244],
+        )
+    gaps = {}
+    for source, target in ((20, 24), (24, 25)):
+        _, end = _bounds(boundaries[source, 136])
+        begin, _ = _bounds(boundaries[target, 201])
+        assert end <= begin, (source, target)
+        gaps[f"{source}->{target}"] = begin - end
+    report["layer_gaps_ns"] = {device: gaps}
+    return report
 
 
 def check_layer(binding, layer, *, combine=False, replay=None):

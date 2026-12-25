@@ -39,14 +39,16 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "../task_interface/call_config.h"
+#include "../task_interface/callable.h"
 #include "../task_interface/data_type.h"
-#include "../task_interface/task_args_wire.h"
+#include "../task_interface/spmd_task_args.h"
 #include "../task_interface/tensor.h"
 #include "../worker/run_resource_arena.h"
 #include "../worker/device_memory_info.h"
@@ -57,6 +59,43 @@
 #include "types.h"
 
 class WorkerManager;
+
+// The only way to obtain a shared group is to check the complete snapshot
+// before resource admission. Bindings can collect Host sources in the same pass.
+class LocalSpmdGroup {
+public:
+    static std::optional<LocalSpmdGroup> prepare(
+        const SpmdTaskArgs &source, const std::vector<int32_t> &workers, const SpmdTaskArgs::Contexts &contexts,
+        const std::string &token, const ChipCallable *chip = nullptr
+    );
+
+    const SpmdTaskArgs &snapshot() const { return *plan; }
+    const std::vector<int32_t> &targets() const { return workers; }
+
+private:
+    friend class Orchestrator;
+    friend struct SpmdTaskArgsBuilder;
+
+    using HostVisitor = std::function<void(size_t, size_t, const BufferDescriptor &)>;
+    static std::optional<LocalSpmdGroup> prepare_snapshot(
+        std::shared_ptr<const SpmdTaskArgs> plan, std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts,
+        std::string token, const ChipCallable *chip, const HostVisitor &visit_host
+    );
+
+    LocalSpmdGroup(
+        std::shared_ptr<const SpmdTaskArgs> snapshot, std::vector<int32_t> targets, SpmdTaskArgs::Contexts rows,
+        std::string token
+    ) :
+        plan(std::move(snapshot)),
+        workers(std::move(targets)),
+        contexts(std::move(rows)),
+        shm_token(std::move(token)) {}
+
+    std::shared_ptr<const SpmdTaskArgs> plan;
+    std::vector<int32_t> workers;
+    SpmdTaskArgs::Contexts contexts;
+    std::string shm_token;
+};
 
 // ---------------------------------------------------------------------------
 // TaskHandle — run-scoped producer handle
@@ -153,7 +192,12 @@ public:
     SubmitResult submit_next_level_group(
         const CallableIdentity &callable, std::vector<TaskArgs> args_list, const CallConfig &config,
         const std::vector<int32_t> &worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids = {},
-        const std::vector<RemoteTaskArgsSidecar> &remote_sidecars = {}
+        const std::vector<RemoteTaskArgsSidecar> &remote_sidecars = {}, std::shared_ptr<TaskCompletion> completion = {}
+    );
+
+    SubmitResult submit_local_spmd(
+        const CallableIdentity &callable, const LocalSpmdGroup &group, const CallConfig &config,
+        const std::vector<std::vector<int32_t>> &eligible_worker_ids, std::shared_ptr<TaskCompletion> completion = {}
     );
 
     // Submit a SUB task by registered callable identity.
@@ -167,7 +211,10 @@ public:
 
     // Only the calling orchestration thread builds a run at a time. INVALID_RUN_ID
     // asks the caller to resolve the full FIFO's held head and retry admission.
-    RunId begin_run(bool hold_activation = false, bool enqueue_before_success = false);
+    RunId begin_run(
+        bool hold_activation = false, bool enqueue_before_success = false,
+        std::shared_ptr<CompletionCallbackThread> predecessor_callback = nullptr
+    );
     // Resolve an explicitly requested predecessor-success dependency. Failure
     // cancels staged descriptors before their native launch or output delivery.
     void resolve_held_run(RunId run_id, bool success);
@@ -316,8 +363,8 @@ public:
     void scope_begin();
     void scope_end();
 
-    // Wire the Scheduler's loop mutex so release_run() can safely perform an
-    // optional allocator compaction when the whole worker is quiescent.
+    // Exclude scheduler traversal while retiring consumed Groups or
+    // compacting a quiescent worker.
     void set_scheduler_loop_mutex(std::mutex *m) { sched_loop_mu_ = m; }
 
     // Attach a scheduler/endpoint failure to the task's originating run.
@@ -332,8 +379,8 @@ public:
     // erases TensorMap entries, releases the allocator slot (and implicitly
     // the slot's heap slab via last_alive).
     // Returns true iff this call performed the COMPLETED/FAILED -> CONSUMED transition.
-    // Idempotent: concurrent callers (release_ref vs try_consume) race on a
-    // CAS — only the winner returns true and runs cleanup; losers return false.
+    // The fanout lock serializes consumption with late consumer attachment.
+    // Only the caller that transitions the state performs cleanup.
     bool on_consumed(TaskSlot slot);
 
     // Route a slot whose state is already READY to the queue that owns it.
@@ -386,8 +433,15 @@ private:
     RunId active_run_id_{INVALID_RUN_ID};
     size_t begin_run_waiters_{0};
 
-    // Scheduler's loop mutex (not owned). Held across optional quiescent
-    // compaction so the scheduler cannot retain a slot pointer being removed.
+    // Only the single builder submits dependencies. A half-open range identifies
+    // successful Groups no longer stored in the ring without reusing their ids.
+    TaskHandle retired_begin_{};
+    TaskSlot retired_end_{INVALID_SLOT};
+    bool retired_group(RunId run_id, TaskSlot slot) const;
+    void retire_feedback_groups(RunState &run);
+
+    // Scheduler's loop mutex (not owned). Held across compaction so the
+    // scheduler cannot retain a slot pointer being removed.
     std::mutex *sched_loop_mu_{nullptr};
 
     // Returns nullptr for an unknown id. Bookkeeping reached from the
@@ -454,9 +508,10 @@ private:
     // Number of consecutive runs eligible for activation, including the
     // active head. Both the scheduler and observation path hold runs_mu_.
     size_t launchable_prefix_size_locked() const;
+    struct Inputs;
     void collect_run_resources(
         const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
-        const std::vector<TaskArgs> &args_list, const std::vector<int32_t> &worker_ids,
+        const Inputs &inputs, const std::vector<int32_t> &worker_ids,
         const std::vector<RemoteTaskArgsSidecar> &remote_sidecars
     );
     bool comm_allows_early_launch_locked(const RunState &successor, size_t index) const;
@@ -485,12 +540,14 @@ private:
         WorkerType worker_type, const CallableIdentity &callable, const CallConfig &config,
         std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids = {},
         std::vector<std::vector<int32_t>> eligible_worker_ids = {},
-        std::vector<RemoteTaskArgsSidecar> remote_sidecars = {}, std::shared_ptr<TaskCompletion> completion = {}
+        std::vector<RemoteTaskArgsSidecar> remote_sidecars = {}, std::shared_ptr<TaskCompletion> completion = {},
+        const LocalSpmdGroup *spmd = nullptr
     );
     SubmitResult build_task_slot(
         const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
         const CallConfig &config, std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids,
-        std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion
+        std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion,
+        const LocalSpmdGroup *spmd
     );
 
     // Size, in aligned bytes, an OUTPUT tensor should occupy in the HeapRing.
@@ -505,9 +562,12 @@ private:
         std::vector<TaskArgs> &args_list, const std::vector<RemoteTaskArgsSidecar> &remote_sidecars
     );
 
+    bool assign_group_lease(RunState &run, TaskSlotState &next, const TaskSlotState &prev, bool device_edge);
+
     struct ProducerDependency {
         TaskSlot slot{INVALID_SLOT};
         bool retain{false};
+        bool device_only{false};
     };
 
     // Walk the tags of each TaskArgs in `args_list`, accumulating producer
@@ -517,14 +577,15 @@ private:
     // `target_worker_ids` maps NEXT_LEVEL args_list[i] to its exact worker for
     // TensorKey construction. It is empty for SUB tasks.
     void infer_deps(
-        TaskSlot slot, const std::vector<TaskArgs> &args_list, const std::vector<int32_t> &target_worker_ids,
+        TaskSlot slot, const Inputs &inputs, const std::vector<int32_t> &target_worker_ids,
         const std::vector<RemoteTaskArgsSidecar> &remote_sidecars, std::vector<ProducerDependency> &producers,
         std::vector<TensorKey> &output_keys
     );
     void validate_explicit_deps(RunId run_id, const std::vector<TaskArgs> &args_list) const;
     void validate_worker_eligibility(
         WorkerType worker_type, const CallableIdentity &callable, const std::vector<TaskArgs> &args_list,
-        const std::vector<int32_t> &target_worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids
+        const std::vector<int32_t> &target_worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids,
+        const LocalSpmdGroup *spmd
     ) const;
     void validate_remote_sidecars(
         const std::vector<TaskArgs> &args_list, std::vector<RemoteTaskArgsSidecar> &remote_sidecars,

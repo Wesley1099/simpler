@@ -118,4 +118,5 @@ def prepare_tail(binding, inputs, front, attention):
     )
     packed = binding.stages["wo_input"]
     local_packets = len(packed["attention"]) == 16 and not packed["remote"]
-    return bind_output_ffn(binding, projection_group=6, hc_group=5, score_group=5, local_packets=local_packets)
+    projection, hc = binding.tail_groups
+    return bind_output_ffn(binding, projection_group=projection, hc_group=hc, score_group=hc, local_packets=local_packets)

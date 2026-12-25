@@ -17,18 +17,21 @@ import numpy as np
 import pytest
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import measure_owner
-from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25 import context_1k
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.runner import (
     run_with_worker,
     selection_source,
     verify_selection,
 )
+from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS, expert_owners
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id, interleaved_owner
 from tests.st.wse.host_build_graph.dsv41.layers.l20_c1_full import program as l20
 from tests.st.wse.host_build_graph.dsv41.layers.l24_c1_reindex import program as l24
 from tests.st.wse.host_build_graph.dsv41.layers.l25_c1_reuse import program as l25
+from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25 import program
+from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25.kernels.orchestration import layout
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 pytestmark = [
@@ -68,25 +71,60 @@ def check_history(inputs, expected):
 
 def check_misbound_source(chain):
     worker = chain.worker
+    assert chain.completion.finalized
     peer = selection_source(worker, chain.layers[24].stages["reindex"].arenas[0, 1])
-    saved = read(worker, peer, "<u8", (1,)).tobytes()
-    wrong = chain.layers[20].outputs["selection_fa"][0, 0, 0]
-    try:
-        upload(worker, peer.address, int(wrong.address.base).to_bytes(8, "little"))
-        with pytest.raises(AssertionError, match="wrong L24 selection source"):
-            verify_selection(chain, 0, 1)
-    finally:
-        upload(worker, peer.address, saved)
+    key = (0, 0, 0)
+    earlier = chain.layers[20].outputs["selection_fa"]
+    latest = chain.layers[24].outputs["selection_fa"]
+    # The shared batch keeps the real directory immutable through the final read.
+    with pytest.raises(ValueError, match="overlaps retained"):
+        upload(worker, peer.address, int(earlier[key].address.base).to_bytes(8, "little"))
+    # Reverse the expected producer labels while reading the original device pointer.
+    first, second = earlier[key], latest[key]
+    with (
+        patch.dict(earlier, {key: second}),
+        patch.dict(latest, {key: first}),
+        pytest.raises(AssertionError, match="wrong L24 selection source"),
+    ):
+        verify_selection(chain, 0, 1)
+    verify_selection(chain, 0, 1)
 
 
 def _check_release(chain):
     worker = chain.worker
+    proof = chain.layers[20].candidate_publication
+    regions = (*proof.held.regions, *proof.selection.held.regions, *proof.page_owner.regions)
     assert worker._fixed_allocations
     chain.close()
     assert not worker._fixed_allocations
+    storage.preflight(worker, regions)
+    for owner in (proof.held, proof.selection.held):
+        assert storage.publication(worker, owner.regions[0].starts[0]) is None
+        with pytest.raises(ValueError, match="no longer live"):
+            owner.require_published(worker)
 
 
-def _check_candidates(producer, consumer, inputs):
+def _check_failed_preparation(chain, inputs, work):
+    """A malformed L25 Combine input must not launch or leave earlier layers resident."""
+    worker = chain.worker
+    malformed = replace(inputs[25], remote_expert_outputs=inputs[25].remote_expert_outputs[:, :2])
+    with (
+        patch.object(worker, "submit", side_effect=AssertionError("partial chain reached submission")),
+        pytest.raises(ValueError, match="Combine requires remote expert outputs"),
+    ):
+        program.deploy(
+            worker,
+            {**inputs, 25: malformed},
+            built={n: layer.built for n, layer in chain.layers.items()},
+            build_dir=work / "rejected",
+            device_ids=chain.device_ids,
+        )
+    assert not worker._fixed_allocations and not storage.quarantined(worker)
+    proof = chain.layers[20].candidate_publication
+    storage.preflight(worker, (*proof.held.regions, *proof.selection.held.regions, *proof.page_owner.regions))
+
+
+def _check_candidates(producer, consumer, inputs, foreign):
     worker = producer.worker
     incoming = consumer.resident_inputs
     rows = incoming["cand_pool"]
@@ -111,8 +149,12 @@ def _check_candidates(producer, consumer, inputs):
                 upload(worker, rows[last].address, header.tobytes())
         mixed = dict(rows)
         mixed[last] = replace(rows[last])
-        for bad in (dict(cand_pool=mixed), dict(completion=consumer.completion)):
-            with pytest.raises(ValueError, match="successful ordered publication"):
+        for bad, reason in (
+            (dict(cand_pool=mixed), "successful ordered publication"),
+            (dict(completion=foreign), "successful ordered publication"),
+            (dict(completion=None), "actual native whole-run completion"),
+        ):
+            with pytest.raises(ValueError, match=reason):
                 l24.deploy(
                     worker,
                     dict(vars(inputs), incoming=dict(incoming, **bad)),
@@ -127,7 +169,7 @@ def _check_candidates(producer, consumer, inputs):
     )
 
 
-def _check_page_and_selection_lifetime(chain, inputs):
+def _check_page_and_selection_lifetime(chain, inputs, foreign):
     worker = chain.worker
     published = chain.layers[20].candidate_publication
     producer, consumer = chain.layers[24], chain.layers[25]
@@ -167,7 +209,8 @@ def _check_page_and_selection_lifetime(chain, inputs):
         for bad, reason in (
             (dict(page_bindings=changed), "external page bindings"),
             (dict(selection_fa=replaced), "completed L24 publication"),
-            (dict(completion=consumer.completion), "completed L24 publication"),
+            (dict(completion=foreign), "completed L24 publication"),
+            (dict(completion=None), "actual native whole-run completion"),
         ):
             with pytest.raises(ValueError, match=reason):
                 l25.deploy(
@@ -182,39 +225,52 @@ def _check_page_and_selection_lifetime(chain, inputs):
 
 def test_l20_l24_l25(request, wse_chain_worker, st_device_ids, wse_chain_work):
     work = wse_chain_work / "l20_l24_l25"
-    chain, inputs, expected, *_ = run_with_worker(
+    with run_with_worker(
         wse_chain_worker,
         "l20_l24_l25",
         work,
         chip_level=requested_chip_level(request),
         pto_isa_root=None,
         device_ids=st_device_ids,
-    )
-    request.addfinalizer(lambda: _check_release(chain))
+    ) as (chain, inputs, expected):
+        check_history(inputs, expected)
+        _check_controls(chain, inputs)
+        _check_release(chain)
+        _check_failed_preparation(chain, inputs, work)
+
+
+def _check_controls(chain, inputs):
     producer, consumer = chain.layers[20], chain.layers[24]
-    check_history(inputs, expected)
     check_misbound_source(chain)
-    _check_candidates(producer, consumer, inputs[24])
-    _check_page_and_selection_lifetime(chain, inputs)
+    # Every layer shares the same successful completion. A host-only control supplies an unrelated one.
+    handle = chain.worker.register(lambda *_: None, kind="orch")
+    try:
+        foreign = chain.worker.submit(handle)
+        foreign.wait(timeout=1200)
+    finally:
+        chain.worker.unregister(handle)
+    assert foreign.finalized and foreign is not chain.completion
+    _check_candidates(producer, consumer, inputs[24], foreign)
+    _check_page_and_selection_lifetime(chain, inputs, foreign)
     assert consumer.resident_inputs["index_cache_basis"] == producer.layer_contract["index_cache_basis"]
     options = dict(inputs[20].options)
     del options["index_history_basis"]
     with pytest.raises(ValueError, match="index K history"):
         l20.deploy(
-            wse_chain_worker,
+            chain.worker,
             dict(vars(inputs[20]), options=options),
             built=producer.built,
             build_dir=producer.build_dir,
-            device_ids=st_device_ids,
+            device_ids=chain.device_ids,
         )
     changed = dict(inputs[24].options, li_hadamard_transpose=np.zeros((128, 128), "<u2"))
     with pytest.raises(ValueError, match="index K history"):
         l24.deploy(
-            wse_chain_worker,
+            chain.worker,
             dict(vars(inputs[24]), options=changed, incoming=consumer.resident_inputs),
             built=consumer.built,
             build_dir=consumer.build_dir,
-            device_ids=st_device_ids,
+            device_ids=chain.device_ids,
         )
 
     zeros = np.zeros((1, 1), dtype=np.float32)
@@ -236,19 +292,35 @@ def test_remapped_multilayer_outputs(request, wse_chain_worker, st_device_ids, w
         }
         for layer in (20, 24, 25)
     }
-    chain, *_ = run_with_worker(
+    with run_with_worker(
         wse_chain_worker,
         "l20_l24_l25",
         wse_chain_work / "remapped",
         device_ids=st_device_ids,
         chip_level=requested_chip_level(request),
         stage_placements=placements,
-    )
-    request.addfinalizer(lambda: _check_release(chain))
-    for layer, layouts in placements.items():
-        stages = chain.layers[layer].stages
-        assert tuple(core for _, core in stages["wo_projection"]["placement"]) == tuple(
-            layouts["wo_projection"][interleaved_owner(rank)] for rank in range(80)
-        )
-        for stage in ("gate", "ffn"):
-            assert stages[stage]["owners"] == expert_owners(placement=layouts[stage])
+    ) as (chain, _, _):
+        for layer, layouts in placements.items():
+            stages = chain.layers[layer].stages
+            assert tuple(core for _, core in stages["wo_projection"]["placement"]) == tuple(
+                layouts["wo_projection"][interleaved_owner(rank)] for rank in range(80)
+            )
+            for stage in ("gate", "ffn"):
+                assert stages[stage]["owners"] == expert_owners(placement=layouts[stage])
+        _check_release(chain)
+
+
+def test_rejected_sram_plan_releases_chain(wse_chain_worker, st_device_ids, tmp_path):
+    worker = wse_chain_worker
+    initial = set(worker._fixed_allocations)
+    inputs = context_1k.make_inputs("l20_l24_l25")
+    _, remote = context_1k.evaluate_chain(inputs)
+    inputs = {i: replace(sample, remote_expert_outputs=remote[i]) for i, sample in inputs.items()}
+    built = program.build(build_dir=tmp_path)
+    with (
+        patch.object(layout, "CODE_OFFSET", 0),
+        patch.object(worker, "submit", side_effect=AssertionError("invalid SRAM plan reached launch")),
+        pytest.raises(ValueError, match="exceeds the application boundary"),
+    ):
+        program.deploy(worker, inputs, built=built, build_dir=tmp_path, device_ids=st_device_ids)
+    assert set(worker._fixed_allocations) == initial

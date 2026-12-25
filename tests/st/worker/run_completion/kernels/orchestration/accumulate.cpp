@@ -8,15 +8,24 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "orchestration_api.h"  // NOLINT(build/include_subdir)
 
-#include <gtest/gtest.h>
+extern "C" __attribute__((visibility("default"))) OrchestrationConfig accumulate_config(const ChipTaskArgs &) {
+    return {.expected_arg_count = 3};
+}
 
-#include "comm/sdma_cmo_prefetch.h"
+extern "C" __attribute__((visibility("default"))) void accumulate(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
+    const auto &state = args.tensor(0).ref();
+    const auto &delta = args.tensor(1).ref();
+    const auto &snapshot = args.tensor(2).ref();
+    CoreTaskArgs read;
+    read.add_input(state, delta);
+    read.add_output(snapshot);
+    rt_submit_aiv_task(0, read);
 
-TEST(SdmaCmoCube, RejectsPrefetchAndWaitInSimulation) {
-    uint8_t workspace = 0;
-    uint8_t src = 0;
-    EXPECT_EQ(a5_sdma_cmo_prefetch_submit(&workspace, &src, sizeof(src)), 0U);
-    EXPECT_EQ(a5_sdma_cmo_prefetch_submit(&workspace, &src, sizeof(src), true), 0U);
-    EXPECT_FALSE(a5_sdma_cmo_prefetch_wait(&workspace, 1));
+    CoreTaskArgs advance;
+    advance.add_input(snapshot, delta);
+    advance.add_output(state);
+    rt_submit_aiv_task(0, advance);
 }

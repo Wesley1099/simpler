@@ -16,9 +16,11 @@ from simpler_setup.kernel_compiler import KernelCompiler
 from ...layers.l0_swa import program as swa
 
 # Child IDs are shared by the entire submission. Give distinct binaries their own ID.
-_C1 = {14: 246, 238: 252, 244: 245}
+_FLASH_GATE = {14: 246, 238: 252}
+_C1 = {**_FLASH_GATE, 244: 245}
 _C2 = {14: 246, 101: 247, 244: 248}
 KERNEL_VARIANTS = {
+    "swa": {**_FLASH_GATE, 244: 248},
     "c1_full": {**_C1, 101: 247},
     "c1_reindex": _C1,
     "c1_reuse": _C1,
@@ -37,7 +39,7 @@ class Table:
         self.fields = []
         self.scalars = []
 
-    def record(self, args, home):
+    def record(self, args, home, *, sram_windows=120):
         tensors, scalars = args["tensors"], args["scalars"]
         first, scalar = len(self.fields), len(self.scalars)
         words = [len(tensors), len(scalars)]
@@ -46,7 +48,7 @@ class Table:
             shape, stride = t["shapes"], t["strides"]
             passthrough = t.get("passthrough", False)
             window = home if passthrough else t["window"]
-            if passthrough and (window is None or t["window"] != 120):
+            if passthrough and (window is None or t["window"] != sram_windows):
                 raise ValueError("unexpected external backbone tensor")
             layout = (dtype, tag, tuple(shape), tuple(stride), passthrough)
             slot = self.layouts.setdefault(layout, len(self.layouts))
@@ -58,10 +60,10 @@ class Table:
             signature = ((signature ^ word) * 0x100000001B3) & ((1 << 64) - 1)
         return _values((first, len(tensors), scalar, len(scalars), f"0x{signature:x}ull"))
 
-    def write(self, path, steps, devices, layers):
+    def write(self, path, steps, devices, layers, *, sram_windows=120):
         headers = ["#pragma once"]
         rows = []
-        homes = {s.layer: 120 + i for i, s in enumerate(s for s in steps if s.family.endswith("_full"))}
+        homes = {s.layer: sram_windows + i for i, s in enumerate(s for s in steps if s.family.endswith("_full"))}
         for group, namespace in enumerate(
             ("backbone_bindings", "dsv41::mla_prolog::bindings", "dsv41::sparse_attn::bindings")
         ):
@@ -80,9 +82,9 @@ class Table:
                     else:
                         if len(records) != 1:
                             raise ValueError("each layer must bind one device")
-                        rows.append(self.record(records[0], homes.get(step.cache)))
+                        rows.append(self.record(records[0], homes.get(step.cache), sram_windows=sram_windows))
             if group == 1:
-                headers.append("inline constexpr unsigned SignatureSize = 120;")
+                headers.append(f"inline constexpr unsigned SignatureSize = {sram_windows};")
             headers.append("}")
         for alias in ("l0_bindings", "l2_bindings", "paged_bindings", "indexed_bindings"):
             headers.append(f"namespace {alias} = backbone_bindings;")
@@ -93,7 +95,7 @@ class Table:
             print("#pragma once\nnamespace dsv41::backbone {", file=out)
             print(
                 f"constexpr unsigned Layers = {len(steps)}, Stages = {len(rows) // len(steps)}, "
-                f"RootTensors = {120 + len(homes)}, Device = {devices[0]};",
+                f"RootTensors = {sram_windows + len(homes)}, Device = {devices[0]};",
                 file=out,
             )
             print("enum class Family {swa,c2_full,c2_reuse,c1_full,c1_reindex,c1_reuse};", file=out)

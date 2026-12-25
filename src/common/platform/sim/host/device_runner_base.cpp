@@ -396,19 +396,17 @@ int SimDeviceRunnerBase::ensure_device_initialized() {
     return ensure_binaries_loaded();
 }
 
-int SimDeviceRunnerBase::ensure_dma_workspace_provisioned(bool sdma_cmo) {
+int SimDeviceRunnerBase::ensure_dma_workspace_provisioned() {
     if (dma_workspace_handle_ != nullptr) {
         return 0;
     }
-    const uint32_t required_mask = sdma_workspace_mask(sdma_cmo);
-
+    const uint32_t required_mask = dma_workspace_supported_mask();
     for (int kind = 0; kind < DMA_WORKSPACE_KIND_COUNT; ++kind) {
         dma_workspace_addr_[kind] = 0;
     }
 
-    int rc = dma_workspace_provision(
-        required_mask, dma_workspace_addr_, DMA_WORKSPACE_KIND_COUNT, &dma_workspace_handle_, 0
-    );
+    int rc =
+        dma_workspace_provision(required_mask, dma_workspace_addr_, DMA_WORKSPACE_KIND_COUNT, &dma_workspace_handle_);
     if (rc != 0) {
         LOG_ERROR("dma workspace: mask=0x%x failed: %d", required_mask, rc);
         for (int kind = 0; kind < DMA_WORKSPACE_KIND_COUNT; ++kind) {
@@ -914,13 +912,6 @@ int SimDeviceRunnerBase::unregister_callable(int32_t callable_id) {
 }
 
 bool SimDeviceRunnerBase::has_callable(int32_t callable_id) const { return callables_.count(callable_id) != 0; }
-
-bool SimDeviceRunnerBase::is_calendar_pgo_disabled(int32_t callable_id) const {
-    if (calendar_pgo_disabled_) return true;
-    const std::lock_guard<std::mutex> lock(callable_registration_mu_);
-    auto it = callables_.find(callable_id);
-    return it == callables_.end() || it->second.calendar_pgo_disabled;
-}
 
 std::shared_ptr<void> SimDeviceRunnerBase::acquire_callable_host_state(
     int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory

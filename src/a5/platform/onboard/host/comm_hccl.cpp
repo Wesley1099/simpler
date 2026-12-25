@@ -48,7 +48,6 @@
 #include <array>
 #include <chrono>
 #include <condition_variable>
-#include <cassert>
 #include <cctype>
 #include <climits>
 #include <cerrno>
@@ -64,8 +63,8 @@
 #include <fstream>
 #include <functional>
 #include <memory>
-#include <new>
 #include <map>
+#include <new>
 #include <set>
 #include <optional>
 #include <sstream>
@@ -89,7 +88,6 @@
 #endif
 #include "pto/comm/async/rdma/rdma_workspace_manager.hpp"
 #include "platform_comm/sdma_workspace_onboard.h"
-#include "sdma_cmo_workspace.h"
 
 // Thin wrappers around the HCCL public APIs we use. Kept as a translation
 // layer in case we need to swap (e.g., InitConfig variant) later.
@@ -346,9 +344,31 @@ static void publish_host_cleanup_failure(CommHandle h) noexcept try {
     LOG_WARN("Host cleanup failure marker could not be published");
 }
 
+enum class BarrierPoll { Fixed, DeviceStartup };
+static constexpr auto kDomainInitialPoll = std::chrono::microseconds(200);
+static constexpr auto kBarrierPollLimit = std::chrono::milliseconds(50);
+
+struct DomainPollClock {
+    static auto now() { return std::chrono::steady_clock::now(); }
+    static void sleep_until(std::chrono::steady_clock::time_point wake) { std::this_thread::sleep_until(wake); }
+};
+
+template <typename Clock>
+static bool wait_for_domain_poll(
+    Clock &clock, std::chrono::microseconds &delay, std::chrono::microseconds limit,
+    std::chrono::steady_clock::time_point deadline
+) {
+    const auto now = clock.now();
+    if (now >= deadline) return false;
+    clock.sleep_until(std::min(deadline, now + delay));
+    delay = std::min(delay * 2, limit);
+    return true;
+}
+
+template <typename Clock = DomainPollClock>
 static bool file_barrier(
     const std::string &rootinfo_path, int rank, int nranks, const std::string &tag, uint64_t run_token,
-    int timeout_sec = 120, const std::string &abort_path = {}
+    int timeout_sec = 120, const std::string &abort_path = {}, BarrierPoll policy = BarrierPoll::Fixed, Clock clock = {}
 ) {
     const std::string my_marker = barrier_marker_path(rootinfo_path, run_token, tag, rank);
     if (!file_marker_handshake::publish_marker(my_marker)) {
@@ -356,8 +376,9 @@ static bool file_barrier(
         return false;
     }
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_sec);
+    const auto deadline = clock.now() + std::chrono::seconds(timeout_sec);
     for (int r = 0; r < nranks; ++r) {
+        auto poll_delay = policy == BarrierPoll::DeviceStartup ? kDomainInitialPoll : kBarrierPollLimit;
         std::string marker = barrier_marker_path(rootinfo_path, run_token, tag, r);
         while (true) {
             if (!abort_path.empty() && std::ifstream(abort_path).good()) {
@@ -366,14 +387,13 @@ static bool file_barrier(
             }
             std::ifstream f(marker);
             if (f.good()) break;
-            if (std::chrono::steady_clock::now() >= deadline) {
+            if (!wait_for_domain_poll(clock, poll_delay, kBarrierPollLimit, deadline)) {
                 LOG_ERROR(
                     "[comm rank %d] file_barrier('%s') timed out after %ds waiting for rank %d", rank, tag.c_str(),
                     timeout_sec, r
                 );
                 return false;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
     }
     return true;
@@ -985,12 +1005,15 @@ static bool domain_write_announce(
     return true;
 }
 
+template <typename Clock = DomainPollClock>
 static bool domain_read_announce(
     const std::string &rootinfo, uint64_t allocation_id, uint32_t peer_domain_rank, uint64_t run_token,
-    IpcAnnounceFile *out, int timeout_sec = 60, const std::string &abort_path = {}
+    IpcAnnounceFile *out, int timeout_sec = 60, const std::string &abort_path = {}, Clock clock = {}
 ) {
     std::string p = domain_announce_path(rootinfo, allocation_id, peer_domain_rank, run_token);
-    for (int i = 0; i < timeout_sec * 10; ++i) {
+    const auto deadline = clock.now() + std::chrono::seconds(timeout_sec);
+    auto poll_delay = kDomainInitialPoll;
+    while (true) {
         if (!abort_path.empty() && std::ifstream(abort_path).good()) {
             LOG_WARN(
                 "[comm] domain_read_announce(alloc_id=%llu peer_dr=%u) aborted by peer prepare failure",
@@ -1007,9 +1030,8 @@ static bool domain_read_announce(
                 return true;
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (!wait_for_domain_poll(clock, poll_delay, std::chrono::milliseconds(100), deadline)) return false;
     }
-    return false;
 }
 
 // Tag helper for allocation-scoped file barriers.  Tag is fed straight into
@@ -1030,84 +1052,26 @@ static void publish_prepare_failure(CommHandle h, const std::string &path, const
     }
 }
 
-namespace {
-// Domains borrow only the ISA view. The CCE producer has its own SQ cursors.
-struct A5SdmaOwner {
-    void *isa = nullptr;
-    SdmaCmoWorkspaceManager cmo;
+extern "C" uint32_t dma_workspace_supported_mask(void) { return uint32_t{1} << DMA_WORKSPACE_SDMA; }
 
-    int release() {
-        if (!cmo.finalize()) return COMM_RECLAMATION_UNCONFIRMED;
-        const int rc = sdma_workspace_onboard::release(isa);
-        if (rc == 0) isa = nullptr;
-        return rc;
-    }
-};
-}  // namespace
-
-extern "C" uint32_t dma_workspace_supported_mask(void) { return kSdmaWorkspaceBit | kSdmaCmoBit; }
-
-extern "C" uint32_t dma_workspace_channel_count(const void *handle) {
-    const auto *owner = static_cast<const A5SdmaOwner *>(handle);
-    assert(owner && owner->isa);
-    return pto::comm::sdma::kSdmaMaxChannelGroups + owner->cmo.channel_count();
+extern "C" int dma_workspace_channel_count(uint64_t workspace, uint32_t *count) {
+    const auto *header = reinterpret_cast<const uint8_t *>(workspace);
+    return aclrtMemcpy(
+        count, sizeof(*count), header + pto::comm::sdma::kSdmaTotalQueueNumOffset, sizeof(*count),
+        ACL_MEMCPY_DEVICE_TO_HOST
+    );
 }
 
-extern "C" int dma_workspace_provision(
-    uint32_t required_mask, uint64_t *addr_out, int count, void **handle_out, int32_t stream_sync_timeout_ms
-) {
-    if (!addr_out || !handle_out || count < 0) return -1;
-    *handle_out = nullptr;
-    std::fill_n(addr_out, count, 0);
-    if (!required_mask) return 0;
-    const bool cmo = (required_mask & kSdmaCmoBit) != 0;
-    if ((required_mask & ~dma_workspace_supported_mask()) || !(required_mask & kSdmaWorkspaceBit) ||
-        count <= DMA_WORKSPACE_SDMA)
-        return -1;
-
-    std::unique_ptr<A5SdmaOwner> owner(new (std::nothrow) A5SdmaOwner);
-    if (!owner) return -1;
-    int rc = sdma_workspace_onboard::provision(kSdmaWorkspaceBit, addr_out, count, &owner->isa, kA5SdmaPrefixBytes);
-    if (rc != 0) {
-        if (owner->isa) *handle_out = owner.release();
-        return rc;
-    }
-    if (cmo) rc = owner->cmo.init(stream_sync_timeout_ms);
-    if (rc == 0) {
-        const uint64_t address = owner->cmo.address();
-        auto *prefix = reinterpret_cast<void *>(addr_out[DMA_WORKSPACE_SDMA] - kA5SdmaPrefixBytes);
-        rc = aclrtMemcpy(prefix, sizeof(address), &address, sizeof(address), ACL_MEMCPY_HOST_TO_DEVICE);
-    }
-    if (rc != 0) {
-        LOG_ERROR("A5 CMO initialization failed: %d", rc);
-        addr_out[DMA_WORKSPACE_SDMA] = 0;
-        if (owner->release() != 0) {
-            *handle_out = owner.release();
-            if (rc == -1) return COMM_RECLAMATION_UNCONFIRMED;
-        }
-        return rc;
-    }
-    *handle_out = owner.release();
-    return 0;
+extern "C" int dma_workspace_provision(uint32_t required_mask, uint64_t *addr_out, int count, void **handle_out) {
+    return sdma_workspace_onboard::provision(required_mask, addr_out, count, handle_out);
 }
 
-extern "C" int dma_workspace_release(void *handle) {
-    auto *owner = static_cast<A5SdmaOwner *>(handle);
-    if (!owner) return 0;
-    if (owner->release() != 0) return COMM_RECLAMATION_UNCONFIRMED;
-    delete owner;
-    return 0;
-}
+extern "C" int dma_workspace_release(void *handle) { return sdma_workspace_onboard::release(handle); }
 
-extern "C" void dma_workspace_abandon_after_reset(void *handle) {
-    std::unique_ptr<A5SdmaOwner> owner(static_cast<A5SdmaOwner *>(handle));
-    if (owner) sdma_workspace_onboard::abandon_after_reset(owner->isa);
-}
+extern "C" void dma_workspace_abandon_after_reset(void *handle) { sdma_workspace_onboard::abandon_after_reset(handle); }
 
-extern "C" void comm_bind_sdma_workspace(CommHandle h, const void *handle) {
-    const auto *owner = static_cast<const A5SdmaOwner *>(handle);
-    h->sdma_workspace =
-        owner && !owner->cmo.reclamation_unconfirmed() ? sdma_workspace_onboard::view(owner->isa) : CommWorkspace{};
+extern "C" void comm_bind_sdma_workspace(CommHandle h, const void *owner) {
+    h->sdma_workspace = sdma_workspace_onboard::view(owner);
 }
 
 static uint32_t compiled_comm_workspaces() {
@@ -2094,7 +2058,8 @@ static int domain_alloc_via_ipc(
     // and DISABLE_PID_VALIDATION allows peer handle imports after this barrier.
     // URMA domains synchronize here before initializing their workspace.
     if (!file_barrier(
-            rootinfo, my_dr, subset_n, domain_barrier_tag(allocation_id, "p2p_ready"), run_token, 120, abort_path
+            rootinfo, my_dr, subset_n, domain_barrier_tag(allocation_id, "p2p_ready"), run_token, 120, abort_path,
+            BarrierPoll::DeviceStartup
         )) {
         return -1;
     }

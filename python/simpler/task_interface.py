@@ -67,7 +67,6 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     MAILBOX_RUN_ENTRY_TABLE_OFFSET,
     MAILBOX_SIZE,
     MAILBOX_STATE_VALUES,
-    MAILBOX_TASK_PROTOCOL_VERSION,
     MAX_REGISTERED_CALLABLE_IDS,
     MAX_TENSOR_DIMS,
     MAX_WIRE_TENSOR_DIMS,
@@ -133,7 +132,7 @@ from _task_interface import (
     scalar_to_uint64 as _native_scalar_to_uint64,
 )
 
-from .buffer import AccessMode, AddressSpace, Buffer, ImportContext, ImportRegistry, Tensor, TensorTransfer
+from .buffer import AddressSpace, Buffer, ImportContext, ImportRegistry, Tensor, TensorTransfer
 from .comm_domain import CommDomainRef, normalize_workspace_engines, seal_host_mappings
 from .comm_endpoints import DEVICE_AICPU
 
@@ -145,14 +144,7 @@ def _validate_host_control_access(target: ChipCallable | None, args: TaskArgs) -
     for i in args._host_control_slots():
         buffer = args.tensor(i).buffer
         direction = target.sig(i) if target is not None and i < target.sig_count else None
-        needed = {
-            ArgDirection.IN: AccessMode.READ,
-            ArgDirection.OUT: AccessMode.WRITE,
-            ArgDirection.INOUT: AccessMode.READWRITE,
-        }.get(direction)
-        # Wire TaskArgs do not carry dependency tags. The callable signature governs
-        # actual host reads/writes, so a weaker caller tag cannot widen the grant.
-        if needed is None or buffer.access not in (needed, AccessMode.READWRITE):
+        if direction is None or not _ti_module._host_access_permits(buffer.access, direction):
             raise ValueError(
                 f"argument {i}: HOST/{args.transfer(i).name} access grant does not cover callable direction {direction}"
             )
@@ -290,7 +282,6 @@ __all__ = [
     "MAILBOX_PREPARATION_DISPOSITION_VALUES",
     "MAILBOX_ARGS_CAPACITY",
     "MAILBOX_OFF_TEARDOWN_REPORT",
-    "MAILBOX_TASK_PROTOCOL_VERSION",
     "SIMPLER_TEARDOWN_REPORT_BYTES",
     "TEARDOWN_REPORT_SCHEMA",
     "read_args_from_blob",
@@ -2029,9 +2020,8 @@ class ChipWorker:
             log_level: Threshold (10=DEBUG, 20=INFO, 25=TIMING, 30=WARN,
                 40=ERROR, 60=NUL). Defaults to a snapshot of the simpler
                 logger via `_log.get_current_config()`.
-            runtime_env: Ring capacities and the A5 CMO request are copied at
-                initialization. An owned A5 Program worker creates requested
-                CMO queues at that point. Borrowed contexts reject the request.
+            runtime_env: Runtime capacities copied at initialization. The worker
+                provisions storage as needed within the declared capacities.
             workspace_budget_bytes: Finite byte budget for this context's
                 workspace regions — the per-slot retained temporary buffer and
                 the three pooled arena regions. 0 (the default) enforces no
