@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+from simpler.task_interface import TaskArgs
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import measure_owner
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25 import context_1k
@@ -32,7 +33,7 @@ from tests.st.wse.host_build_graph.dsv41.layers.l24_c1_reindex import program as
 from tests.st.wse.host_build_graph.dsv41.layers.l25_c1_reuse import program as l25
 from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25 import program
 from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25.kernels.orchestration import layout
-from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
+from tests.st.wse.host_build_graph.scene_helpers import build_callable, requested_chip_level
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -223,7 +224,7 @@ def _check_page_and_selection_lifetime(chain, inputs, foreign):
     published.selection.verify(worker, producer.device_ids, incoming)
 
 
-def test_l20_l24_l25(request, wse_chain_worker, st_device_ids, wse_chain_work):
+def test_l20_l24_l25(request, wse_chain_worker, st_platform, st_device_ids, wse_chain_work):
     work = wse_chain_work / "l20_l24_l25"
     with run_with_worker(
         wse_chain_worker,
@@ -234,18 +235,25 @@ def test_l20_l24_l25(request, wse_chain_worker, st_device_ids, wse_chain_work):
         device_ids=st_device_ids,
     ) as (chain, inputs, expected):
         check_history(inputs, expected)
-        _check_controls(chain, inputs)
+        _check_controls(chain, inputs, st_platform)
         _check_release(chain)
         _check_failed_preparation(chain, inputs, work)
 
 
-def _check_controls(chain, inputs):
+def _check_controls(chain, inputs, platform):
     producer, consumer = chain.layers[20], chain.layers[24]
     check_misbound_source(chain)
-    # Every layer shares the same successful completion. A host-only control supplies an unrelated one.
-    handle = chain.worker.register(lambda *_: None, kind="orch")
+    # Every layer shares the same successful completion. An empty chip callable supplies an unrelated one.
+    empty = build_callable(
+        platform,
+        Path(__file__).resolve().parents[4] / "direct_launch/kernels",
+        "empty_orch.cpp",
+        [],
+        [],
+    )
+    handle = chain.worker.register(empty)
     try:
-        foreign = chain.worker.submit(handle)
+        foreign = chain.worker.submit(handle, TaskArgs())
         foreign.wait(timeout=1200)
     finally:
         chain.worker.unregister(handle)
