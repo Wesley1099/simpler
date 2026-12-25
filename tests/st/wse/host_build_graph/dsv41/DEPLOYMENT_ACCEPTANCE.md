@@ -7,9 +7,8 @@ placement, tolerance policy and actual observations for each revision.
 ## Invocation and dependencies
 
 - Count one Host submit, one Device dispatch and one terminal Run per
-  independent operator or layer invocation. The resident L20, L24 and L25
-  chain submits three times on the same L2 Worker. Count checks of completed
-  predecessor handles separately. Record actual Task IDs and Block counts.
+  independent operator, layer, or resident L20, L24 and L25 chain invocation
+  on the same L2 Worker. Record actual Task IDs and Block counts.
 - In Layer 2 C2 Full, verify one K138 Task with 120 Blocks and one K134 Task
   with 80 Blocks. Verify the K138 to K134 edge and the actual Query and
   Window producers for K134. Trace QA and Query independently of KV in

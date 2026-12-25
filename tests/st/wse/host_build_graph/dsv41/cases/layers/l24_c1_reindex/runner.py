@@ -73,7 +73,7 @@ def run_with_worker(worker, case, work, *, chip_level=0, built=None, config=None
         actual,
         expected,
         {name: spec["owners"] for name, spec in specs.items()},
-        provenance=inputs.incoming["provenance"],
+        provenance=inputs.incoming.get("provenance"),
     )
     functional = dict(
         indexer=verify_indexer(binding),

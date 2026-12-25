@@ -38,11 +38,12 @@ python -m pytest "$cases/cases/layers/l3_c2_reuse" "$cases/cases/layers/l25_c1_r
 
 ## Resident L20, L24 and L25 chain
 
-The chain submits one Chip callable per layer on the same L2 Worker. After
-each Run completes, the next layer binds the producer's SRAM views in place.
-L24 and L25 share the L20 GM cache, and L25 uses the 80 selection headers
-published by L24. Layer output placement overrides use flat physical Core
-lists keyed by stage and layer number.
+The chain plans all three layers in one SRAM binding and submits one combined
+Chip callable on the same L2 Worker, with one Device dispatch and one final
+wait. L24 and L25 bind the producer's SRAM views in place and share the L20 GM
+cache, and L25 uses the 80 selection headers published by L24. Layer output
+placement overrides use flat physical Core lists keyed by stage and layer
+number.
 
 ```bash
 python -m pytest tests/st/wse/host_build_graph/dsv41/cases/multilayers/l20_l24_l25 \

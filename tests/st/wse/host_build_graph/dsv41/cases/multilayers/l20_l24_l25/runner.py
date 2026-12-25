@@ -200,22 +200,23 @@ def verify_resident(binding, inputs):
 
 def _deploy_chain(worker, inputs, work, cleanup, **kwargs):
     """Measure only native deployment, before the independent audits and rejection controls."""
-    submit = worker.submit
     captures = []
-
-    def observe(handle, args, config):
-        captures.append((config.output_prefix, args))
-        return submit(handle, args, config)
 
     with (
         measurement.collect(work, edge=True) as events,
         patch.object(worker, "copy_from", side_effect=AssertionError("resident deployment read back Device data")),
-        patch.object(worker, "submit", side_effect=observe),
     ):
-        start = perf_counter_ns()
-        binding = program.deploy(worker, inputs, **kwargs)
-        cleanup.callback(binding.close)
-        deploy_ns = perf_counter_ns() - start
+        measured_submit = worker.submit
+
+        def observe(handle, args, config):
+            captures.append((config.output_prefix, args))
+            return measured_submit(handle, args, config)
+
+        with patch.object(worker, "submit", side_effect=observe):
+            start = perf_counter_ns()
+            binding = program.deploy(worker, inputs, **kwargs)
+            cleanup.callback(binding.close)
+            deploy_ns = perf_counter_ns() - start
     assert not events.failed, events.failed
     assert [event["op"] for event in events.attempts] == ["submit", "wait"]
     assert all(row["end_ns"] <= events.attempts[0]["start_ns"] for row in events if row["op"] == "h2d")

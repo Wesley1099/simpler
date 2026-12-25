@@ -180,6 +180,7 @@ def test_delayed_input_retires_only_after_real_callback(outcome):
 class DirectCompletion(Completion):
     def __init__(self, outcome):
         super().__init__(outcome)
+        self._error = None
         self._cleanup_published = False
         self._finalization_abandoned = False
         if outcome == "submit-confirmed":
@@ -195,6 +196,7 @@ class DirectCompletion(Completion):
         self._cleanup_published = self.outcome.endswith("success")
         self.finalized = True
         if not self.outcome.endswith("success"):
+            self._error = self.error
             raise self.error
 
     @property
